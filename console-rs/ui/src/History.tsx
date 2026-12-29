@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   Activity,
   Archive,
@@ -157,10 +157,14 @@ function itemUrl(tab: Tab, term: string, filter: string, scope: Scope | null, in
 function useItems(url: string, refresh: number) {
   const [result, setResult] = useState<{ url: string; value?: Result; error?: string }>()
   const [busy, setBusy] = useState(true)
+  const previousSearch = useRef('')
   useEffect(() => {
     let current = true
     setBusy(true)
-    const timer = window.setTimeout(async () => {
+    const query = new URL(url, location.href).searchParams.get('q') || ''
+    const debounce = query !== '' && query !== previousSearch.current
+    previousSearch.current = query
+    const load = async () => {
       try {
         const value = await api<Result>(url)
         if (current) setResult({ url, value })
@@ -169,7 +173,9 @@ function useItems(url: string, refresh: number) {
       } finally {
         if (current) setBusy(false)
       }
-    }, 220)
+    }
+    const timer = debounce ? window.setTimeout(load, 220) : undefined
+    if (!debounce) void load()
     return () => {
       current = false
       window.clearTimeout(timer)
@@ -203,6 +209,9 @@ function HistoryList({ page }: { page: Section }) {
     return true
   })
   const rows = local ? items.slice(index * PAGE, (index + 1) * PAGE) : items
+  const [oldLogsOpen,setOldLogsOpen]=useState(false)
+  const oldEmpty = (x:Entry) => tab==='system' && x.source==='memory' && x.text==='旧版自动抽取时没有可读消息，未生成记忆'
+  const oldCount=rows.filter(oldEmpty).length
   const more = local ? items.length > (index + 1) * PAGE : value?.has_more
   const filtered = !!(term || scope || filter)
   const filterLabel = tab === 'records' ? '类型' : tab === 'deliveries' ? '状态' : '级别'
@@ -346,6 +355,13 @@ function HistoryList({ page }: { page: Section }) {
             存在未确认的投递，请先在原群核对消息，避免重复发送。
           </div>
         )}
+        {oldCount>0 && (
+          <div className="hist-alert">
+            <span>本页有 {oldCount} 条旧版空消息错误，原记录已保留。当前结果见 <a href="#memory">群记忆</a>。</span>
+            {oldCount>1 && <button className="hist-toggle" type="button" aria-expanded={oldLogsOpen}
+              onClick={()=>setOldLogsOpen(v=>!v)}>{oldLogsOpen?'收起重复记录':'展开本页全部'}</button>}
+          </div>
+        )}
         <div className="hist-list" aria-busy={busy}>
           <div className="hist-row hist-head" aria-hidden="true">
             {head.map((title) => (
@@ -355,6 +371,7 @@ function HistoryList({ page }: { page: Section }) {
             <span />
           </div>
           {rows.map((row, i) => {
+            if (!oldLogsOpen && oldCount>1 && oldEmpty(row) && i!==rows.findIndex(oldEmpty)) return null
             const key = [tab, row.id, row.time, index, i].join('/')
             const status = row.level || row.state || (tab === 'records' ? row.kind : '') || ''
             const text = detail(tab, row)

@@ -8,7 +8,7 @@ WORKDIR /ui
 COPY console-rs/ui/package.json console-rs/ui/package-lock.json ./
 ARG NPM_REGISTRY=https://registry.npmjs.org
 RUN npm ci --no-audit --no-fund --registry="$NPM_REGISTRY"
-COPY console-rs/ui/tsconfig.json console-rs/ui/index.html ./
+COPY console-rs/ui/tsconfig.json console-rs/ui/vite.config.ts console-rs/ui/index.html ./
 COPY console-rs/ui/src ./src
 COPY console-rs/ui/public ./public
 ARG VITE_WECHAT_URL=
@@ -28,7 +28,7 @@ RUN set -eu; \
 
 FROM ${RUNTIME_IMAGE} AS runtime
 WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates fonts-noto-cjk \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates fonts-noto-cjk tesseract-ocr tesseract-ocr-chi-sim \
     && mkdir -p /app/fonts && ln -s /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc /app/fonts/NotoSansCJK-Regular.ttc \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=server /server/target/release/wechat-console ./wechat-console

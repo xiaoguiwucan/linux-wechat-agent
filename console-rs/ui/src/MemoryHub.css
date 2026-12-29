@@ -417,3 +417,21 @@
   background: #e6f5ed;
   color: var(--green);
 }
+
+.panel-MemoryHub .mh-run {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 12px 16px;
+  font-size: 13px;
+}
+.mh-run strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.mh-run.failed {
+  color: #894b0c;
+  background: #fff9ec;
+}

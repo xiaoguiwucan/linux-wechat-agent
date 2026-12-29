@@ -133,21 +133,35 @@ pub(super) fn find(
 }
 
 fn recent(files: &Files, chat: &str, limit: i64) -> rusqlite::Result<Vec<Value>> {
+    let files = if crate::maintenance::is_workspace(chat) {
+        files.workspace()
+    } else {
+        files.clone()
+    };
     if !files.source.is_file() {
         return Ok(vec![]);
     }
     let conn = read(&files.source)?;
-    let mut stmt=conn.prepare("SELECT message_uid,chat_username,chat_display_name,type_label,create_time,
-        substr(coalesce(NULLIF(message_content,''),compress_content,''),1,131072),substr(source,1,131072)
-        FROM messages WHERE chat_username=?1 ORDER BY create_time DESC,local_id DESC LIMIT ?2")?;
+    let speaker = if files.local() {
+        "sender_display_name"
+    } else {
+        "NULL"
+    };
+    let mut stmt=conn.prepare(&format!("SELECT message_uid,chat_username,chat_display_name,type_label,create_time,
+        substr(coalesce(NULLIF(message_content,''),compress_content,''),1,131072),substr(source,1,131072),{speaker}
+        FROM messages WHERE chat_username=?1 ORDER BY create_time DESC,local_id DESC LIMIT ?2"))?;
     let rows = stmt.query_map(params![chat, limit], |r| {
         let kind = r.get::<_, Option<String>>(3)?;
         let time = r.get::<_, Option<i64>>(4)?;
-        let (sender, text) = message::parse(
-            &r.get::<_, String>(5)?,
-            kind.as_deref().unwrap_or("unknown"),
-            &r.get::<_, Option<String>>(6)?.unwrap_or_default(),
-        );
+        let (sender, text) = if let Some(sender) = r.get::<_, Option<String>>(7)? {
+            (sender, r.get::<_, String>(5)?)
+        } else {
+            message::parse(
+                &r.get::<_, String>(5)?,
+                kind.as_deref().unwrap_or("unknown"),
+                &r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+            )
+        };
         Ok(
             json!({"message_uid":r.get::<_,String>(0)?,"chat_username":r.get::<_,String>(1)?,
            "chat_display_name":r.get::<_,Option<String>>(2)?,"type_label":kind,"sender_hint":sender,

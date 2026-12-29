@@ -109,8 +109,7 @@ fn merge(dst: &mut Value, src: &Value) {
     }
 }
 
-fn mem_db() -> Option<Connection> {
-    let p = crate::runtime().join("memory").join("wechat_memory.sqlite");
+fn mem_db(p: std::path::PathBuf) -> Option<Connection> {
     if !p.is_file() {
         return None;
     }
@@ -210,8 +209,46 @@ fn chats_from(c: &Connection, search: &str) -> Result<Vec<Value>, String> {
         .collect())
 }
 fn chats_list() -> Result<Vec<Value>, String> {
-    let Some(c) = mem_db() else { return Ok(vec![]) };
-    chats_from(&c, "")
+    chats_at(&crate::runtime(), "")
+}
+fn chats_at(root: &std::path::Path, search: &str) -> Result<Vec<Value>, String> {
+    let mut all = vec![];
+    if let Some(c) = mem_db(crate::maintenance::source_path(root, "")) {
+        all = chats_from(&c, search)?;
+    }
+    if let Some(c) = mem_db(crate::maintenance::workspace_path(root)) {
+        let mut saved = c
+            .prepare("SELECT chat FROM workspace_progress WHERE active=1")
+            .map_err(db)?;
+        let active = saved
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(db)?
+            .collect::<rusqlite::Result<std::collections::HashSet<_>>>()
+            .map_err(db)?;
+        for mut item in chats_from(&c, search)? {
+            let id = st(&item, "username");
+            let name = st(&item, "display_name");
+            if crate::maintenance::workspace_id(&name) != id {
+                continue;
+            }
+            let retired = !active.contains(&id) || all.iter().any(|a| a["display_name"] == name);
+            item["source"] = json!("workspace");
+            item["source_note"] =
+                json!("工作台仅收录已核验群中收到且带发言者的消息，普通记录保留 30 天。");
+            item["archived_only"] = json!(retired);
+            if retired {
+                item["display_name"] = json!(format!("{name}（工作台记录）"));
+            }
+            all.push(item);
+        }
+    }
+    all.sort_by_key(|r| {
+        (
+            r["archived_only"] == true,
+            std::cmp::Reverse(r["latest_time"].as_i64().unwrap_or(0)),
+        )
+    });
+    Ok(all)
 }
 pub(crate) fn member_names(chat: &str) -> HashMap<String, String> {
     if chat.is_empty() {
@@ -243,7 +280,7 @@ pub(crate) fn read_members_at(
             }
         }
     }
-    let Some(c) = crate::archive::open(root, "memory/wechat_memory.sqlite")? else {
+    let Some(c) = crate::archive::open(root, crate::maintenance::source_name(chat))? else {
         return Ok(vec![]);
     };
     for t in [
@@ -320,11 +357,12 @@ fn norm_msg(mut m: Obj) -> Obj {
             "compress_content",
         ],
     );
-    let (prefix, raw) = if is_import {
-        split_group_sender(&t)
-    } else {
-        ("", t.as_str())
-    };
+    let (prefix, raw) =
+        if is_import && !crate::maintenance::is_workspace(&sget(&m, &["chat_username"])) {
+            split_group_sender(&t)
+        } else {
+            ("", t.as_str())
+        };
     let sender = first(&[prefix.into(), sget(&m, SENDER_KEYS)]);
     let kind = sget(&m, &["type_label"]);
     let content = match kind.as_str() {
@@ -357,7 +395,15 @@ fn load_messages(
     after: Option<i64>,
     uid: Option<&str>,
 ) -> Result<Vec<Obj>, String> {
-    let Some(c) = mem_db() else { return Ok(vec![]) };
+    let root = crate::runtime();
+    let path = if chat.is_empty() && uid.is_some_and(|u| u.starts_with("ws_")) {
+        crate::maintenance::workspace_path(&root)
+    } else {
+        crate::maintenance::source_path(&root, chat)
+    };
+    let Some(c) = mem_db(path) else {
+        return Ok(vec![]);
+    };
     messages_from(&c, chat, typ, limit, before, after, uid)
 }
 fn messages_from(
@@ -425,11 +471,10 @@ fn messages_from(
 }
 
 async fn get_chats(q: &Value) -> Result<Value, String> {
-    let list = if let Some(db) = mem_db() {
-        chats_from(&db, &st(q, "q"))?
-    } else {
-        vec![]
-    };
+    let term = st(q, "q");
+    let list = tokio::task::spawn_blocking(move || chats_at(&crate::runtime(), &term))
+        .await
+        .map_err(|_| "群组读取中断")??;
     Ok(json!({"ok": true, "chats": list}))
 }
 async fn get_members(q: &Value) -> Result<Value, String> {
@@ -620,7 +665,7 @@ fn resolve_chat(chats: &[Value], chat: &str) -> Result<String, String> {
         .find(|c| c["username"].as_str() == Some(chat))
         .ok_or_else(|| "目标群不存在或尚未同步，请先核对会话。".to_string())?;
     let title = c["display_name"].as_str().unwrap_or("").trim().to_string();
-    if title.is_empty() || !truthy(&c["is_group"]) {
+    if title.is_empty() || !truthy(&c["is_group"]) || c["archived_only"] == true {
         return Err(bad);
     }
     if chats

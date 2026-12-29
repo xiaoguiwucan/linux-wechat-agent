@@ -124,8 +124,8 @@ fn ai_db() -> PathBuf {
     crate::runtime().join("ai-memory").join("ai_memory.sqlite")
 }
 
-fn mem_db() -> PathBuf {
-    crate::runtime().join("memory").join("wechat_memory.sqlite")
+fn mem_db(chat: &str) -> PathBuf {
+    crate::maintenance::source_path(&crate::runtime(), chat)
 }
 
 fn open(path: &Path, readonly: bool) -> Result<Connection, String> {
@@ -337,7 +337,13 @@ fn chat_name(chat: &str, mem: &Path, ai: &Path) -> String {
 fn get_databases(q: Value) -> Result<Value, String> {
     let chat = chat_of(&q);
     let scoped = !chat.is_empty();
-    let (mp, ap) = (mem_db(), ai_db());
+    let (mut mp, ap) = (mem_db(&chat), ai_db());
+    if !scoped {
+        let projected = crate::maintenance::workspace_path(&crate::runtime());
+        if projected.is_file() && open_ro(&mp).is_none_or(|old| count(&old, "chats", None) == 0) {
+            mp = projected;
+        }
+    }
     let (mem, ai) = (open_ro(&mp), open_ro(&ap));
     let mut modules = Vec::new();
     let mut stats: Vec<(&str, Value, i64)> = Vec::new();
@@ -551,10 +557,10 @@ fn export_backup(p: &Value, photos: bool, mp: &Path, ap: &Path) -> Result<Value,
 }
 
 fn memory_export(p: Value) -> Result<Value, String> {
-    export_backup(&p, false, &mem_db(), &ai_db())
+    export_backup(&p, false, &mem_db(&chat_of(&p)), &ai_db())
 }
 fn photos_export(p: Value) -> Result<Value, String> {
-    export_backup(&p, true, &mem_db(), &ai_db())
+    export_backup(&p, true, &mem_db(&chat_of(&p)), &ai_db())
 }
 
 fn field<'a>(row: &'a Value, name: &str) -> Result<&'a str, String> {
@@ -764,10 +770,10 @@ fn import_backup(p: &Value, photos: bool, mp: &Path, ap: &Path) -> Result<Value,
 }
 
 fn memory_import(p: Value) -> Result<Value, String> {
-    import_backup(&p, false, &mem_db(), &ai_db())
+    import_backup(&p, false, &mem_db(&chat_of(&p)), &ai_db())
 }
 fn photos_import(p: Value) -> Result<Value, String> {
-    import_backup(&p, true, &mem_db(), &ai_db())
+    import_backup(&p, true, &mem_db(&chat_of(&p)), &ai_db())
 }
 
 #[cfg(test)]

@@ -222,3 +222,46 @@ async fn api_8090_routes_preserve_v1_shapes() {
     .await;
     call(&paths, "GET", "/unexpected", "", StatusCode::NOT_FOUND).await;
 }
+
+#[test]
+fn workspace_and_legacy_index_keep_independent_cursors_and_literal_senders() {
+    let (_tmp, files) = fixture();
+    let id = crate::maintenance::workspace_id("工作群");
+    let db = Connection::open(files.workspace().source).unwrap();
+    db.execute_batch(include_str!("../maintenance/projection.sql"))
+        .unwrap();
+    db.execute(
+        "INSERT INTO chats(username,display_name,updated_at) VALUES(?1,'工作群','now')",
+        [&id],
+    )
+    .unwrap();
+    db.execute("INSERT INTO messages(message_uid,chat_username,chat_display_name,message_table,source_message_db,
+         local_id,type_label,create_time,message_content,sender_display_name,content_sha256,ingested_at)
+         VALUES('ws_msg',?1,'工作群','records','workspace',1,'text',unixepoch(),'alex:'||char(10)||'北区交接班','小王','hash','now')",[&id]).unwrap();
+    let first = worker::run(&files, 100, 3600, DIM).unwrap();
+    assert_eq!(first["indexed_messages"], 5);
+    assert_eq!(status(&files).unwrap()["source_chats"], 3);
+    let view = search::context(&files, "北区交接班", &id, 10, 3).unwrap();
+    assert_eq!(view["recent"][0]["sender_hint"], "小王");
+    assert_eq!(view["memories"][0]["sender_hint"], "小王");
+    assert!(view["recent"][0]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("alex:"));
+    assert_eq!(
+        worker::run(&files, 100, 0, DIM).unwrap()["indexed_messages"],
+        0
+    );
+    let ai = read(&files.ai).unwrap();
+    assert_eq!(meta(&ai, "native_source_rowid").unwrap().unwrap(), "4");
+    assert_eq!(meta(&ai, "workspace_source_rowid").unwrap().unwrap(), "1");
+    Connection::open(&files.source)
+        .unwrap()
+        .execute_batch("DROP TABLE message_media; DROP TABLE messages; DROP TABLE chats;")
+        .unwrap();
+    assert_eq!(status(&files).unwrap()["source_chats"], 1);
+    assert_eq!(
+        worker::run(&files, 100, 0, DIM).unwrap()["indexed_messages"],
+        0
+    );
+}

@@ -1,3 +1,5 @@
+mod local;
+pub(crate) use local::{gallery_path, ocr, recent_image, stored_image, use_local_ocr};
 use rusqlite::types::{Value as Sv, ValueRef};
 use rusqlite::{params, Connection, OpenFlags, Row};
 use serde_json::{json, Map, Value};
@@ -87,6 +89,13 @@ pub async fn dispatch(
     let m = method.to_ascii_uppercase();
     let r = match (m.as_str(), path.trim_end_matches('/')) {
         ("GET", "/api/photos") => gallery(query).await,
+        ("POST", "/api/photos/upload") => {
+            let p = payload.clone();
+            tokio::task::spawn_blocking(move || local::upload(&p))
+                .await
+                .map_err(|_| "照片入库中断".to_string())
+                .and_then(|v| v)
+        }
         ("POST", "/api/photos/retry") => retry(s, payload).await,
         ("POST", "/api/photos/auto-config") => auto_config(payload).await,
         ("POST", "/api/photos/auto-run") => auto_run(s, payload).await,
@@ -196,8 +205,8 @@ fn ai_db() -> Result<Connection, String> {
     c.execute_batch(SCHEMA).map_err(db_err)?;
     Ok(c)
 }
-fn mem_db() -> Result<Option<Connection>, String> {
-    let p = crate::runtime().join("memory").join("wechat_memory.sqlite");
+fn mem_db(chat: &str) -> Result<Option<Connection>, String> {
+    let p = crate::maintenance::source_path(&crate::runtime(), chat);
     if !p.is_file() {
         return Ok(None);
     }
@@ -508,12 +517,18 @@ fn media_url(raw: &str, root: &str) -> String {
 fn resolve_file(cands: &[&str]) -> Option<PathBuf> {
     let rt = crate::runtime();
     let root = rt.join("media");
-    let croot = root.canonicalize().ok()?;
+    let croot = root.canonicalize().ok();
     for raw in cands {
         let raw = raw.trim();
         if raw.is_empty() {
             continue;
         }
+        if raw.starts_with("workspace-gallery/") {
+            return gallery_path(&rt, raw);
+        }
+        let Some(croot) = croot.as_ref() else {
+            continue;
+        };
         let p = Path::new(raw);
         let opts = if p.is_absolute() {
             if let Some(rel) = raw.strip_prefix("/app/runtime/media/") {
@@ -528,7 +543,7 @@ fn resolve_file(cands: &[&str]) -> Option<PathBuf> {
         };
         for o in opts {
             if let Ok(c) = o.canonicalize() {
-                if c.starts_with(&croot) && c.is_file() {
+                if c.starts_with(croot) && c.is_file() {
                     return Some(c);
                 }
             }
@@ -584,7 +599,7 @@ fn soft(r: rusqlite::Result<Vec<MediaRow>>) -> Result<Vec<MediaRow>, String> {
     }
 }
 fn list_media(chat: &str) -> Result<Vec<MediaRow>, String> {
-    let Some(c) = mem_db()? else {
+    let Some(c) = mem_db(chat)? else {
         return Ok(vec![]);
     };
     let sql = format!("{MEDIA_SQL} WHERE mm.chat_username=?1 AND mm.media_type IN ('image','sticker') ORDER BY COALESCE(m.create_time,0) DESC, mm.local_id DESC LIMIT 20000");
@@ -593,10 +608,12 @@ fn list_media(chat: &str) -> Result<Vec<MediaRow>, String> {
     rows.retain(|m| !m.uid.is_empty() && seen.insert(m.uid.clone()));
     Ok(rows)
 }
-fn media_by_uid(uid: &str) -> Result<Option<MediaRow>, String> {
-    let Some(c) = mem_db()? else { return Ok(None) };
-    let sql = format!("{MEDIA_SQL} WHERE mm.message_uid=?1 AND mm.media_type IN ('image','sticker') ORDER BY mm.local_id DESC LIMIT 1");
-    let rows = soft(query(&c, &sql, [uid], map_media))?;
+fn media_by_uid(chat: &str, uid: &str) -> Result<Option<MediaRow>, String> {
+    let Some(c) = mem_db(chat)? else {
+        return Ok(None);
+    };
+    let sql = format!("{MEDIA_SQL} WHERE mm.message_uid=?1 AND mm.chat_username=?2 AND mm.media_type IN ('image','sticker') ORDER BY mm.local_id DESC LIMIT 1");
+    let rows = soft(query(&c, &sql, [uid, chat], map_media))?;
     Ok(rows.into_iter().next())
 }
 fn load_state(chat: &str) -> (HashMap<String, Cache>, HashMap<String, Run>) {
@@ -673,7 +690,11 @@ fn build_item(
     run: Option<&Run>,
     root: &str,
 ) -> Value {
-    let (sender, text) = split_sender(&m.content);
+    let (sender, text) = if m.uid.starts_with("upload_") {
+        ("手动导入".into(), "本地原图".into())
+    } else {
+        split_sender(&m.content)
+    };
     let details = cache
         .map(|c| c.details.clone())
         .filter(|d| d.is_object())
@@ -754,12 +775,16 @@ async fn gallery(q: &Value) -> Result<Value, String> {
             )
         })
         .collect();
-    let enabled = crate::native_admin::config()
-        .map(|c| auto_enabled_for(&image_settings(&c), &chat))
-        .unwrap_or(false);
+    let settings = image_settings(&crate::native_admin::config()?);
+    let enabled = auto_enabled_for(&settings, &chat);
+    let engine = if use_local_ocr(&settings) {
+        "ocr"
+    } else {
+        "remote"
+    };
     Ok(
         json!({"ok": true, "chat_username": chat, "chat_display_name": chat_name, "status": status, "limit": limit,
-        "offset": offset, "stats": stats, "auto": auto_state(enabled), "items": items}),
+        "offset": offset, "stats": stats, "engine":engine, "auto": auto_state(enabled), "items": items}),
     )
 }
 
@@ -845,7 +870,11 @@ async fn run_vision(s: &crate::App, settings: &Value, m: &MediaRow) -> Result<Va
             format!("图片文件不可用：{}", m.error)
         });
     }
+    crate::skills::ensure_image()?;
     let path = resolve_file(&[&m.media_path, &m.thumb_path]).ok_or("找不到图片文件")?;
+    if !path.metadata().is_ok_and(|m| m.len() <= MAX_BYTES as u64) {
+        return Err("文件过大或不可读".into());
+    }
     let bytes = tokio::fs::read(&path)
         .await
         .map_err(|e| format!("读取图片失败：{e}"))?;
@@ -862,13 +891,26 @@ async fn run_vision(s: &crate::App, settings: &Value, m: &MediaRow) -> Result<Va
         .collect();
     let t0 = Instant::now();
     let prompt = format!("{}\n{}", sv(settings, "prompt"), PROMPT);
-    let raw = crate::skills::vision(s, settings, &mime, &bytes, &prompt).await?;
+    let local = use_local_ocr(settings);
+    let raw = if local {
+        ocr(&bytes).await?
+    } else {
+        crate::skills::vision(s, settings, &mime, &bytes, &prompt).await?
+    };
     let elapsed = t0.elapsed().as_millis() as i64;
-    let (summary, tags) = parse_output(&raw);
+    let (summary, tags) = if local {
+        (raw, vec!["图片文字".to_string()])
+    } else {
+        parse_output(&raw)
+    };
     if summary.is_empty() || stale_summary(&summary) {
         return Err("模型没有返回有效的图片描述".into());
     }
-    let model = crate::skills::vision_model(settings)?;
+    let model = if local {
+        "本地 OCR".to_string()
+    } else {
+        crate::skills::vision_model(settings)?
+    };
     let details = json!({"prompt_hash":format!("{:x}",Sha256::digest(&prompt)),"tags": tags, "resolve_method": "direct_media_message", "media_sha256": sha,
         "llm": {"model": model, "elapsed_ms": elapsed},
         "media": {"message_uid": m.uid, "type_label": m.type_label, "media_type": m.media_type, "media_path": m.media_path,
@@ -881,7 +923,7 @@ async fn run_vision(s: &crate::App, settings: &Value, m: &MediaRow) -> Result<Va
     )
 }
 async fn analyze(s: &crate::App, settings: &Value, chat: &str, uid: &str) -> Value {
-    let media = match media_by_uid(uid) {
+    let media = match media_by_uid(chat, uid) {
         Ok(Some(m)) if m.chat == chat => m,
         Ok(_) => {
             return json!({"ok": false, "message_uid": uid, "error": "消息不属于当前群组，已跳过"})
@@ -931,35 +973,44 @@ async fn retry(s: &crate::App, p: &Value) -> Result<Value, String> {
     )
 }
 
+fn select_group(image: &mut Value, chat: &str, enabled: bool) {
+    let mut chats = str_list(&image["auto_analyze_chats"]);
+    chats.retain(|item| item != chat);
+    if enabled {
+        chats.push(chat.to_string());
+        image["auto_analyze_image_messages"] = json!(true);
+    }
+    image["auto_analyze_chats"] = json!(chats);
+}
+
 async fn auto_config(p: &Value) -> Result<Value, String> {
     let chat = chat_of(p);
     if chat.is_empty() {
         return Err("必须选择群组".into());
     }
     let enabled = truthy(&p["enabled"]);
-    let mut image = image_settings(&crate::native_admin::config()?);
-    let mut chats = str_list(&image["auto_analyze_chats"]);
-    if enabled && !chats.contains(&chat) {
-        chats.push(chat.clone());
+    if enabled {
+        let db = mem_db(&chat)?.ok_or("群组不存在")?;
+        if !db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM chats WHERE username=?1 AND is_group=1)",
+                [&chat],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(db_err)?
+        {
+            return Err("请核对已同步的群标识".into());
+        }
     }
-    if !enabled {
-        chats.retain(|c| c != &chat);
-    }
-    image["auto_analyze_chats"] = json!(chats);
-    image["auto_analyze_image_messages"] =
-        json!(truthy(&image["auto_analyze_image_messages"]) || enabled);
-    image["auto_enabled"] = json!(image
-        .get("auto_enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(true));
-    let res =
-        crate::native_admin::patch(&json!({"skills": {"image_understanding": image.clone()}}))?;
-    let saved = res
-        .pointer("/skills/image_understanding")
-        .or_else(|| res.pointer("/config/skills/image_understanding"))
-        .filter(|v| v.is_object())
-        .cloned()
-        .unwrap_or(image);
+    let res = crate::native_admin::edit(|cfg| {
+        let image = &mut cfg["skills"]["image_understanding"];
+        if !image.is_object() {
+            return Err("请先配置图片理解".into());
+        }
+        select_group(image, &chat, enabled);
+        Ok(())
+    })?;
+    let saved = image_settings(&res);
     Ok(
         json!({"ok": true, "chat_username": chat, "enabled": enabled, "auto_enabled": saved["auto_enabled"],
         "auto_analyze_chats": saved["auto_analyze_chats"], "auto_analyze_image_messages": saved["auto_analyze_image_messages"],
@@ -1023,7 +1074,12 @@ async fn auto_run(s: &crate::App, p: &Value) -> Result<Value, String> {
             }
         };
         for uid in uids {
-            let r = analyze(s, &settings, chat, &uid).await;
+            let current = image_settings(&crate::native_admin::config()?);
+            if !auto_enabled_for(&current, chat) || current != settings {
+                last_error = "图片设置已变化，暂停本轮剩余任务".into();
+                break;
+            }
+            let r = analyze(s, &current, chat, &uid).await;
             processed += 1;
             if r["ok"] == true {
                 success += 1;
@@ -1058,6 +1114,18 @@ async fn auto_run(s: &crate::App, p: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_authorization_does_not_replace_credentials_or_other_groups() {
+        let mut cfg = json!({"model":"local","auto_enabled":true,"api_key":"example"});
+        select_group(&mut cfg, "one", true);
+        select_group(&mut cfg, "two", true);
+        select_group(&mut cfg, "one", false);
+        assert!(!auto_enabled_for(&cfg, "one"));
+        assert!(auto_enabled_for(&cfg, "two"));
+        assert_eq!(cfg["api_key"], "example");
+        assert_eq!(cfg["model"], "local");
+    }
 
     #[test]
     fn media_urls_are_scoped() {

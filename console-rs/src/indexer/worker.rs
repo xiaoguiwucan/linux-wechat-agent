@@ -5,7 +5,7 @@ pub(super) fn run(files: &Files, batch: i64, overlap: i64, dim: usize) -> Result
         .gate
         .try_lock()
         .map_err(|_| "Indexer is already running")?;
-    let result = index(files, batch, overlap, dim).map_err(|e| format!("database error: {e}"));
+    let result = index_all(files, batch, overlap, dim).map_err(|e| format!("database error: {e}"));
     let mut report = result
         .clone()
         .unwrap_or_else(|e| json!({"ok":false,"finished_at":now(),"error":e}));
@@ -15,6 +15,30 @@ pub(super) fn run(files: &Files, batch: i64, overlap: i64, dim: usize) -> Result
         .and_then(|_| fs::rename(tmp, &files.status))
         .map_err(|e| e.to_string())?;
     result
+}
+
+fn index_all(files: &Files, batch: i64, overlap: i64, dim: usize) -> rusqlite::Result<Value> {
+    let mut combined: Option<Value> = None;
+    for source in files.sources() {
+        let mut result = index(&source, batch, overlap, dim)?;
+        if let Some(previous) = combined {
+            for k in ["scanned_messages", "indexed_messages", "skipped_messages"] {
+                result[k] =
+                    json!(result[k].as_i64().unwrap_or(0) + previous[k].as_i64().unwrap_or(0));
+            }
+            if let Some(types) = previous["type_counts"].as_object() {
+                for (k, v) in types {
+                    result["type_counts"][k] = json!(
+                        result["type_counts"][k].as_i64().unwrap_or(0) + v.as_i64().unwrap_or(0)
+                    );
+                }
+            }
+        }
+        combined = Some(result);
+    }
+    Ok(combined.unwrap_or_else(
+        || json!({"ok":true,"state":"waiting_for_source","finished_at":now(),"indexed_messages":0}),
+    ))
 }
 
 const CONTENT:&str="SELECT m.rowid,m.message_uid,m.chat_username,coalesce(NULLIF(m.chat_display_name,''),m.chat_username),
@@ -45,11 +69,16 @@ fn build(row: &rusqlite::Row<'_>) -> rusqlite::Result<Chunk> {
         .unwrap_or("unknown");
     let time = row.get(6)?;
     let at = local(time);
-    let (sender, body) = message::parse(
-        &row.get::<_, String>(8)?,
-        label,
-        &row.get::<_, Option<String>>(7)?.unwrap_or_default(),
-    );
+    let raw = row.get::<_, String>(8)?;
+    let (sender, body) = if row.as_ref().column_count() > 14 {
+        (row.get::<_, String>(14)?, raw)
+    } else {
+        message::parse(
+            &raw,
+            label,
+            &row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+        )
+    };
     let speaker = if sender.is_empty() { "me" } else { &sender };
     let when = if at.is_empty() {
         String::new()
@@ -159,9 +188,24 @@ fn index(files: &Files, batch: i64, overlap: i64, dim: usize) -> rusqlite::Resul
     let number = |key| -> rusqlite::Result<i64> {
         Ok(meta(&ai, key)?.and_then(|s| s.parse().ok()).unwrap_or(0))
     };
-    let mut cursor = number("native_source_rowid")?;
-    let mut review = number("native_review_rowid")?;
-    let mut latest = number("last_source_create_time")?;
+    let (cursor_key, review_key, time_key, sql) = if files.local() {
+        (
+            "workspace_source_rowid",
+            "workspace_review_rowid",
+            "workspace_source_create_time",
+            CONTENT.replace("mm.status", "mm.status,m.sender_display_name"),
+        )
+    } else {
+        (
+            "native_source_rowid",
+            "native_review_rowid",
+            "last_source_create_time",
+            CONTENT.to_owned(),
+        )
+    };
+    let mut cursor = number(cursor_key)?;
+    let mut review = number(review_key)?;
+    let mut latest = number(time_key)?;
     let top: i64 = source.query_row("SELECT COALESCE(MAX(rowid),0) FROM messages", [], |r| {
         r.get(0)
     })?;
@@ -187,7 +231,7 @@ fn index(files: &Files, batch: i64, overlap: i64, dim: usize) -> rusqlite::Resul
         } else {
             "m.rowid>?1 AND m.rowid<=?2 AND ?3>=0 ORDER BY m.rowid LIMIT ?4"
         };
-        let mut stmt = source.prepare(&format!("{CONTENT} WHERE {filter}"))?;
+        let mut stmt = source.prepare(&format!("{sql} WHERE {filter}"))?;
         let cutoff = latest.saturating_sub(overlap).max(0);
         while scanned < batch {
             let count = (batch - scanned).min(128);
@@ -227,9 +271,9 @@ fn index(files: &Files, batch: i64, overlap: i64, dim: usize) -> rusqlite::Resul
             if done && revisit {
                 review = 0;
             }
-            set_meta(&tx, "native_source_rowid", cursor)?;
-            set_meta(&tx, "native_review_rowid", review)?;
-            set_meta(&tx, "last_source_create_time", latest)?;
+            set_meta(&tx, cursor_key, cursor)?;
+            set_meta(&tx, review_key, review)?;
+            set_meta(&tx, time_key, latest)?;
             tx.commit()?;
             if done {
                 break;
@@ -241,8 +285,29 @@ fn index(files: &Files, batch: i64, overlap: i64, dim: usize) -> rusqlite::Resul
     set_meta(&tx, "source_memory_db", files.source.display())?;
     set_meta(&tx, "vector_dim", dim)?;
     set_meta(&tx, "updated_at", &finished)?;
-    set_meta(&tx, "last_source_create_time", latest)?;
-    set_meta(&tx, "native_source_rowid", cursor)?;
+    set_meta(&tx, time_key, latest)?;
+    set_meta(&tx, cursor_key, cursor)?;
+    if files.local() {
+        let cutoff = Utc::now().timestamp() - 30 * 86400;
+        let expired = tx
+            .prepare(
+                "SELECT chunk_uid FROM ai_chunks WHERE start_time<?1 AND chunk_uid GLOB 'ws_*'
+            AND chat_username GLOB 'ws_*@chatroom' AND type_label='text' LIMIT 500",
+            )?
+            .query_map([cutoff], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for uid in expired {
+            tx.execute(
+                "DELETE FROM ai_indexed_messages WHERE message_uid=?1",
+                [&uid],
+            )?;
+            tx.execute("DELETE FROM ai_vectors WHERE chunk_uid=?1", [&uid])?;
+            tx.execute("DELETE FROM ai_chunks WHERE chunk_uid=?1", [&uid])?;
+            if fts {
+                tx.execute("DELETE FROM ai_chunks_fts WHERE chunk_uid=?1", [&uid])?;
+            }
+        }
+    }
     let chunks: i64 = tx.query_row("SELECT COUNT(*) FROM ai_chunks", [], |r| r.get(0))?;
     let total: i64 = tx.query_row("SELECT COUNT(*) FROM ai_indexed_messages", [], |r| r.get(0))?;
     let mut result = json!({"type_counts":types,"last_source_create_time":latest,"total_chunks":chunks,

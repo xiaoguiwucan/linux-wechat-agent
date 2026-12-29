@@ -47,6 +47,37 @@ impl Files {
             gate: Arc::new(Mutex::new(())),
         }
     }
+    fn workspace(&self) -> Self {
+        Self {
+            source: self.ai.with_file_name("workspace_memory.sqlite"),
+            ..self.clone()
+        }
+    }
+
+    fn local(&self) -> bool {
+        self.source.ends_with("workspace_memory.sqlite")
+    }
+
+    fn sources(&self) -> impl Iterator<Item = Self> {
+        [self.clone(), self.workspace()]
+            .into_iter()
+            .filter(|f| f.source.is_file() && !f.source.is_symlink())
+            // The legacy sync process can create an empty file while still
+            // waiting for an account. Do not block the independent source.
+            .filter(|f| {
+                read(&f.source)
+                    .and_then(|db| {
+                        db.query_row(
+                            "SELECT count(*)=3 FROM sqlite_master WHERE type='table'
+                     AND name IN ('chats','messages','message_media')",
+                            [],
+                            |r| r.get::<_, bool>(0),
+                        )
+                    })
+                    .unwrap_or(false)
+            })
+    }
+
     fn initialized(&self) -> rusqlite::Result<Connection> {
         let conn = Connection::open(&self.ai)?;
         conn.busy_timeout(Duration::from_secs(20))?;
@@ -87,11 +118,14 @@ fn local(at: Option<i64>) -> String {
 }
 fn status(paths: &Files) -> rusqlite::Result<Value> {
     let mut out = json!({"ok":paths.ai.is_file(),"source_memory_db":paths.source,"ai_db":paths.ai});
-    if paths.source.is_file() {
-        let db = read(&paths.source)?;
+    for files in paths.sources() {
+        let db = read(&files.source)?;
         for (k, t) in [("source_messages", "messages"), ("source_chats", "chats")] {
-            out[k] = json!(db.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r
-                .get::<_, i64>(0))?);
+            out[k] = json!(
+                out[k].as_i64().unwrap_or_default()
+                    + db.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r
+                        .get::<_, i64>(0))?
+            );
         }
     }
     if paths.ai.is_file() {
@@ -100,11 +134,21 @@ fn status(paths: &Files) -> rusqlite::Result<Value> {
             ("indexed_chunks", "ai_chunks"),
             ("indexed_messages", "ai_indexed_messages"),
         ] {
-            out[k] = json!(db.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r
-                .get::<_, i64>(0))?);
+            out[k] = json!(
+                out[k].as_i64().unwrap_or_default()
+                    + db.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r
+                        .get::<_, i64>(0))?
+            );
         }
-        out["last_source_create_time"] =
-            json!(meta(&db, "last_source_create_time")?.unwrap_or_else(|| "0".into()));
+        let mut latest = 0;
+        for key in ["last_source_create_time", "workspace_source_create_time"] {
+            latest = latest.max(
+                meta(&db, key)?
+                    .and_then(|t| t.parse::<i64>().ok())
+                    .unwrap_or_default(),
+            );
+        }
+        out["last_source_create_time"] = json!(latest.to_string());
         out["updated_at"] = json!(meta(&db, "updated_at")?.unwrap_or_default());
         out["last_run"]=db.query_row(
             "SELECT started_at,finished_at,scanned_messages,indexed_messages,skipped_messages,details_json
@@ -135,20 +179,25 @@ fn chats(paths: &Files) -> rusqlite::Result<Value> {
             indexed.insert(key, val);
         }
     }
-    let source = read(&paths.source)?;
-    let mut stmt = source.prepare(
-        "SELECT c.username,c.display_name,c.is_group,COUNT(m.message_uid),MAX(m.create_time)
+    let mut all = vec![];
+    for files in paths.sources() {
+        let source = read(&files.source)?;
+        let mut stmt = source.prepare(
+            "SELECT c.username,c.display_name,c.is_group,COUNT(m.message_uid),MAX(m.create_time)
          FROM chats c LEFT JOIN messages m ON c.username=m.chat_username GROUP BY c.username
          ORDER BY COALESCE(MAX(m.create_time),c.sort_timestamp,c.last_timestamp,0) DESC",
-    )?;
-    let chats=stmt.query_map([],|r|{
+        )?;
+        let chats=stmt.query_map([],|r|{
         let chat=r.get::<_,String>(0)?;
         let latest=r.get::<_,Option<i64>>(4)?;
         Ok(json!({"username":chat,"display_name":r.get::<_,Option<String>>(1)?,"is_group":r.get::<_,i64>(2)?,
             "message_count":r.get::<_,i64>(3)?,"indexed_count":indexed.get(&chat).copied().unwrap_or(0),
             "latest_time":latest,"latest_time_text":local(latest)}))
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(json!({"chats":chats}))
+        all.extend(chats);
+    }
+    all.sort_by_key(|v| std::cmp::Reverse(v["latest_time"].as_i64().unwrap_or_default()));
+    Ok(json!({"chats":all}))
 }
 fn number(v: &Value, key: &str, default: i64, min: i64, max: i64) -> i64 {
     v[key]
@@ -172,7 +221,7 @@ fn handle(paths: &Files, path: &str, p: &Value) -> ResultValue {
     }
     match path {
         "/" | "/api/status" => status(paths),
-        "/api/chats" if !paths.source.is_file() => {
+        "/api/chats" if paths.sources().next().is_none() => {
             return Ok(json!({"chats":[],"error":"source memory db not found"}))
         }
         "/api/chats" => chats(paths),

@@ -21,18 +21,13 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { api, type Notify } from './api';
+import { api, pageData, type Notify } from './api';
+import { useMemoryGroups } from './useMemoryGroups';
 import './DataVault.css';
 
 type Page = 'database' | 'photos';
 type PhotoStatus = 'all' | 'success' | 'failed' | 'pending';
 type ItemStatus = Exclude<PhotoStatus, 'all'>;
-
-interface Chat {
-  username: string;
-  display_name?: string;
-  is_group?: number | boolean;
-}
 
 interface DbInfo {
   exists?: boolean;
@@ -78,6 +73,7 @@ interface ImportResult {
 }
 
 interface Photo {
+  last_run?: { error?: string };
   message_uid: string;
   chat_username?: string;
   analysis_status?: string;
@@ -107,6 +103,7 @@ interface AutoState {
 }
 
 interface PhotosPayload {
+  engine?: string;
   chat_username?: string;
   items?: Photo[];
   stats?: PhotoStats;
@@ -123,6 +120,7 @@ interface RetryBody {
 }
 
 interface RetryResult {
+  results?: {error?: string}[];
   processed?: number;
   success?: number;
   failed?: number;
@@ -396,10 +394,8 @@ function ImportBox({ label, value, state, disabled, running, onChange, onFile, o
 }
 
 export function DataVault({ notify, page }: { notify: Notify; page: Page }) {
-  const [chats, setChats] = useState<Chat[]>([]);
-  const [chat, setChat] = useState<string>('');
-  const [chatsLoading, setChatsLoading] = useState<boolean>(true);
-  const [chatRefresh, setChatRefresh] = useState(0);
+  const directory = useMemoryGroups(false);
+  const { chat, groups: chats, pending: chatsLoading } = directory;
   const [loadError, setLoadError] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
 
@@ -426,38 +422,12 @@ export function DataVault({ notify, page }: { notify: Notify; page: Page }) {
   const dbSeq = useRef<number>(0);
   const photoSeq = useRef<number>(0);
   const detailRef = useRef<HTMLElement | null>(null);
-
-  useEffect(() => {
-    let alive = true;
-    setChatsLoading(true);
-    setLoadError('');
-    api<{ chats?: Chat[] }>('/api/chats')
-      .then((r) => {
-        if (!alive) return;
-        const list = (Array.isArray(r.chats) ? r.chats : []).filter(
-          (c) =>
-            typeof c?.username === 'string' &&
-            c.username.trim() &&
-            (c.is_group === true ||
-              c.is_group === 1 ||
-              (c.is_group == null && c.username.endsWith('@chatroom'))),
-        );
-        setChats(list);
-        setChat((prev) => (list.some((c) => c.username === prev) ? prev : list[0]?.username || ''));
-      })
-      .catch((e: unknown) => {
-        if (alive) setLoadError(`暂时无法读取群组，请检查消息同步服务。 ${errMsg(e)}`);
-      })
-      .finally(() => {
-        if (alive) setChatsLoading(false);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [chatRefresh]);
+  const uploadInput = useRef<HTMLInputElement | null>(null);
 
   const loadDatabase = useCallback(async (target: string): Promise<void> => {
     if (!target) {
+      ++dbSeq.current;
+      setDbLoading(false);
       setOverview(null);
       return;
     }
@@ -487,6 +457,9 @@ export function DataVault({ notify, page }: { notify: Notify; page: Page }) {
   const loadPhotos = useCallback(
     async (target: string, status: PhotoStatus, start: number): Promise<void> => {
       if (!target) {
+        ++photoSeq.current;
+        setPhotoLoading(false);
+        setAutoSettings(null);
         setPhotos(null);
         return;
       }
@@ -500,12 +473,14 @@ export function DataVault({ notify, page }: { notify: Notify; page: Page }) {
           limit: String(PAGE_SIZE),
           offset: String(start),
         });
-        const [data, settings] = await Promise.all([
-          api<PhotosPayload>(`/api/photos?${params.toString()}`),
-          api<{ config?: { skills?: { image_understanding?: AutoSettings } } }>('/api/status-lite')
-            .then((r) => r.config?.skills?.image_understanding ?? null)
-            .catch(() => null),
-        ]);
+        // The image list does not depend on the optional automation settings.
+        void pageData<{ config?: { skills?: { image_understanding?: AutoSettings } } }>('/api/status-lite')
+          .then((r) => r.config?.skills?.image_understanding ?? null)
+          .catch(() => null)
+          .then((settings) => {
+            if (id === photoSeq.current) setAutoSettings(settings);
+          });
+        const data = await api<PhotosPayload>(`/api/photos?${params.toString()}`);
         if (id !== photoSeq.current) return;
         if (data.chat_username !== target || !Array.isArray(data.items))
           throw new Error('照片列表缺少目标群数据');
@@ -518,7 +493,6 @@ export function DataVault({ notify, page }: { notify: Notify; page: Page }) {
           )
           .map(normalizePhoto);
         setPhotos({ ...data, items });
-        setAutoSettings(settings);
         setSelectedUid((prev) =>
           items.some((p) => p.message_uid === prev) ? prev : items[0]?.message_uid || '',
         );
@@ -544,9 +518,9 @@ export function DataVault({ notify, page }: { notify: Notify; page: Page }) {
   }, [page, chat, photoStatus, offset, loadPhotos]);
 
   const chatName =
+    chats.find(c=>c.username===chat)?.display_name ||
     photos?.chat_display_name ||
     overview?.chat_display_name ||
-    chats.find((c) => c.username === chat)?.display_name ||
     chat ||
     '--';
 
@@ -565,7 +539,7 @@ export function DataVault({ notify, page }: { notify: Notify; page: Page }) {
   const onChatChange = (e: ChangeEvent<HTMLSelectElement>): void => {
     dbSeq.current++;
     photoSeq.current++;
-    setChat(e.target.value);
+    directory.select(e.target.value);
     setOffset(0);
     setQuery('');
     setLoadError('');
@@ -584,8 +558,9 @@ export function DataVault({ notify, page }: { notify: Notify; page: Page }) {
   };
 
   const refresh = (): void => {
-    if (!chat) setChatRefresh((n) => n + 1);
-    else if (page === 'database') void loadDatabase(chat);
+    directory.refresh();
+    if (!chat) return;
+    if (page === 'database') void loadDatabase(chat);
     else void loadPhotos(chat, photoStatus, offset);
   };
 
@@ -627,13 +602,13 @@ export function DataVault({ notify, page }: { notify: Notify; page: Page }) {
       const key = m.database === 'memory' ? 'memory' : 'ai';
       let g = groups.find((x) => x.key === key);
       if (!g) {
-        g = { key, label: key === 'memory' ? '原始微信记忆库' : 'AI 派生记忆库', items: [] };
+        g = { key, label: key === 'memory' ? (chat.startsWith('ws_')?'工作台消息库':'原始微信记忆库') : 'AI 派生记忆库', items: [] };
         groups.push(g);
       }
       g.items.push(m);
     }
     return groups;
-  }, [modules]);
+  }, [modules,chat]);
 
   const totalScoped = useMemo(() => modules.reduce((s, m) => s + Number(m.scoped_rows || 0), 0), [modules]);
   const selectedStats = useMemo(() => {
@@ -773,9 +748,9 @@ export function DataVault({ notify, page }: { notify: Notify; page: Page }) {
     const bits: string[] = [];
     if (autoEnabled && (autoSettings?.enabled === false || autoSettings?.auto_enabled === false))
       bits.push('本群已选择，请在技能管理启用图片理解和自动处理');
-    else if (autoEnabled) bits.push('本群已开启自动入库');
+    else if (autoEnabled) bits.push('本群已开启自动解析');
     else if (autoEnabled === null) bits.push('自动入库状态未同步');
-    else bits.push('自动入库未开启');
+    else bits.push('自动解析未开启');
     if (a.running) bits.push('全局任务运行中');
     if (a.last_processed && autoEnabled) {
       bits.push(
@@ -786,6 +761,26 @@ export function DataVault({ notify, page }: { notify: Notify; page: Page }) {
     if (a.last_error) bits.push(`任务错误 ${photoText(a.last_error)}`);
     return bits.join(' · ');
   }, [photos, autoEnabled, autoSettings]);
+
+  const uploadOriginal = (file:File) => run('upload',async () => {
+    if (!chat || !photos || photos.chat_username!==chat) throw new Error('请先核对所属群');
+    if (!file.size || file.size>8_000_000) throw new Error('请选择 8 MB 以内的原图');
+    if((autoEnabled||photos.auto?.enabled) && photos.engine!=='ocr' && !window.confirm('本群开启了自动解析，原图将交给已配置的视觉模型。确认上传到「'+chatName+'」？'))return;
+    const seq=photoSeq.current;
+    const base64=await new Promise<string>((resolve,reject)=>{
+      const reader=new FileReader();
+      reader.onload=()=>resolve(String(reader.result).split(',')[1] || '');
+      reader.onerror=()=>reject(new Error('无法读取图片'));
+      reader.readAsDataURL(file);
+    });
+    if(seq!==photoSeq.current) return;
+    const result=await api<{message_uid:string;chat_username:string;duplicate:boolean}>('/api/photos/upload',{chat,base64});
+    if (seq!==photoSeq.current) return;
+    if (!result.message_uid || result.chat_username!==chat) throw new Error('无法核对照片归属，请刷新查看');
+    setPhotoStatus('all');setOffset(0);setQuery('');setSelectedUid(result.message_uid);
+    if (offset===0 && photoStatus==='all') await loadPhotos(chat,'all',0);
+    notify(result.duplicate?'该照片已存在，无需重复导入':'已保存到「'+chatName+'」，未向微信发送');
+  });
 
   const selectPhoto = (uid: string): void => {
     setSelectedUid(uid);
@@ -808,7 +803,7 @@ export function DataVault({ notify, page }: { notify: Notify; page: Page }) {
       } else {
         const kind = opts.failedOnly ? '解析失败' : '待解析';
         const ok = window.confirm(
-          `将在「${chatName}」最近 300 张图片中选取最多 ${retryLimit} 张${kind}的图片，交给图片理解模型。当前页的搜索条件不适用于批量解析，可能产生调用费用。\n\n确认继续？`,
+          `将在「${chatName}」选取最多 ${retryLimit} 张${kind}的图片，交给图片理解模型。当前页的搜索条件不适用于批量解析，可能产生调用费用。\n\n确认继续？`,
         );
         if (!ok) return;
       }
@@ -816,10 +811,11 @@ export function DataVault({ notify, page }: { notify: Notify; page: Page }) {
       if (opts.uid) body.message_uids = [opts.uid];
       if (opts.failedOnly) body.failed_only = true;
       if (opts.pendingOnly) body.pending_only = true;
-      setPhotoAction('正在调用图片理解模型…');
+      setPhotoAction('正在解析图片…');
       try {
         const r = await api<RetryResult>('/api/photos/retry', body);
-        const msg = `完成 ${fmtNumber(r.processed)} 张 · 成功 ${fmtNumber(r.success)} · 失败 ${fmtNumber(r.failed)}`;
+        const reason=r.results?.find(item=>item.error)?.error;
+        const msg = `完成 ${fmtNumber(r.processed)} 张 · 成功 ${fmtNumber(r.success)} · 失败 ${fmtNumber(r.failed)}`+(reason?' · '+reason:'');
         setPhotoAction(msg);
         notify(msg, Number(r.failed || 0) > 0 && Number(r.success || 0) === 0);
       } catch (e: unknown) {
@@ -852,17 +848,16 @@ export function DataVault({ notify, page }: { notify: Notify; page: Page }) {
       await loadPhotos(chat, photoStatus, offset);
     });
 
-  // The backend run-once endpoint processes all configured groups.
-  // Keep it separate from enabling the current group's regular schedule.
+  // A manual run is scoped to the currently selected group.
   const runAuto = () =>
     run('auto-run', async () => {
       if (
         !window.confirm(
-          '此操作会立即检查所有已开启自动入库的群，并向图片理解模型发送待处理图片，可能产生费用。确认执行？',
+          '现在检查「'+chatName+'」的待处理原图。使用视觉模型时可能产生费用，确认执行？',
         )
       )
         return;
-      const r = await api<AutoRunResult>('/api/photos/auto-run', {});
+      const r = await api<AutoRunResult>('/api/photos/auto-run', {chat});
       setPhotoAction(
         r.skipped
           ? '本轮跳过，暂无任务或技能未开启'
@@ -891,7 +886,7 @@ export function DataVault({ notify, page }: { notify: Notify; page: Page }) {
     });
 
   const loading = page === 'database' ? dbLoading : photoLoading;
-  const locked = busy !== null || loading;
+  const locked = busy !== null || loading || chatsLoading || !!directory.error || !chat;
   const spin = (key: string, icon: ReactNode): ReactNode =>
     busy === key ? <Loader2 size={14} className="dv-spin" /> : icon;
 
@@ -902,7 +897,9 @@ export function DataVault({ notify, page }: { notify: Notify; page: Page }) {
         text={
           chatsLoading
             ? '正在加载群组…'
-            : loadError || '尚无已同步的群组。请在服务状态中检查消息同步，然后点击刷新。'
+            : chats.length
+              ? '请在上方选择群组。'
+              : '没有可用的群目录。请先在「群组与成员」核对已识别的群，再刷新。'
         }
       />
     </section>
@@ -959,7 +956,7 @@ export function DataVault({ notify, page }: { notify: Notify; page: Page }) {
         ) : (
           <Empty
             icon={dbLoading ? <Loader2 size={24} className="dv-spin" /> : <Database size={24} />}
-            text={dbLoading ? '正在读取数据库信息…' : '等待数据库信息'}
+            text={dbLoading || chatsLoading ? '正在读取数据库信息…' : '等待数据库信息'}
           />
         )}
       </section>
@@ -1046,7 +1043,7 @@ export function DataVault({ notify, page }: { notify: Notify; page: Page }) {
         ) : (
           <Empty
             icon={dbLoading ? <Loader2 size={24} className="dv-spin" /> : <Layers size={24} />}
-            text={dbLoading ? '加载中…' : '暂无模块'}
+            text={dbLoading || chatsLoading ? '加载中…' : '暂无模块'}
           />
         )}
         <footer className="dv-foot">
@@ -1115,6 +1112,11 @@ export function DataVault({ notify, page }: { notify: Notify; page: Page }) {
   const photoView = (
     <>
       <section className="panel dv-section dv-photo-top">
+        <input type="file" ref={uploadInput} hidden accept="image/png,image/jpeg,image/gif,image/webp"
+          onChange={e=>{const file=e.target.files?.[0];e.target.value='';if (file) void uploadOriginal(file);}} />
+        <button type="button" className="btn primary" disabled={locked||!chat||!photos||photos.chat_username!==chat} onClick={()=>uploadInput.current?.click()}>
+          {spin('upload',<Upload size={15}/>)} 上传原图
+        </button>
         <div className="dv-filters" role="tablist" aria-label="解析状态筛选">
           {STATUS_FILTERS.map((f) => (
             <button
@@ -1123,7 +1125,7 @@ export function DataVault({ notify, page }: { notify: Notify; page: Page }) {
               role="tab"
               aria-selected={photoStatus === f.key}
               className={`dv-pill ${f.key} ${photoStatus === f.key ? 'on' : ''}`}
-              disabled={locked}
+              disabled={busy !== null}
               onClick={() => {
                 setOffset(0);
                 setPhotoStatus(f.key);
@@ -1164,14 +1166,15 @@ export function DataVault({ notify, page }: { notify: Notify; page: Page }) {
           <span className="dv-switch-text">
             <strong>
               <Zap size={13} />
-              自动入库
+              自动解析
             </strong>
-            <small>新图片自动解析</small>
+            <small>解析已入库的原图</small>
           </span>
         </label>
         <p className="dv-auto-state">
           {busy === 'auto' && <Loader2 size={12} className="dv-spin" />}
-          <span>{autoText}</span>
+          <span>{autoText}{photos?.engine==='ocr'?' · 本地 OCR 只提取中英文文字':photos?.engine==='remote'?' · 视觉模型解析':''}</span>
+          <span>支持手动上传及已同步的图片文件。微信的「[图片]」文字占位不含原图。</span>
           {photoAction && <span className="dv-action">{photoAction}</span>}
         </p>
         <div className="dv-retry">
@@ -1181,7 +1184,7 @@ export function DataVault({ notify, page }: { notify: Notify; page: Page }) {
             disabled={!autoEnabled || locked || photos?.auto?.running}
             onClick={() => void runAuto()}
           >
-            {spin('auto-run', <Zap size={14} />)}立即检查已开启的群
+            {spin('auto-run', <Zap size={14} />)}立即检查本群
           </button>
           <select
             value={retryLimit}
@@ -1269,7 +1272,7 @@ export function DataVault({ notify, page }: { notify: Notify; page: Page }) {
             ) : (
               <Empty
                 icon={photoLoading ? <Loader2 size={26} className="dv-spin" /> : <ImageOff size={26} />}
-                text={photoLoading ? '正在加载图片…' : query ? '没有匹配的图片' : '当前筛选没有图片'}
+                text={photoLoading || chatsLoading ? '正在加载图片…' : query ? '没有匹配的图片' : '当前筛选没有图片'}
               />
             )}
           </div>
@@ -1343,7 +1346,7 @@ export function DataVault({ notify, page }: { notify: Notify; page: Page }) {
                   </div>
                   <h4>解析内容</h4>
                   <p className={`dv-text ${st === 'failed' ? 'bad' : ''}`}>
-                    {selectedPhoto.summary || selectedPhoto.media_error || '还没有解析内容'}
+                    {selectedPhoto.summary || selectedPhoto.last_run?.error || selectedPhoto.media_error || '还没有解析内容'}
                   </p>
                   <h4>标签</h4>
                   <div className="dv-tags strong">
@@ -1354,6 +1357,7 @@ export function DataVault({ notify, page }: { notify: Notify; page: Page }) {
                     )}
                   </div>
                   <h4>原消息文字</h4>
+                  <button className="btn" type="button" onClick={()=>void copyText(chat)}>复制群标识</button>
                   <p className="dv-text">{selectedPhoto.text || '[图片消息]'}</p>
                   <details className="dv-json">
                     <summary>详情 JSON</summary>
@@ -1433,8 +1437,8 @@ export function DataVault({ notify, page }: { notify: Notify; page: Page }) {
             <MessagesSquare size={13} />
             群组范围
           </span>
-          <select value={chat} onChange={onChatChange} disabled={chatsLoading || !chats.length || locked}>
-            {!chats.length && <option value="">{chatsLoading ? '加载中…' : '暂无群组'}</option>}
+          <select value={chat} onChange={onChatChange} disabled={chatsLoading || !chats.length || busy !== null}>
+            {!chat && <option value="">{chatsLoading ? '核对群组…' : directory.error ? '读取失败' : chats.length ? '选择群组' : '暂无群组'}</option>}
             {chats.map((c) => (
               <option key={c.username} value={c.username}>
                 {c.display_name || c.username}
@@ -1451,13 +1455,13 @@ export function DataVault({ notify, page }: { notify: Notify; page: Page }) {
             {page === 'database' ? <Database size={13} /> : <ImageIcon size={13} />}
             {page === 'database' ? '记忆数据库' : '照片记忆'}
           </span>
-          <small title={chatName}>{chatName}</small>
+          <small title={chatName}>{chatName}{chat.startsWith('ws_')?' · 工作台记录':''}</small>
         </div>
         <button
           type="button"
           className="btn dv-icon-btn"
           onClick={refresh}
-          disabled={locked || chatsLoading}
+          disabled={busy !== null || loading || chatsLoading}
           title="刷新"
           aria-label="刷新"
         >
@@ -1465,7 +1469,11 @@ export function DataVault({ notify, page }: { notify: Notify; page: Page }) {
         </button>
       </section>
 
-      {!chat ? (
+      {directory.error ? (
+        <section className="panel" role="alert">
+          <Empty icon={<AlertTriangle size={20} />} text={`群目录读取失败，请刷新重试。 ${directory.error}`} />
+        </section>
+      ) : !chat && !chatsLoading ? (
         noChat
       ) : loadError ? (
         <section className="panel">

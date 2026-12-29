@@ -1,0 +1,15 @@
+.skill-health {
+  font-size: 13px;
+  line-height: 1.6;
+  margin: 0 0 14px;
+  padding: 10px 13px;
+  background: #f4f6f5;
+  border-radius: 10px;
+  color: #435850;
+  overflow-wrap: anywhere;
+}
+.skill-health b { margin-right: 5px; }
+.skill-health.compact { padding: 5px 8px; margin: 6px 0; font-size: 12px; }
+.skill-health.blocked, .skill-health.failed { background: #fff4de; color: #864000; }
+.skill-health.verified { background: #e9f6ee; color: #145836; }
+.ss-preview { display: block; max-height: 220px; max-width: 100%; object-fit: contain; margin: 10px auto; }

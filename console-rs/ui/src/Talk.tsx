@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { api, type Notify } from './api'
+import { api, pageData, type Notify } from './api'
 import {
   Check,
   Clock3,
@@ -125,6 +125,7 @@ export function Talk({ notify }: { notify: Notify }) {
   const [cfg, setCfg] = useState<Row>(),
     [saved, setSaved] = useState(''),
     [busy, setBusy] = useState(false),
+    [readingGroups, setReadingGroups] = useState(true),
     [err, setErr] = useState(''),
     [known, setKnown] = useState<Record<string, string>>({}),
     [target, setTarget] = useState(''),
@@ -146,11 +147,16 @@ export function Talk({ notify }: { notify: Notify }) {
     setBusy(true)
     setErr('')
     try {
-      const [status, list, index] = await Promise.all([
-        api('/api/status-lite'),
+      const initial = !cfg && !err
+      const directory = Promise.all([
         api('/api/chats?limit=500').catch(() => ({})),
         api('/v1/rules').catch(() => ({})),
       ])
+      const status = await pageData('/api/status-lite', !initial)
+      hydrate(status.config)
+      setBusy(false)
+      setReadingGroups(true)
+      const [list, index] = await directory
       const chats: Record<string, string> = Object.create(null)
       for (const r of list.chats || [])
         if (r.username && (r.is_group || r.username.endsWith('@chatroom')))
@@ -164,11 +170,11 @@ export function Talk({ notify }: { notify: Notify }) {
         chats[id] ??= id
       setKnown(chats)
       setTarget(Object.keys(chats)[0] || '')
-      hydrate(status.config)
     } catch (e: any) {
       setErr(e.message)
     } finally {
       setBusy(false)
+      setReadingGroups(false)
     }
   }
   useEffect(() => {
@@ -191,15 +197,59 @@ export function Talk({ notify }: { notify: Notify }) {
       active = false
     }
   }, [target, tab])
+  const tabs = (
+    <div className="talk-tabs" role="group" aria-label="全局策略分区">
+      {(['默认模式', '运行与频率', '群与成员', '评分说明'] as const).map((v, i) => {
+        const Icon = [SlidersHorizontal, Clock3, UsersRound, ShieldCheck][i]
+        return (
+          <button type="button" key={v} aria-pressed={tab === v} onClick={() => setTab(v)}>
+            <Icon size={16} />
+            {v}
+          </button>
+        )
+      })}
+    </div>
+  )
+  const scores = tab === '评分说明' && (
+    <>
+      <h3>
+        <ShieldCheck size={17} /> 消息如何判定
+      </h3>
+      <p>
+        明确 @
+        本人优先，跳过主动和被动两类限频。同一成员在时限内继续向助手提问时使用被动回复限额，换话题能否继续跟进取决于本群设置。向全群求助按主动接话处理，转问其他人则跳过。开启语义判断后，模型可核对评分区间内的普通消息和已启用的含蓄追问。
+      </p>
+      <div className="talk-scores">
+        {table.map(([n, score, h]) => (
+          <div key={n}>
+            <strong>{n}</strong>
+            <b>{score}</b>
+            <small>{h}</small>
+          </div>
+        ))}
+      </div>
+      <a href="#automation?view=simulate">在目标群模拟判定 →</a>
+    </>
+  )
   if (!cfg)
     return (
-      <div className="panel talk-loading">
-        {err || '正在读取接话设置…'}{' '}
-        {err && (
-          <button className="btn" onClick={load}>
-            重新加载
-          </button>
-        )}
+      <div className="talk-page">
+        <section className="panel talk-section">
+          <h3>全群默认值</h3>
+          {tabs}
+          {tab === '评分说明' ? (
+            scores
+          ) : (
+            <p role="status">
+              {err || '正在核对' + tab + '…'}
+              {err && (
+                <button className="btn" onClick={load}>
+                  重新加载
+                </button>
+              )}
+            </p>
+          )}
+        </section>
       </div>
     )
   const sender = cfg.reply_sender,
@@ -239,7 +289,7 @@ export function Talk({ notify }: { notify: Notify }) {
   const invalid = validate(cfg, known)
   async function save(e: React.FormEvent) {
     e.preventDefault()
-    if (!cfg || busy || invalid || (!dirty && !sender.enabled)) return
+    if (!cfg || busy || readingGroups || invalid || (!dirty && !sender.enabled)) return
     const values = structuredClone(cfg)
     values.reply_sender.allowed_chats = lines(names)
     if (sender.enabled) {
@@ -272,7 +322,7 @@ export function Talk({ notify }: { notify: Notify }) {
             <div className="inline">
               <button
                 type="button"
-                disabled={busy}
+                disabled={busy || readingGroups}
                 className="btn"
                 onClick={() => {
                   if (!dirty || confirm('放弃本页未保存的更改并刷新？')) void load()
@@ -281,9 +331,12 @@ export function Talk({ notify }: { notify: Notify }) {
                 <RefreshCw size={15} />
                 刷新
               </button>
-              <button className="btn primary" disabled={busy || !!invalid || (!dirty && !sender.enabled)}>
+              <button
+                className="btn primary"
+                disabled={busy || readingGroups || !!invalid || (!dirty && !sender.enabled)}
+              >
                 <Check size={16} />
-                {busy ? '保存中…' : '保存策略'}
+                {busy ? '处理中…' : '保存策略'}
               </button>
             </div>
           </div>
@@ -296,17 +349,7 @@ export function Talk({ notify }: { notify: Notify }) {
           {sender.enabled && (
             <p className="talk-warning">检测到其他发送进程。保存后将关闭它，避免重复接话。</p>
           )}
-          <div className="talk-tabs" role="group" aria-label="全局策略分区">
-            {(['默认模式', '运行与频率', '群与成员', '评分说明'] as const).map((v, i) => {
-              const Icon = [SlidersHorizontal, Clock3, UsersRound, ShieldCheck][i]
-              return (
-                <button type="button" key={v} aria-pressed={tab === v} onClick={() => setTab(v)}>
-                  <Icon size={16} />
-                  {v}
-                </button>
-              )
-            })}
-          </div>
+          {tabs}
           {tab === '默认模式' && (
             <>
               <div className="talk-modes">
@@ -385,7 +428,8 @@ export function Talk({ notify }: { notify: Notify }) {
               </div>
             </>
           )}
-          {tab === '群与成员' && (
+          {tab === '群与成员' && readingGroups && <p role="status">正在核对可配置的群组…</p>}
+          {tab === '群与成员' && !readingGroups && (
             <>
               <details className="talk-allowed">
                 <summary>
@@ -575,27 +619,7 @@ export function Talk({ notify }: { notify: Notify }) {
               )}
             </>
           )}
-          {tab === '评分说明' && (
-            <>
-              <h3>
-                <ShieldCheck size={17} /> 消息如何判定
-              </h3>
-              <p>
-                明确 @
-                本人优先，跳过主动和被动两类限频。同一成员在时限内继续向助手提问时使用被动回复限额，换话题能否继续跟进取决于本群设置。向全群求助按主动接话处理，转问其他人则跳过。开启语义判断后，模型可核对评分区间内的普通消息和已启用的含蓄追问。
-              </p>
-              <div className="talk-scores">
-                {table.map(([n, score, h]) => (
-                  <div key={n}>
-                    <strong>{n}</strong>
-                    <b>{score}</b>
-                    <small>{h}</small>
-                  </div>
-                ))}
-              </div>
-              <a href="#automation?view=simulate">在目标群模拟判定 →</a>
-            </>
-          )}
+          {scores}
         </div>
       </fieldset>
     </form>

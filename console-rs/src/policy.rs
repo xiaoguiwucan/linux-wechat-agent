@@ -309,9 +309,24 @@ pub async fn plan(
     pacing::apply(&cfg, &input, &mut output, lane_counts, traffic);
     threads::apply(&scoped, &input, &mut output);
     if output["decision"] == "reply" {
-        match compose(s, &scoped, &input, &output).await {
+        let response = match crate::skills::reply(s, &scoped, &input, &output).await {
+            Some(skill) => Ok(skill),
+            None => compose(s, &scoped, &input, &output).await,
+        };
+        match response {
             Ok(v) => {
                 output["greeting_fallback"] = json!(v["greeting_fallback"] == true);
+                for key in [
+                    "skill_id",
+                    "skill_status",
+                    "skill_run_id",
+                    "sticker_label",
+                    "skill_signature",
+                ] {
+                    if let Some(value) = v.get(key) {
+                        output[key] = value.clone();
+                    }
+                }
                 output["reply"] = v["reply"].clone();
                 output["send_delay_seconds"] = v["send_delay_seconds"].clone();
             }
@@ -513,6 +528,9 @@ pub fn decision(v: &Value, chat: &str) -> Value {
         "task_topic",
         "task_goal",
         "task_constraints",
+        "skill_id",
+        "skill_status",
+        "skill_run_id",
         "semantic_candidate",
         "semantic_reason",
         "session_state",

@@ -34,7 +34,8 @@ import {
   Users,
   X,
 } from 'lucide-react'
-import { api, type Notify } from './api'
+import { api, pageData, type Notify } from './api'
+import { useMemoryGroups } from './useMemoryGroups'
 import './MemoryHub.css'
 
 type Dict = Record<string, unknown>
@@ -52,11 +53,6 @@ type ReviewFn = (
   fields: Dict,
   label: string,
 ) => Promise<void>
-
-interface ChatItem {
-  username: string
-  display_name?: string
-}
 
 interface BaseItem {
   item_id?: Id
@@ -115,6 +111,17 @@ interface Edge extends BaseItem {
   relation?: string
   target_node?: string
   weight?: number
+}
+
+interface ExtractionRun {
+  ok?: boolean
+  started_at?: string
+  finished_at?: string | null
+  chat_username?: string
+  message_count?: number
+  facts_count?: number
+  people_count?: number
+  error?: string
 }
 
 interface Semantic {
@@ -852,6 +859,33 @@ function FactDetail({
   )
 }
 
+function LatestExtraction({ run, group }: { run: ExtractionRun; group?: string }) {
+  const finished = !!run.finished_at
+  const success = finished && run.ok === true
+  const failed = finished && run.ok === false
+  const Icon = success ? CheckCircle2 : failed ? AlertTriangle : Clock
+  return (
+    <div className={'panel mh-run' + (failed ? ' failed' : '')} role="status">
+      <strong>
+        <Icon size={16} /> 最近提取{success ? '成功' : failed ? '失败' : '未确认完成'}
+      </strong>
+      {group && <span>{group}</span>}
+      <span>
+        {finished ? '完成' : '开始'}于 {fmtTime(run.finished_at || run.started_at) || '未知时间'}
+      </span>
+      <span>{fmtNum(num(run.message_count))} 条消息</span>
+      {success && (
+        <>
+          <span>{fmtNum(num(run.facts_count))} 条事实</span>
+          <span>{fmtNum(num(run.people_count))} 个人物</span>
+        </>
+      )}
+      {failed && <span>{run.error || '请核对模型状态后重试。'}</span>}
+      {!finished && <span>刷新查看结果</span>}
+    </div>
+  )
+}
+
 export function MemoryHub({ notify }: { notify: Notify }) {
   const notifyRef = useRef<Notify>(notify)
   useEffect(() => {
@@ -863,8 +897,10 @@ export function MemoryHub({ notify }: { notify: Notify }) {
   const sayError = useCallback((message: string): void => say(message, true), [say])
 
   const [tab, setTab] = useState<Tab>('people')
-  const [chats, setChats] = useState<ChatItem[]>([])
-  const [chat, setChat] = useState<string>('')
+  const chatGroups = useMemoryGroups(true)
+  const { chat } = chatGroups
+  const [latestRun, setLatestRun] = useState<ExtractionRun>()
+  const [memoryError, setMemoryError] = useState('')
   const [semantic, setSemantic] = useState<Semantic | null>(null)
   const [loading, setLoading] = useState<boolean>(false)
   const [showDisabled, setShowDisabled] = useState<boolean>(true)
@@ -887,63 +923,57 @@ export function MemoryHub({ notify }: { notify: Notify }) {
   const personDetailRef = useRef<HTMLDivElement>(null)
   const factDetailRef = useRef<HTMLDivElement>(null)
 
-  const loadMemory = useCallback(
-    async (target: string): Promise<void> => {
-      const seq = ++reqRef.current
-      setLoading(true)
+  const loadMemory = useCallback(async (target: string): Promise<void> => {
+    const seq = ++reqRef.current
+    setLoading(true)
+    setMemoryError('')
+    try {
+      const res = await api<Dict>(`/api/memory/review?chat=${encodeURIComponent(target)}`)
+      if (seq !== reqRef.current) return
+      const run = Array.isArray(res.runs) ? res.runs[0] : undefined
+      setLatestRun(
+        isObj(run) && (!target || !run.chat_username || run.chat_username === target) ? run : undefined,
+      )
+      setSemantic(extractSemantic(res))
+    } catch (e) {
+      if (seq === reqRef.current) setMemoryError(errMsg(e))
+    } finally {
+      if (seq === reqRef.current) setLoading(false)
+    }
+  }, [])
+
+  const loadConfig = useCallback(
+    async (fresh = true): Promise<void> => {
+      setConfigLoading(true)
       try {
-        const res = await api<Dict>(`/api/memory/review?chat=${encodeURIComponent(target)}`)
-        if (seq === reqRef.current) setSemantic(extractSemantic(res))
+        const res = await pageData<{ config?: Dict }>('/api/status-lite', fresh)
+        setConfig(isObj(res.config) ? res.config : {})
+        setDraft({})
       } catch (e) {
-        if (seq === reqRef.current) say(`读取记忆失败：${errMsg(e)}`, true)
+        say(`读取配置失败：${errMsg(e)}`, true)
       } finally {
-        if (seq === reqRef.current) setLoading(false)
+        setConfigLoading(false)
       }
     },
     [say],
   )
 
-  const loadChats = useCallback(async (): Promise<void> => {
-    try {
-      const res = await api<{ chats?: ChatItem[] }>('/api/chats')
-      setChats(Array.isArray(res.chats) ? res.chats.filter((c) => isObj(c) && str(c.username)) : [])
-    } catch (e) {
-      say(`读取会话列表失败：${errMsg(e)}`, true)
-    }
-  }, [say])
-
-  const loadConfig = useCallback(async (): Promise<void> => {
-    setConfigLoading(true)
-    try {
-      const res = await api<{ config?: Dict }>('/api/status-lite')
-      setConfig(isObj(res.config) ? res.config : {})
-      setDraft({})
-    } catch (e) {
-      say(`读取配置失败：${errMsg(e)}`, true)
-    } finally {
-      setConfigLoading(false)
-    }
-  }, [say])
+  useEffect(() => {
+    void loadConfig(false)
+  }, [loadConfig])
 
   useEffect(() => {
-    void loadChats()
-    void loadConfig()
-  }, [loadChats, loadConfig])
-
-  useEffect(() => {
-    void loadMemory(chat)
-  }, [chat, loadMemory])
-
-  const chatGroups = useMemo(() => {
-    const groups = chats.filter((c) => c.username.endsWith('@chatroom'))
-    return { groups }
-  }, [chats])
+    if (!chatGroups.pending && !chatGroups.error) void loadMemory(chat)
+    return () => {
+      ++reqRef.current
+    }
+  }, [chat, loadMemory, chatGroups.pending, chatGroups.error])
 
   const data = useMemo(
     () => ({
       people: visible<Person>(semantic?.people, showDisabled),
       facts: visible<Fact>(semantic?.facts, showDisabled),
-      summaries: visible<Summary>(semantic?.summaries, showDisabled),
+      summaries: visible<Summary>(semantic?.summaries, showDisabled).filter((row) => row.synthetic !== true),
       edges: visible<Edge>(semantic?.edges, showDisabled),
     }),
     [semantic, showDisabled],
@@ -1171,19 +1201,27 @@ export function MemoryHub({ notify }: { notify: Notify }) {
       return
     setBusy('extract')
     try {
-      await api('/api/extract-memory', { chat, limit: extract.limit, batch_size: extract.batch_size })
-      await loadMemory(chat)
-      say('记忆已提取')
+      const result = await api('/api/extract-memory', {
+        chat,
+        limit: extract.limit,
+        batch_size: extract.batch_size,
+      })
+      if (result.ok !== true || result.chat_username !== chat || !result.run_id)
+        throw new Error('未确认提取结果，请核对最近一次记录。')
+      say('已处理 ' + fmtNum(num(result.message_count)) + ' 条消息')
     } catch (e) {
       say(errMsg(e), true)
     } finally {
+      await loadMemory(chat)
       setBusy('')
     }
   }
 
   const onChatChange = (e: ChangeEvent<HTMLSelectElement>): void => {
     setSemantic(null)
-    setChat(e.target.value)
+    setLatestRun(undefined)
+    ++reqRef.current
+    chatGroups.select(e.target.value)
     setPersonSel('')
     setFactSel('')
     setFocus('')
@@ -1298,20 +1336,33 @@ export function MemoryHub({ notify }: { notify: Notify }) {
     },
   ]
 
-  const firstLoad = loading && semantic === null
+  const firstLoad = (loading || chatGroups.pending) && semantic === null
+  const selectedGroup = chatGroups.groups.find((row) => row.username === chat)
+  const source = chat ? selectedGroup : chatGroups.groups.find((row) => row.source === 'workspace')
 
   return (
     <section className="panel-MemoryHub">
       <div className="mh-toolbar panel">
         <label className="mh-select">
           <Users size={15} />
-          <select disabled={!!busy} value={chat} onChange={onChatChange} aria-label="选择群聊">
-            <option value="">全部群聊</option>
+          <select
+            disabled={!!busy || chatGroups.pending}
+            value={chat}
+            onChange={onChatChange}
+            aria-label="选择群聊"
+          >
+            <option value="">{chatGroups.pending && !chat ? '核对群组…' : '全部群聊'}</option>
             {chatGroups.groups.length > 0 && (
               <optgroup label={`群聊（${chatGroups.groups.length}）`}>
                 {chatGroups.groups.map((c) => (
                   <option key={c.username} value={c.username}>
                     {c.display_name || c.username}
+                    {c.display_name &&
+                    chatGroups.groups.some(
+                      (other) => other.username !== c.username && other.display_name === c.display_name,
+                    )
+                      ? ' · ' + c.username
+                      : ''}
                   </option>
                 ))}
               </optgroup>
@@ -1328,13 +1379,32 @@ export function MemoryHub({ notify }: { notify: Notify }) {
             {showDisabled ? <Eye size={14} /> : <EyeOff size={14} />}
             <span>{showDisabled ? '含已禁用' : '仅启用'}</span>
           </button>
-          <button type="button" className="btn" onClick={() => void loadMemory(chat)} disabled={loading}>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => {
+              setSemantic(null)
+              chatGroups.refresh()
+            }}
+            disabled={loading || !!busy || chatGroups.pending}
+          >
             <RefreshCw size={14} className={loading ? 'mh-spin' : ''} />
             <span>刷新</span>
           </button>
         </div>
       </div>
 
+      {source && (
+        <small className="mh-muted">
+          <strong>{source.source === 'workspace' ? '工作台收录' : '微信归档'}</strong>
+          {' · '}
+          {source.source_note ||
+            (source.source === 'workspace'
+              ? '仅收录已核验群中收到且带发言者的消息，普通记录保留 30 天。'
+              : '仅显示已导入归档中的记录。')}
+          {selectedGroup?.archived_only && ' 当前仅保留历史记录。'}
+        </small>
+      )}
       <div className="mh-stats">
         {stats.map((s) => (
           <div key={s.key} className={`mh-stat ${s.tone}`}>
@@ -1365,7 +1435,14 @@ export function MemoryHub({ notify }: { notify: Notify }) {
         ))}
       </nav>
 
-      {firstLoad && tab !== 'layers' ? (
+      {(chatGroups.error || memoryError) && tab !== 'layers' ? (
+        <div className="errorbar" role="alert">
+          {chatGroups.error ? '群目录读取失败，' + chatGroups.error : '记忆读取失败，' + memoryError}
+          <button type="button" onClick={chatGroups.refresh} disabled={chatGroups.pending}>
+            重试
+          </button>
+        </div>
+      ) : firstLoad && tab !== 'layers' ? (
         <div className="mh-loading panel">
           <Loader2 size={18} className="mh-spin" />
           正在读取记忆…
@@ -1719,6 +1796,25 @@ export function MemoryHub({ notify }: { notify: Notify }) {
 
           {tab === 'layers' && (
             <div className="mh-layers">
+              {chatGroups.error || memoryError ? (
+                <div className="errorbar" role="alert">
+                  无法核对提取记录，{chatGroups.error || memoryError}
+                </div>
+              ) : firstLoad ? (
+                <small className="mh-muted">正在核对提取记录…</small>
+              ) : latestRun ? (
+                <LatestExtraction
+                  run={latestRun}
+                  group={
+                    chat
+                      ? undefined
+                      : chatGroups.groups.find((row) => row.username === latestRun.chat_username)
+                          ?.display_name
+                  }
+                />
+              ) : (
+                <small className="mh-muted">当前范围还没有提取记录。</small>
+              )}
               <div className="mh-layer-flow">
                 {layers.map((l) => (
                   <article key={l.key} className={`mh-layer panel ${l.tone}`}>
@@ -1752,7 +1848,9 @@ export function MemoryHub({ notify }: { notify: Notify }) {
                     type="button"
                     className="btn"
                     onClick={() => void runExtract()}
-                    disabled={!chat || !!busy || changed || !extract.limit}
+                    disabled={
+                      !chat || !!busy || chatGroups.pending || !!chatGroups.error || changed || !extract.limit
+                    }
                   >
                     {busy === 'extract' ? '提取中…' : chat ? '提取当前群记忆' : '请先在页首选择群聊'}
                   </button>

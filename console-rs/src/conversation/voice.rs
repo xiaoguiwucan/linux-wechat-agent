@@ -283,7 +283,7 @@ pub(super) fn writer_input(cfg: &Value, input: &Value, d: &Value, seed: &[u8; 16
         weak 仅供理解代词，explicit 只用于对方明确回顾的话题。长期记忆仅在问题相关且有直接依据时引用。\
         \n助手人格\n{}\n本群要求\n{}\n说话风格\n{}\n本次语气\n{}。\
         \ntask 是本次对话已明确的目标和条件，只作参考。回答时合并这些条件，采用最新更正。对方追加一项时直接说怎么改，不把上一轮重讲一遍。\n微信消息用自然的纯文本。不要 Markdown 表格、代码围栏、加粗标记或小标题。{}{}\
-        \n安全约束\n{}\n当前能力边界\n群聊回复没有联网查询、打开链接或调用接口的能力。对方问你现在能否获取实时数据时，第一句明确说目前做不到，不要先答能再附加条件。能帮忙分析对方贴出来的内容。若对方想开发新功能，直接解释接入方式，区分将来的设计和当前能力。",
+        \n安全约束\n{}\n当前能力边界\n本轮群聊回复没有联网查询结果，没有打开链接。若对方问功能，可说明启用对应技能后能通过点名加明确指令，例如「联网搜索 关键词」或「看图」来触发。不知道实际开关时不要声称已启用。能帮忙分析对方贴出来的内容。若对方想开发新功能，直接解释接入方式，区分将来的设计和当前能力。",
         clip(text(cfg,"agent_name"),64),clip(text(cfg,"personality"),2000),
         clip(text(cfg,"instruction"),1200),context(&cfg["style_prompt"]),personality(cfg,sender,seed),
         response_scope(body),super::natural::instruction(cfg,input,d),clip(text(cfg,"safety_policy"),1000)
@@ -312,7 +312,9 @@ pub(super) fn writer_input(cfg: &Value, input: &Value, d: &Value, seed: &[u8; 16
     let greeting = language::greeting(body) || body == "[群友刚点名叫你]";
     let memory = if greeting
         || language::social_question(body)
-        || (d["self_mention"] == true && d["topic"] == "new")
+        || (d["self_mention"] == true
+            && d["topic"] == "new"
+            && !crate::memories::explicit_recall(body))
     {
         String::new()
     } else {

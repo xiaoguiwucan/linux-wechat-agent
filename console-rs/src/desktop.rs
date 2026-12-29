@@ -357,6 +357,7 @@ impl Desktop {
                     "ok":true, "confirmed":true, "uncertain":false, "sent":true,
                     "confirmed_by":if quote.is_some(){"native_quote_echo"}else{"desktop_echo"},
                     "input_cleared":true,
+                    "echo_revision":crate::workspace::revision(&after.summary()),
                     "window_id":pin.id
                 }));
             }

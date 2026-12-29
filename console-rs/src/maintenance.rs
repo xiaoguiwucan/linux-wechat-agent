@@ -9,14 +9,21 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod projection;
+pub(crate) use projection::{
+    active_id, is_workspace, source_name, source_path, workspace_id, workspace_path, WORKSPACE,
+};
+
 pub(crate) fn initialize(root: &Path) -> Result<(), String> {
     std::fs::create_dir_all(root.join("ai-memory")).map_err(|_| "无法创建记忆目录")?;
     crate::memories::init()?;
+    projection::initialize(root)?;
     let db = Connection::open(root.join("ai-memory/ai_memory.sqlite"))
         .map_err(|_| "无法初始化后台数据库")?;
     db.busy_timeout(Duration::from_secs(6))
         .map_err(|_| "设置数据库等待时间失败")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS native_cursors (chat TEXT PRIMARY KEY,seen INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS extract_retry(chat TEXT PRIMARY KEY, failures INTEGER NOT NULL, until INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_reply_outbox_created ON reply_outbox(created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_reply_outbox_message ON reply_outbox(message_uid,mode);
         CREATE INDEX IF NOT EXISTS idx_agent_skill_runs_skill ON agent_skill_runs(skill_id,created_at DESC);
@@ -24,48 +31,185 @@ pub(crate) fn initialize(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn pending(settings: &Value) -> rusqlite::Result<Vec<(String, i64)>> {
-    let root = crate::runtime();
+pub(crate) struct Window {
+    pub chat: String,
+    pub after: i64,
+    pub through: i64,
+}
+
+fn pending(root: &Path, settings: &Value, now: i64) -> rusqlite::Result<Vec<Window>> {
     let mut db = Connection::open(root.join("ai-memory/ai_memory.sqlite"))?;
-    let path = root.join("memory/wechat_memory.sqlite");
-    if !path.is_file() {
-        return Ok(vec![]);
-    }
-    let source = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let mut q=source.prepare("SELECT m.chat_username,MAX(m.rowid) FROM messages m JOIN chats c ON c.username=m.chat_username WHERE c.is_group=1 AND (?1='' OR c.username=?1) GROUP BY m.chat_username")?;
     let mut out = vec![];
-    let tx = db.transaction()?;
-    for row in q.query_map([text(settings, "chat_username")], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-    })? {
-        let (chat, last) = row?;
-        let seen: Option<i64> = tx
-            .query_row(
-                "SELECT seen FROM native_cursors WHERE chat=?1",
-                [&chat],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(prev) = seen.filter(|s| *s <= last) {
-            if prev == last {
+    for (file, local) in [("memory/wechat_memory.sqlite", false), (WORKSPACE, true)] {
+        let path = root.join(file);
+        if !path.is_file() {
+            continue;
+        }
+        let source = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        let ready=source.query_row("SELECT count(*)=2 FROM sqlite_master WHERE type='table' AND name IN ('chats','messages')",[],|r|r.get::<_,bool>(0))?;
+        if !ready {
+            continue;
+        }
+        let scope = if local {
+            "AND EXISTS(SELECT 1 FROM workspace_progress p WHERE p.chat=c.username AND p.active=1)"
+        } else {
+            ""
+        };
+        let mut q=source.prepare(&format!("SELECT c.username,COALESCE((SELECT MAX(rowid) FROM messages WHERE chat_username=c.username),0)
+            FROM chats c WHERE c.is_group=1 AND (?1='' OR c.username=?1) {scope}"))?;
+        let tx = db.transaction()?;
+        for row in q.query_map([text(settings, "chat_username")], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })? {
+            let (chat, last) = row?;
+            if is_workspace(&chat) != local {
                 continue;
             }
-            let count:i64=source.query_row("SELECT COUNT(*) FROM messages WHERE chat_username=?1 AND rowid>?2 AND type_label='text'",params![chat,prev],|r|r.get(0))?;
-            if count >= settings["min_new_messages"].as_i64().unwrap_or(5).max(1) {
-                out.push((chat, last));
+            let cursor: Option<(i64, i64)> = tx
+                .query_row(
+                    "SELECT seen,COALESCE((SELECT until FROM extract_retry WHERE chat=?1),0)
+                FROM native_cursors WHERE chat=?1",
+                    [&chat],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((prev, retry)) = cursor.filter(|(seen, _)| *seen <= last) else {
+                tx.execute(
+                    "INSERT OR REPLACE INTO native_cursors(chat,seen) VALUES(?1,?2)",
+                    params![chat, last],
+                )?;
+                continue;
+            };
+            if prev == last || retry > now {
+                continue;
             }
-        } else {
-            tx.execute(
-                "INSERT OR REPLACE INTO native_cursors(chat,seen) VALUES(?1,?2)",
-                params![chat, last],
-            )?;
+            let min = settings["min_new_messages"]
+                .as_i64()
+                .unwrap_or(5)
+                .clamp(1, 10000);
+            let limit = settings["limit"].as_i64().unwrap_or(80).clamp(1, 500);
+            // A burst larger than the limit must not skip older rows. Pick
+            // the first window, freeze it, and let the next pass catch up.
+            let mut ids=source.prepare_cached("SELECT rowid FROM messages WHERE chat_username=?1 AND rowid>?2 AND rowid<=?3
+                AND type_label='text' AND trim(COALESCE(NULLIF(message_content,''),compress_content,''))<>'' ORDER BY rowid LIMIT ?4")?;
+            let ids = ids
+                .query_map(params![chat, prev, last, min.max(limit)], |r| {
+                    r.get::<_, i64>(0)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if ids.len() >= min as usize {
+                let through = ids[ids.len().min(limit as usize) - 1];
+                out.push(Window {
+                    chat,
+                    after: prev,
+                    through,
+                });
+            }
         }
+        tx.commit()?;
     }
-    tx.commit()?;
     Ok(out)
 }
 
+fn record_outcome(root: &Path, window: &Window, ok: bool, now: i64) -> rusqlite::Result<i64> {
+    let mut db = Connection::open(root.join("ai-memory/ai_memory.sqlite"))?;
+    let tx = db.transaction()?;
+    let mut delay = 0;
+    if ok {
+        tx.execute(
+            "UPDATE native_cursors SET seen=?2 WHERE chat=?1 AND seen=?3",
+            params![window.chat, window.through, window.after],
+        )?;
+        tx.execute("DELETE FROM extract_retry WHERE chat=?1", [&window.chat])?;
+    } else {
+        let failures: i64 = tx
+            .query_row(
+                "SELECT failures FROM extract_retry WHERE chat=?1",
+                [&window.chat],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        delay = (180_i64 << failures.clamp(0, 5)).min(3600);
+        tx.execute(
+            "INSERT OR REPLACE INTO extract_retry(chat,failures,until) VALUES(?1,?2,?3)",
+            params![window.chat, failures + 1, now + delay],
+        )?;
+    }
+    tx.commit()?;
+    Ok(delay)
+}
+
+fn event(root: &Path, level: &str, message: &str) {
+    use std::io::Write;
+    let file = root.join("agent-console/system_events.jsonl");
+    if file.is_symlink() || file.parent().is_some_and(Path::is_symlink) {
+        return;
+    }
+    if let Ok(mut out) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)
+    {
+        let line = json!({"category":"memory","epoch":chrono::Utc::now().timestamp(),"level":level,"message":message});
+        let _ = out.write_all(format!("{line}\n").as_bytes());
+    }
+}
+
+async fn extract_due(s: &App, sem: &Value) {
+    let settings = sem.clone();
+    let Ok(Ok(list)) = tokio::task::spawn_blocking(move || {
+        pending(&crate::runtime(), &settings, chrono::Utc::now().timestamp())
+    })
+    .await
+    else {
+        tracing::warn!("记忆调度读取失败");
+        return;
+    };
+    for window in list.into_iter().take(3) {
+        let data = json!({"chat":window.chat,"limit":sem["limit"],"batch_size":sem["batch_size"]});
+        let result = crate::memories::extract(s, &Value::Null, &data, Some(&window)).await;
+        if result.as_ref().is_err_and(|s| s == "记忆提取正在运行") {
+            break;
+        }
+        let root = crate::runtime();
+        let Ok(delay) = record_outcome(
+            &root,
+            &window,
+            result.is_ok(),
+            chrono::Utc::now().timestamp(),
+        ) else {
+            tracing::warn!("记忆调度进度暂时无法保存");
+            continue;
+        };
+        match result {
+            Ok(data) => event(
+                &root,
+                "success",
+                &format!(
+                    "自动记忆抽取完成，共 {} 条消息，{} 条事实，{} 份人物画像",
+                    data["message_count"],
+                    data["counts"]["facts"],
+                    data["counts"]["people_profiles"]
+                ),
+            ),
+            Err(e) => event(
+                &root,
+                "error",
+                &format!(
+                    "自动记忆抽取失败，{}。本群 {delay} 秒后重试",
+                    crate::memories::public_error(&e)
+                ),
+            ),
+        }
+    }
+}
+
 pub(crate) async fn scheduled(s: Arc<App>) {
+    tokio::spawn(projection::watch());
     let pc = s.clone();
     tokio::spawn(async move {
         loop {
@@ -86,34 +230,7 @@ pub(crate) async fn scheduled(s: Arc<App>) {
                 >= sem["interval_seconds"].as_u64().unwrap_or(10).max(5)
         {
             last_extract = Instant::now();
-            if let Ok(list) = pending(sem) {
-                for (chat, id) in list.into_iter().take(3) {
-                    let data =
-                        json!({"chat":chat,"limit":sem["limit"],"batch_size":sem["batch_size"]});
-                    let outcome = crate::memories::dispatch(
-                        &s,
-                        "POST",
-                        "/api/extract-memory",
-                        &Value::Null,
-                        &data,
-                    )
-                    .await;
-                    if let Some(Ok(_)) = outcome {
-                        if let Ok(db) =
-                            Connection::open(crate::runtime().join("ai-memory/ai_memory.sqlite"))
-                        {
-                            let _ = db.execute(
-                                "UPDATE native_cursors SET seen=?2 WHERE chat=?1",
-                                params![chat, id],
-                            );
-                        }
-                    } else {
-                        tracing::warn!("定时提取未完成，稍后重试");
-                        last_extract = Instant::now() + Duration::from_secs(180);
-                        break;
-                    }
-                }
-            }
+            extract_due(&s, sem).await;
         }
         let img = &cfg["skills"]["image_understanding"];
         if img["enabled"] == true

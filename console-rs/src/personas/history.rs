@@ -14,15 +14,15 @@ fn source(file: &str) -> Option<Connection> {
     conn.busy_timeout(Duration::from_secs(3)).ok()?;
     Some(conn)
 }
-fn memory() -> Option<Connection> {
-    source("memory/wechat_memory.sqlite")
+fn memory(chat: &str) -> Option<Connection> {
+    source(crate::maintenance::source_name(chat))
 }
 fn ai() -> Option<Connection> {
     source("ai-memory/ai_memory.sqlite")
 }
 
 pub(super) fn chat_name(chat: &str) -> String {
-    memory()
+    memory(chat)
         .and_then(|c| {
             c.query_row(
                 "SELECT display_name FROM chats WHERE username=?1",
@@ -85,7 +85,10 @@ fn activity(
     chat: &str,
     chunks: bool,
 ) -> rusqlite::Result<HashMap<String, Activity>> {
-    let mut query = db.prepare(if chunks { COUNT_CHUNKS } else { COUNT_MESSAGES })?;
+    let mut query = db.prepare(if chunks { COUNT_CHUNKS } else if crate::maintenance::is_workspace(chat) {
+        "SELECT sender_display_name,COUNT(*),SUM(type_label='text'),MAX(create_time)
+        FROM messages WHERE chat_username=?1 AND source_message_db='workspace' AND sender_display_name<>'' GROUP BY sender_display_name"
+    } else { COUNT_MESSAGES })?;
     let out = query
         .query_map([chat], |r| {
             Ok((
@@ -106,7 +109,7 @@ fn activity(
     out
 }
 pub(super) fn candidates(chat: &str, min: i64) -> Vec<Value> {
-    let mut people = memory()
+    let mut people = memory(chat)
         .and_then(|db| activity(&db, chat, false).ok())
         .unwrap_or_default();
     if people.is_empty() {
@@ -180,8 +183,12 @@ fn history(
     limit: i64,
     chunks: bool,
 ) -> rusqlite::Result<Vec<(String, i64)>> {
+    let workspace = crate::maintenance::is_workspace(chat);
     let mut q = db.prepare(if chunks{
         "SELECT text,coalesce(end_time,start_time,0) FROM ai_chunks WHERE chat_username=?1 AND sender_hint=?2 AND type_label IN ('text','link_or_file') ORDER BY end_time DESC LIMIT ?3"
+    }else if workspace {
+        "SELECT message_content,create_time FROM messages WHERE chat_username=?1 AND sender_display_name=?2
+         AND source_message_db='workspace' AND type_label='text' ORDER BY create_time DESC,local_id DESC LIMIT ?3"
     }else{
         "SELECT coalesce(nullif(message_content,''),compress_content,''),coalesce(create_time,0) FROM messages
         WHERE chat_username=?1 AND type_label='text' AND instr(coalesce(nullif(message_content,''),compress_content,''),?2||':')=1
@@ -194,6 +201,8 @@ fn history(
         let body = if chunks {
             raw.split_once("\ncontent:")
                 .map_or(raw.as_str(), |(_, s)| s)
+        } else if workspace {
+            raw.as_str()
         } else {
             let (who, body) = crate::lab::split_group_sender(&raw);
             if who != person {
@@ -210,7 +219,7 @@ fn history(
     Ok(texts)
 }
 pub(super) fn person_texts(chat: &str, person: &str, limit: i64) -> Vec<(String, i64)> {
-    let raw = memory()
+    let raw = memory(chat)
         .and_then(|db| history(&db, chat, person, limit, false).ok())
         .unwrap_or_default();
     if raw.is_empty() {

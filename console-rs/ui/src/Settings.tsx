@@ -16,7 +16,7 @@ import {
   Sunrise,
   Trash2,
 } from 'lucide-react'
-import { api, desktopLink, timeLabel } from './api'
+import { api, pageData, desktopLink, timeLabel } from './api'
 import './settings.css'
 
 type Policy = {
@@ -248,7 +248,7 @@ function Footer({
 }
 
 function Preferences() {
-  const [panel, setPanel] = useState<'desktop' | 'guard'>('desktop')
+  const [choice, setPanel] = useState<'desktop' | 'guard'>()
   const [stored, setStored] = useState<DesktopState>()
   const [draft, setDraft] = useState<Policy>()
   const [savedGuard, setSavedGuard] = useState<Guard>()
@@ -264,26 +264,40 @@ function Preferences() {
     let active = true
     setBusy('load')
     setSaved('')
-    Promise.allSettled([
-      api<DesktopState>('/api/desktop-settings').then(verifiedPolicy),
-      api<Config>('/api/status-lite').then((data) => ({
-        guard: guardFields(data),
-        status: lastCheck(data.login_guard),
-      })),
-    ]).then(([policy, config]) => {
-      if (!active) return
-      const p = policy.status === 'fulfilled' ? policy.value : undefined
-      const g = config.status === 'fulfilled' ? config.value.guard : undefined
-      setGuardCheck(config.status === 'fulfilled' ? config.value.status : '')
-      setCheckError('')
-      setStored(p)
-      setPanel(!p || (g?.enabled && !isOn(p.settings) && !p.running) ? 'guard' : 'desktop')
-      setDraft(p?.settings)
-      setSavedGuard(g)
-      setGuard(g)
-      setDesktopError(policy.status === 'rejected' ? errorText(policy.reason) : '')
-      setGuardError(config.status === 'rejected' ? errorText(config.reason) : '')
-      setBusy('')
+    const desktop = pageData<DesktopState>('/api/desktop-settings', reload > 0)
+      .then(verifiedPolicy)
+      .then((policy) => {
+        if (!active) return
+        setStored(policy)
+        setDraft(policy.settings)
+        setDesktopError('')
+      })
+      .catch((e) => {
+        if (!active) return
+        setStored(undefined)
+        setDraft(undefined)
+        setDesktopError(errorText(e))
+      })
+    const config = pageData<Config>('/api/status-lite', reload > 0)
+      .then((data) => {
+        if (!active) return
+        const value = guardFields(data)
+        setSavedGuard(value)
+        setGuard(value)
+        setGuardCheck(lastCheck(data.login_guard))
+        setGuardError('')
+        setCheckError('')
+      })
+      .catch((e) => {
+        if (!active) return
+        setSavedGuard(undefined)
+        setGuard(undefined)
+        setGuardError(errorText(e))
+      })
+    // Render each result immediately. Mutations still require the mutual
+    // exclusion check between the two login mechanisms to finish.
+    void Promise.all([desktop, config]).then(() => {
+      if (active) setBusy('')
     })
     return () => {
       active = false
@@ -422,15 +436,14 @@ function Preferences() {
     }
   }
 
-  if (busy === 'load')
-    return (
-      <div className="panel ws-loading" role="status">
-        <LoaderCircle size={18} className="ws-spin" /> 正在核对桌面计划与登录守护
-      </div>
-    )
+  const panel =
+    choice ??
+    (busy !== 'load' && (!draft || (savedGuard?.enabled && !isOn(stored?.settings) && !stored?.running))
+      ? 'guard'
+      : 'desktop')
   return (
     <div className="ws-layout">
-      {(!draft || !guard) && (
+      {busy !== 'load' && (!draft || !guard) && (
         <div className="panel ws-banner" role="alert">
           <CircleAlert size={18} />
           <span>{!draft ? desktopError : guardError}。未确认当前状态前，无法开启另一套登录机制。</span>
@@ -443,19 +456,48 @@ function Preferences() {
           </button>
         </div>
       )}
-      {draft && guard && (
-        <div className="ws-pick" role="group" aria-label="微信登录设置">
-          <button type="button" aria-pressed={panel === 'desktop'} onClick={() => setPanel('desktop')}>
-            <span>登录与重启</span>
-            <small>
-              {desktopDirty ? '未保存' : stored?.running || isOn(stored?.settings) ? '已启用' : '已关闭'}
-            </small>
-          </button>
-          <button type="button" aria-pressed={panel === 'guard'} onClick={() => setPanel('guard')}>
-            <span>旧版登录守护</span>
-            <small>{guardDirty ? '未保存' : savedGuard?.enabled ? '已启用' : '已关闭'}</small>
-          </button>
-        </div>
+      <div className="ws-pick" role="group" aria-label="微信登录设置">
+        <button type="button" aria-pressed={panel === 'desktop'} onClick={() => setPanel('desktop')}>
+          <span>登录与重启</span>
+          <small>
+            {!draft
+              ? busy === 'load'
+                ? '核对中'
+                : '不可用'
+              : desktopDirty
+                ? '未保存'
+                : stored?.running || isOn(stored?.settings)
+                  ? '已启用'
+                  : '已关闭'}
+          </small>
+        </button>
+        <button type="button" aria-pressed={panel === 'guard'} onClick={() => setPanel('guard')}>
+          <span>旧版登录守护</span>
+          <small>
+            {!guard
+              ? busy === 'load'
+                ? '核对中'
+                : '不可用'
+              : guardDirty
+                ? '未保存'
+                : savedGuard?.enabled
+                  ? '已启用'
+                  : '已关闭'}
+          </small>
+        </button>
+      </div>
+      {busy === 'load' && (panel === 'desktop' ? !draft : !guard) && (
+        <section className="panel ws-panel" aria-busy="true">
+          <div className="ws-title">
+            <LoaderCircle size={18} className="ws-spin" />
+            <h3>{panel === 'desktop' ? '微信桌面' : '旧版登录守护'}</h3>
+          </div>
+          <p>
+            {panel === 'desktop'
+              ? '核对启动时自动登录和夜间自动重启计划…'
+              : '核对持续检查登录状态和掉线提醒…'}
+          </p>
+        </section>
       )}
       {panel === 'desktop' && draft && stored && (
         <section className="panel ws-panel">
@@ -819,20 +861,23 @@ function Diagnostics() {
     let active = true
     setLoading(true)
     setErrors([])
-    Promise.allSettled([
-      api<Controller>('/api/controller/status'),
-      api<Suite>('/api/suite-status'),
-      api<Overview>('/v1/overview'),
-    ]).then((results) => {
+    function probe<T>(path: string, label: string, update: (value?: T) => void) {
+      return api<T>(path)
+        .then((data) => {
+          if (active) update(data)
+        })
+        .catch((e) => {
+          if (!active) return
+          update(undefined)
+          setErrors((old) => [...old, label + ' · ' + errorText(e)])
+        })
+    }
+    void Promise.all([
+      probe<Controller>('/api/controller/status', '微信控制器', setControl),
+      probe<Suite>('/api/suite-status', '服务列表', setSuite),
+      probe<Overview>('/v1/overview', '历史同步', setOverview),
+    ]).then(() => {
       if (!active) return
-      const [c, s, o] = results
-      setControl(c.status === 'fulfilled' ? c.value : undefined)
-      setSuite(s.status === 'fulfilled' ? s.value : undefined)
-      setOverview(o.status === 'fulfilled' ? o.value : undefined)
-      const names = ['微信控制器', '服务列表', '历史同步']
-      setErrors(
-        results.flatMap((r, i) => (r.status === 'rejected' ? [names[i] + ' · ' + errorText(r.reason)] : [])),
-      )
       setChecked(new Date().toLocaleTimeString('zh-CN', { hour12: false }))
       setLoading(false)
     })
@@ -841,6 +886,8 @@ function Diagnostics() {
     }
   }, [reload])
 
+  const readingDesktop = loading && !control
+  const readingArchive = loading && !overview
   const desktop = control?.controller
   const accessibility = desktop?.accessibility
   const backend = control?.backend === 'pelorus' ? 'Pelorus' : control?.backend === 'x11' ? 'X11' : '控制器'
@@ -889,8 +936,8 @@ function Diagnostics() {
               <h3>微信桌面</h3>
               <small>{[backend, details].filter(Boolean).join(' · ')}</small>
             </div>
-            <Badge tone={loading ? 'quiet' : ready ? 'good' : 'warning'}>
-              {loading ? '检测中' : desktopText}
+            <Badge tone={readingDesktop ? 'quiet' : ready ? 'good' : 'warning'}>
+              {readingDesktop ? '检测中' : desktopText}
             </Badge>
           </div>
           {ready ? (
@@ -911,7 +958,7 @@ function Diagnostics() {
             </div>
           ) : (
             <p>
-              {loading
+              {readingDesktop
                 ? '正在只读检查控制器…'
                 : desktop?.login_window
                   ? '请在微信桌面完成扫码或手机确认。'
@@ -934,12 +981,12 @@ function Diagnostics() {
                 {archive?.sync_time ? '上次同步 ' + timeLabel(archive.sync_time) : '历史消息与记忆索引'}
               </small>
             </div>
-            <Badge tone={loading || sync === 'unknown' ? 'quiet' : sync === 'ok' ? 'good' : 'warning'}>
-              {loading ? '检测中' : syncLabels[sync] || '状态未知'}
+            <Badge tone={readingArchive || sync === 'unknown' ? 'quiet' : sync === 'ok' ? 'good' : 'warning'}>
+              {readingArchive ? '检测中' : syncLabels[sync] || '状态未知'}
             </Badge>
           </div>
           <p>
-            {loading
+            {readingArchive
               ? '正在检查历史同步…'
               : sync === 'waiting_for_account'
                 ? '请核对同步账号与归档数据源。此状态不影响读取微信桌面上的可见消息。'

@@ -147,7 +147,7 @@ fn public_v4(ip: Ipv4Addr) -> bool {
         )
 }
 
-fn public_ip(ip: IpAddr) -> bool {
+pub(crate) fn public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => public_v4(ip),
         IpAddr::V6(ip) => {
@@ -256,6 +256,16 @@ impl Models {
         let trusted = self
             .local_origins
             .contains(&url.origin().ascii_serialization());
+        Self::checked_client(url, trusted).await
+    }
+
+    // Never allow external content, e.g. candidate image URLs, to select a
+    // private model origin explicitly allowed for the operator's own models.
+    pub(crate) async fn public_client(url: &Url) -> Result<Client, String> {
+        Self::checked_client(url, false).await
+    }
+
+    async fn checked_client(url: &Url, trusted: bool) -> Result<Client, String> {
         if !trusted && url.scheme() != "https" {
             return Err("请使用 HTTPS。自建服务须由管理员设置 MODEL_ALLOWED_ORIGINS".into());
         }
@@ -444,7 +454,7 @@ fn model_patch(cfg: &Config, input: &Value) -> Result<(Value, Option<Url>), Stri
     Ok((payload, changed_url))
 }
 
-fn completion_text(data: &Value, key: &str) -> Result<String, String> {
+pub(crate) fn completion_text(data: &Value, key: &str) -> Result<String, String> {
     let choice = &data["choices"][0];
     match choice["finish_reason"].as_str() {
         Some("length") => return Err("模型输出已截断，请增加最大输出长度".into()),

@@ -1,0 +1,370 @@
+//! Locally supplied originals are deliberately scoped to one verified group.
+//! They are never used as evidence that a member posted to WeChat.
+use super::*;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use rusqlite::OptionalExtension;
+use std::{fs, io::Write, process::Stdio};
+use tokio::io::AsyncWriteExt;
+
+pub(crate) fn use_local_ocr(settings: &Value) -> bool {
+    match sv(settings, "vision_engine").as_str() {
+        "ocr" => true,
+        "remote" => false,
+        _ if truthy(&settings["use_active_profile"]) || !sv(settings, "profile_id").is_empty() => {
+            false
+        }
+        _ => {
+            let base = sv(settings, "base_url");
+            let placeholder = "http://host.docker.internal:8080";
+            base.is_empty()
+                || (base.trim_end_matches('/') == "http://host.docker.internal:8080/v1"
+                    && !std::env::var("MODEL_ALLOWED_ORIGINS")
+                        .unwrap_or_default()
+                        .split(',')
+                        .any(|s| s.trim().trim_end_matches('/') == placeholder))
+        }
+    }
+}
+
+pub(crate) async fn ocr(bytes: &[u8]) -> Result<String, String> {
+    static JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let _permit = JOBS
+        .try_acquire()
+        .map_err(|_| "本地识别正在运行，请稍后重试")?;
+    limits(bytes)?;
+    let job = async {
+        let mut cmd = tokio::process::Command::new("/usr/bin/tesseract");
+        cmd.args(["stdin", "stdout", "-l", "chi_sim+eng", "--psm", "6"])
+            .env_clear()
+            .env("OMP_THREAD_LIMIT", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        // Restrict resource usage on malformed or extremely dense images.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            cmd.pre_exec(|| {
+                let mem = libc::rlimit {
+                    rlim_cur: 768 * 1024 * 1024,
+                    rlim_max: 768 * 1024 * 1024,
+                };
+                if libc::setrlimit(libc::RLIMIT_AS, &mem) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|_| "本机未安装中英文 Tesseract，请使用工作台镜像或配置视觉模型")?;
+        let mut input = child.stdin.take().ok_or("无法打开图片输入")?;
+        input
+            .write_all(bytes)
+            .await
+            .map_err(|_| "本地识别无法读取图片")?;
+        drop(input);
+        let output = child
+            .wait_with_output()
+            .await
+            .map_err(|_| "读取本地识别结果失败")?;
+        if !output.status.success() {
+            return Err("本地 OCR 无法处理这张图片，请检查图片格式与语言包".into());
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let body = trunc(text.trim(), 2048);
+        if !body.chars().any(char::is_alphanumeric) {
+            return Err("图片中未识别出文字。如需理解画面，请在技能管理配置视觉模型。".into());
+        }
+        Ok(format!("图片文字 · {body}"))
+    };
+    tokio::time::timeout(Duration::from_secs(20), job)
+        .await
+        .map_err(|_| "本地识别超时，请缩小图片后重试")?
+}
+
+fn limits(bytes: &[u8]) -> Result<(&'static str, &'static str), String> {
+    if bytes.len() > 8_000_000 || bytes.len() < 20 {
+        return Err("图片为空、不完整或超过 8 MB".into());
+    }
+    let fmt = crate::attachments::mime(bytes).ok_or("请上传 PNG、JPEG、GIF 或 WebP 图片")?;
+    let pair = |b: &[u8]| {
+        (
+            u16::from_le_bytes([b[0], b[1]]) as u32,
+            u16::from_le_bytes([b[2], b[3]]) as u32,
+        )
+    };
+    let size = match fmt.1 {
+        "png" if bytes.get(12..16) == Some(b"IHDR") && bytes.len() >= 33 => Some((
+            u32::from_be_bytes(bytes[16..20].try_into().unwrap()),
+            u32::from_be_bytes(bytes[20..24].try_into().unwrap()),
+        )),
+        "gif" => Some(pair(&bytes[6..10])),
+        "jpg" => {
+            let mut i = 2;
+            let mut size = None;
+            while i + 9 < bytes.len() && bytes[i] == 255 {
+                if bytes[i + 1] == 255 {
+                    i += 1;
+                    continue;
+                }
+                let n = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
+                if n < 2 || i + 2 + n > bytes.len() {
+                    break;
+                }
+                if matches!(bytes[i+1],0xc0..=0xc3|0xc5..=0xc7|0xc9..=0xcb|0xcd..=0xcf) && n >= 8 {
+                    size = Some((
+                        u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]) as u32,
+                        u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32,
+                    ));
+                    break;
+                }
+                i += 2 + n;
+            }
+            size
+        }
+        "webp" if bytes.len() >= 30 => match &bytes[12..16] {
+            b"VP8 " => {
+                let (w, h) = pair(&bytes[26..]);
+                Some((w & 16383, h & 16383))
+            }
+            b"VP8L" => {
+                let raw = u32::from_le_bytes(bytes[21..25].try_into().unwrap());
+                Some((1 + (raw & 16383), 1 + ((raw >> 14) & 16383)))
+            }
+            b"VP8X" => {
+                let dim = |b: &[u8]| 1 + u32::from_le_bytes([b[0], b[1], b[2], 0]);
+                Some((dim(&bytes[24..]), dim(&bytes[27..])))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    if !size.is_some_and(|(w, h)| {
+        w > 0 && h > 0 && w <= 16384 && h <= 16384 && w.saturating_mul(h) <= 24_000_000
+    }) {
+        return Err("图片尺寸无效或超过 2400 万像素".into());
+    }
+    Ok(fmt)
+}
+
+pub(super) fn upload(p: &Value) -> Result<Value, String> {
+    let chat = chat_of(p);
+    let bytes = STANDARD
+        .decode(sv(p, "base64"))
+        .map_err(|_| "上传内容编码不正确")?;
+    let root = crate::runtime();
+    let mut db = Connection::open_with_flags(
+        crate::maintenance::source_path(&root, &chat),
+        OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .map_err(|_| "群组目录尚未就绪")?;
+    db.busy_timeout(Duration::from_secs(3)).map_err(db_err)?;
+    save(&root, &mut db, &chat, &bytes)
+}
+fn save(root: &Path, db: &mut Connection, chat: &str, bytes: &[u8]) -> Result<Value, String> {
+    let (mime, ext) = limits(bytes)?;
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(db_err)?;
+    let title:String=tx.query_row("SELECT display_name FROM chats WHERE is_group=1 AND username=? AND username LIKE '%@chatroom' AND display_name<>''",[chat],|r|r.get(0)).map_err(|_|"请重新选择已核验的群组")?;
+    let sha = format!("{:x}", Sha256::digest(bytes));
+    let uid = format!("upload_{:x}", Sha256::digest(format!("{chat}:{sha}")));
+    let t = now();
+    let ts = chrono::Utc::now().timestamp();
+    let n=tx.execute("INSERT OR IGNORE INTO messages (message_uid,chat_username,chat_display_name,message_table,source_message_db,local_id,base_type,local_type,type_label,create_time,message_content,content_sha256,ingested_at) VALUES (?1,?2,?3,'gallery','upload',?4,3,3,'image',?7,'手动导入的原图',?5,?6)",params![uid,chat,title,-ts,sha,t,ts]).map_err(db_err)?;
+    let previous: Option<String> = tx
+        .query_row(
+            "SELECT media_path FROM message_media WHERE message_uid=?1 AND chat_username=?2",
+            params![uid, chat],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_err)?;
+    if previous
+        .as_ref()
+        .is_some_and(|s| gallery_path(root, s).is_some())
+    {
+        return Ok(json!({"ok":true,"chat_username":chat,"message_uid":uid,"duplicate":true}));
+    }
+    if n == 0 {
+        return Err("已有索引缺少原图，请核对照片备份后恢复".into());
+    }
+    let dir = root.join("ai-memory/gallery");
+    fs::create_dir_all(&dir).map_err(|_| "无法创建照片目录")?;
+    if dir.is_symlink() {
+        return Err("照片目录不可用".into());
+    }
+    let name = format!("{}.{}", uuid::Uuid::new_v4(), ext);
+    let path = dir.join(&name);
+    let relative = format!("workspace-gallery/{name}");
+    tx.execute("INSERT INTO message_media(message_uid,chat_username,local_id,media_type,media_path,mime_type,status,updated_at) VALUES (?1,?2,?3,'image',?4,?5,'ready',?6)",params![uid,chat,-ts,relative,mime,t]).map_err(db_err)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&path).map_err(|_| "照片目录不可写")?;
+    let result = f
+        .write_all(bytes)
+        .and_then(|_| f.sync_all())
+        .map_err(|_| "照片保存失败".to_string())
+        .and_then(|_| tx.commit().map_err(db_err));
+    if let Err(e) = result {
+        drop(f);
+        let _ = fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(json!({"ok":true,"chat_username":chat,"message_uid":uid,"duplicate":false}))
+}
+pub(crate) fn gallery_path(root: &Path, name: &str) -> Option<PathBuf> {
+    let name = name.strip_prefix("workspace-gallery/")?;
+    let (id, ext) = name.split_once('.')?;
+    if uuid::Uuid::parse_str(id).ok()?.to_string() != id
+        || !matches!(ext, "jpg" | "png" | "gif" | "webp")
+    {
+        return None;
+    }
+    let dir = root.join("ai-memory/gallery");
+    let path = dir.join(name);
+    (!dir.is_symlink() && !path.is_symlink() && path.is_file()).then_some(path)
+}
+
+pub(crate) fn stored_image(chat: &str, uid: &str) -> Result<(String, Vec<u8>, String), String> {
+    let m = media_by_uid(chat, uid)?
+        .filter(|m| m.chat == chat && m.status == "ready")
+        .ok_or("该群未找到可用图片")?;
+    let path = resolve_file(&[&m.media_path, &m.thumb_path]).ok_or("原图不可用")?;
+    if !path.metadata().is_ok_and(|m| m.len() <= 8_000_000) {
+        return Err("图片过大".into());
+    }
+    let bytes = fs::read(path).map_err(|_| "原图读取失败")?;
+    Ok((limits(&bytes)?.0.to_owned(), bytes, m.uid))
+}
+pub(crate) fn recent_image(title: &str, sender: &str) -> Result<(String, Vec<u8>, String), String> {
+    let chat = crate::scope::group_id(title)?;
+    if sender.trim().is_empty()
+        || chat.is_empty()
+        || crate::discovery::ambiguous(title)
+        || !auto_enabled_for(&image_settings(&crate::native_admin::config()?), &chat)
+    {
+        return Err("未开启本群图片识别，或无法确认发言者".into());
+    }
+    let db = mem_db(&chat)?.ok_or("群消息尚未就绪")?;
+    let rows = recent_candidates(&db, &chat, sender, chrono::Utc::now().timestamp())?;
+    if rows.len() != 1 {
+        return Err("未找到同一发言者两分钟内唯一的图片".into());
+    }
+    stored_image(&chat, &rows[0])
+}
+
+// Compare exact structured identity, never search by a partial nickname or by
+// image recency alone. Operator imports have no group sender and are excluded.
+fn recent_candidates(
+    db: &Connection,
+    chat: &str,
+    sender: &str,
+    now: i64,
+) -> Result<Vec<String>, String> {
+    let sql = if crate::maintenance::is_workspace(chat) {
+        "SELECT message_uid FROM messages WHERE chat_username=?1 AND sender_display_name=?2 AND source_message_db='workspace'
+        AND type_label='image' AND create_time BETWEEN ?3-120 AND ?3 ORDER BY create_time DESC LIMIT 2"
+    } else {
+        "SELECT message_uid FROM messages WHERE chat_username=?1 AND source_message_db<>'upload'
+         AND type_label='image' AND instr(message_content,?2||':'||char(10))=1
+         AND create_time BETWEEN ?3-120 AND ?3 ORDER BY create_time DESC LIMIT 2"
+    };
+    query(db, sql, params![chat, sender, now], |row| row.get(0)).map_err(db_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn setup() -> (tempfile::TempDir, Connection, String, String) {
+        let root = tempfile::tempdir().unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("../maintenance/projection.sql"))
+            .unwrap();
+        let a = crate::maintenance::workspace_id("A");
+        let b = "import@chatroom".to_string();
+        db.execute(
+            "INSERT INTO chats(username,display_name,updated_at) VALUES (?1,'A',''),(?2,'B','')",
+            params![a, b],
+        )
+        .unwrap();
+        (root, db, a, b)
+    }
+    #[test]
+    fn scoped_originals_are_idempotent_and_never_attributed_to_members() {
+        let (root, mut db, a, b) = setup();
+        let bytes=STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap();
+        let first = save(root.path(), &mut db, &a, &bytes).unwrap();
+        assert_eq!(first["duplicate"], false);
+        assert_eq!(
+            save(root.path(), &mut db, &a, &bytes).unwrap()["duplicate"],
+            true
+        );
+        let second = save(root.path(), &mut db, &b, &bytes).unwrap();
+        assert_ne!(first["message_uid"], second["message_uid"]);
+        assert!(save(root.path(), &mut db, "absent@chatroom", &bytes).is_err());
+        assert!(save(root.path(), &mut db, &a, b"invalid").is_err());
+        assert_eq!(
+            db.query_row("select count(*) from messages", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        let path: String = db
+            .query_row(
+                "select media_path from message_media where chat_username=?1",
+                [&a],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            fs::read(gallery_path(root.path(), &path).unwrap()).unwrap(),
+            bytes
+        );
+        assert!(gallery_path(root.path(), "workspace-gallery/../secret").is_none());
+        assert!(
+            recent_candidates(&db, &a, "A", chrono::Utc::now().timestamp())
+                .unwrap()
+                .is_empty()
+        );
+    }
+    #[test]
+    fn image_author_timing_and_group_are_all_required() {
+        let (_root, db, a, b) = setup();
+        for (index, group, who, ts) in [
+            (1, &a, "tt", 4),
+            (2, &a, "ttt", 209),
+            (3, &a, "tt", 220),
+            (4, &a, "tt", 221),
+            (5, &b, "tt", 219),
+        ] {
+            db.execute("INSERT INTO messages(message_uid,chat_username,message_table,source_message_db,local_id,create_time,sender_display_name,type_label,message_content,content_sha256,ingested_at)
+                VALUES(?1,?2,'records','workspace',?3,?4,?5,'image',?6,'','')",params![index.to_string(),group,index,ts,who,format!("{who}:\n[图片]")]).unwrap();
+        }
+        assert_eq!(recent_candidates(&db, &a, "tt", 220).unwrap(), vec!["3"]);
+        assert_eq!(recent_candidates(&db, &a, "tt", 222).unwrap().len(), 2);
+        assert_eq!(recent_candidates(&db, &b, "tt", 220).unwrap(), vec!["5"]);
+        assert!(recent_candidates(&db, &b, "t", 220).unwrap().is_empty());
+    }
+    #[test]
+    fn ocr_is_local_only_and_remote_profiles_are_respected() {
+        assert!(use_local_ocr(&json!({})));
+        assert!(use_local_ocr(
+            &json!({"vision_engine":"ocr","profile_id":"any"})
+        ));
+        assert!(!use_local_ocr(&json!({"use_active_profile":true})));
+        assert!(!use_local_ocr(&json!({"vision_engine":"remote"})));
+        assert!(!use_local_ocr(
+            &json!({"base_url":"https://test.example/api/v1"})
+        ));
+        let mut oversized = vec![0; 33];
+        oversized[..16].copy_from_slice(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR");
+        oversized[16..24].fill(255);
+        assert!(limits(&oversized).is_err());
+    }
+}

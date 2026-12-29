@@ -20,7 +20,7 @@ import {
   SlidersHorizontal,
   Waves,
 } from 'lucide-react'
-import { api } from './api'
+import { api, pageData } from './api'
 import './models.css'
 
 type Profile = {
@@ -147,7 +147,7 @@ export function Models({ onChange }: { onChange: () => void }) {
     mounted.current = true
     setBusy('loading')
     setError('')
-    api<Catalog>('/v1/models')
+    pageData<Catalog>('/v1/models', reload > 0)
       .then((data) => {
         if (!live) return
         setCatalog(data)
@@ -283,25 +283,6 @@ export function Models({ onChange }: { onChange: () => void }) {
       setCopied('请选中文本复制')
     }
   }
-  if (!catalog)
-    return (
-      <div className="panel mc-loading" role="status">
-        {busy ? (
-          <>
-            <LoaderCircle className="mc-spin" size={17} /> 正在读取模型配置…
-          </>
-        ) : (
-          <>
-            <CircleAlert size={17} /> {error}
-            <button className="btn" onClick={() => setReload((r) => r + 1)}>
-              <RefreshCw size={15} />
-              重新加载
-            </button>
-          </>
-        )}
-      </div>
-    )
-
   const param = (
     field: keyof Pick<
       Draft,
@@ -334,7 +315,7 @@ export function Models({ onChange }: { onChange: () => void }) {
           <section className="panel mc-panel" aria-label="模型列表">
             <div className="mc-head">
               <h3>
-                模型列表 <span className="mc-count">{catalog.profiles.length}</span>
+                模型列表 <span className="mc-count">{catalog?.profiles.length ?? '…'}</span>
               </h3>
               <button className="btn" disabled={!!busy || !current} onClick={() => edit()}>
                 <Plus size={16} />
@@ -342,7 +323,16 @@ export function Models({ onChange }: { onChange: () => void }) {
               </button>
             </div>
             <div className="mc-list">
-              {catalog.profiles.map((p) => (
+              {!catalog && (
+                <div className="mc-loading" role="status">
+                  {busy ? <><LoaderCircle className="mc-spin" size={17} /> 核对中</> : (
+                    <button className="btn" onClick={() => setReload((r) => r + 1)}>
+                      <RefreshCw size={15} /> 重新加载
+                    </button>
+                  )}
+                </div>
+              )}
+              {catalog?.profiles.map((p) => (
                 <div className="mc-row" key={p.id} data-selected={selected === p.id}>
                   <button
                     className="mc-select"
@@ -381,10 +371,10 @@ export function Models({ onChange }: { onChange: () => void }) {
 
           <form className="panel mc-panel mc-form" ref={form} onSubmit={submit} autoComplete="off">
             <div className="mc-head">
-              <h3>{current ? '连接配置' : '添加模型'}</h3>
+              <h3>{!catalog || current ? '连接配置' : '添加模型'}</h3>
               <span className="mc-protocol">OpenAI 兼容接口</span>
             </div>
-            <fieldset disabled={!!busy}>
+            <fieldset disabled={!!busy || !catalog}>
               <div className="mc-fields">
                 <label>
                   配置名称
@@ -511,7 +501,7 @@ export function Models({ onChange }: { onChange: () => void }) {
               >
                 取消
               </button>
-              <button className="btn primary" type="submit" disabled={!!busy || !dirty}>
+              <button className="btn primary" type="submit" disabled={!!busy || !catalog || !dirty}>
                 {busy === 'saving' && <LoaderCircle className="mc-spin" size={15} />}保存配置
               </button>
             </div>

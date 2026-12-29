@@ -91,13 +91,23 @@ fn read_only(path: &Path) -> rusqlite::Result<Connection> {
 }
 
 fn load(root: &Path, id: &str, start: i64) -> Result<Day> {
-    let db = read_only(&root.join("memory/wechat_memory.sqlite"))
+    let db = read_only(&crate::maintenance::source_path(root, id))
         .map_err(|_| "消息库不可用，请先同步群消息")?;
-    let mut stmt=db.prepare(
-        "SELECT create_time, type_label='text', substr(COALESCE(NULLIF(message_content,''),compress_content,''),1,600)
-         FROM messages WHERE chat_username=?1 AND create_time>=?2 AND create_time<?3
+    let sender_column = if crate::maintenance::is_workspace(id) {
+        "sender_display_name"
+    } else {
+        "NULL"
+    };
+    let incoming = if crate::maintenance::is_workspace(id) {
+        "AND source_message_db='workspace'"
+    } else {
+        ""
+    };
+    let mut stmt=db.prepare(&format!(
+        "SELECT create_time, type_label='text', substr(COALESCE(NULLIF(message_content,''),compress_content,''),1,600), {sender_column}
+         FROM messages WHERE chat_username=?1 AND create_time>=?2 AND create_time<?3 {incoming}
          ORDER BY create_time,local_id"
-    ).map_err(|_|READ_ERROR)?;
+    )).map_err(|_|READ_ERROR)?;
     let mut rows = stmt
         .query(params![id, start, start + DAY])
         .map_err(|_| READ_ERROR)?;
@@ -117,16 +127,21 @@ fn load(root: &Path, id: &str, start: i64) -> Result<Day> {
             continue;
         }
         let raw: String = row.get(2).map_err(|_| READ_ERROR)?;
-        let (sender, body) = raw
-            .split_once(":\n")
-            .filter(|(name, _)| {
-                !name.is_empty()
-                    && name.len() <= 200
-                    && name
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"_@-.".contains(&c))
-            })
-            .unwrap_or(("", &raw));
+        let sender_column: Option<String> = row.get(3).map_err(|_| READ_ERROR)?;
+        let (sender, body) = sender_column
+            .as_deref()
+            .map(|name| (name, raw.as_str()))
+            .unwrap_or_else(|| {
+                raw.split_once(":\n")
+                    .filter(|(name, _)| {
+                        !name.is_empty()
+                            && name.len() <= 200
+                            && name
+                                .bytes()
+                                .all(|c| c.is_ascii_alphanumeric() || b"_@-.".contains(&c))
+                    })
+                    .unwrap_or(("", &raw))
+            });
         let body = body.trim();
         if body.is_empty() || body.starts_with('<') || body.contains('\0') {
             continue;
@@ -261,7 +276,7 @@ const AMBER: Color = [255, 196, 111];
 const PAPER: Color = [248, 247, 241];
 const RULE: Color = [210, 220, 212];
 
-fn font() -> Result<FontVec> {
+pub(crate) fn font() -> Result<FontVec> {
     for (path, index) in [
         ("/app/fonts/NotoSansCJK-Regular.ttc", 2),
         ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2),

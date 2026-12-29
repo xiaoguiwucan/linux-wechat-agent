@@ -1,4 +1,44 @@
+// Short-lived, per-tab reads for navigation only. Never cache messages, media,
+// live state, guard checks or any action/validation request. A manual refresh
+// always bypasses this cache. Cloning keeps input drafts out of other pages.
+type PageResource = '/api/status-lite' | '/api/chats' | '/api/desktop-settings' | '/api/skills' | '/v1/models'
+type PageEntry = { expires: number; request: Promise<unknown> }
+const pages = new Map<PageResource, PageEntry>()
+export async function pageData<T = any>(path: PageResource, fresh = false): Promise<T> {
+  let entry = pages.get(path)
+  if (fresh || !entry || entry.expires <= Date.now()) {
+    const request = api(path)
+    entry = { request, expires: Infinity }
+    pages.set(path, entry)
+    const item = entry
+    request.then(
+      () => {
+        item.expires = Date.now() + 15000
+        window.setTimeout(() => {
+          if (pages.get(path) === item) pages.delete(path)
+        }, 15000)
+      },
+      () => {
+        if (pages.get(path) === item) pages.delete(path)
+      },
+    )
+  }
+  const value = await entry.request
+  // An intervening write or explicit refresh superseded this read.
+  if (pages.get(path) !== entry) return pageData(path)
+  return structuredClone(value) as T
+}
+
 export async function api<T = any>(url: string, body?: unknown): Promise<T> {
+  if (body === undefined) return request<T>(url)
+  pages.clear()
+  try {
+    return await request<T>(url, body)
+  } finally {
+    pages.clear()
+  }
+}
+async function request<T>(url: string, body?: unknown): Promise<T> {
   const res = await fetch(url, {
     method: body === undefined ? 'GET' : 'POST',
     headers: { 'Content-Type': 'application/json' },

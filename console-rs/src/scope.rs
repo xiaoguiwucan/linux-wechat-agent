@@ -18,6 +18,14 @@ pub fn group_id(title: &str) -> R<String> {
     if title.is_empty() {
         return Ok(String::new());
     }
+    let id = imported_id(title)?;
+    if !id.is_empty() || crate::discovery::ambiguous(title) {
+        return Ok(id);
+    }
+    crate::maintenance::active_id(&crate::runtime(), title)
+}
+
+fn imported_id(title: &str) -> R<String> {
     let Some(db) = ro("memory/wechat_memory.sqlite")? else {
         return Ok(String::new());
     };
@@ -99,12 +107,12 @@ pub fn merged(title: &str, policy: &Value, config: &Value) -> R<Value> {
                 .map(|(k, _)| k.as_str()),
         );
     }
-    let unresolved = id.is_empty()
+    let unresolved = (id.is_empty() || crate::maintenance::is_workspace(&id))
         && [groups, &f["excluded_members_by_chat"]]
             .iter()
             .filter_map(|a| a.as_object())
             .flat_map(|o| o.keys())
-            .any(|k| k.ends_with("@chatroom"));
+            .any(|k| k.ends_with("@chatroom") && !crate::maintenance::is_workspace(k));
     let allowed =
         !unresolved && (allow.is_empty() || allow.contains(&title) || allow.contains(&id.as_str()));
     let styles = &config["style_personas"];
@@ -234,7 +242,16 @@ pub fn enrich(
     let account = std::env::var("WECHAT_ACCOUNT_USERNAME").unwrap_or_default();
     let account = account.trim();
     if !id.is_empty() {
-        if let Some(db) = ro("ai-memory/ai_memory.sqlite")? {
+        if crate::maintenance::is_workspace(&id) {
+            // Workspace names are display labels, not legacy account IDs.
+            // Resolve exclusions only against an unambiguous roster member.
+            if !excluded.is_empty() {
+                if let Some(db) = ro(crate::maintenance::WORKSPACE)? {
+                    matched = db.query_row("SELECT COUNT(*) FROM chat_members WHERE chat_username=?1 AND display_name=?2",
+                        [id.as_str(),sender], |r|r.get::<_,i64>(0)).map_err(|_|"工作台成员索引读取失败")?;
+                }
+            }
+        } else if let Some(db) = ro("ai-memory/ai_memory.sqlite")? {
             if db
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",

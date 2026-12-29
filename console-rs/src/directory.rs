@@ -164,6 +164,43 @@ pub(crate) fn ambiguous_sender(chat: &str, sender: &str) -> bool {
         .is_some()
 }
 
+/// Only rooms established by a trusted directory or a verified desktop
+/// roster. Rules, sidebar hints and raw message rows cannot create a room.
+pub(crate) fn memory_groups(root: &Path, dir: &Path) -> R<BTreeMap<String, Vec<String>>> {
+    let archive = index(root)?;
+    let saved = read_snapshots(&dir.join("rosters.json"))?;
+    let mut groups = BTreeMap::new();
+    for title in saved
+        .known
+        .keys()
+        .chain(saved.uncounted.iter())
+        .chain(saved.groups.iter().map(|g| &g.chat))
+    {
+        if archive.private.contains(title)
+            || archive.groups.contains_key(title)
+            || crate::discovery::ambiguous(title)
+        {
+            continue;
+        }
+        groups.insert(title.clone(), vec![]);
+    }
+    for row in saved.groups {
+        if let Some(members) = groups.get_mut(&row.chat) {
+            if !row.invalidated
+                && row.complete
+                && row.members.len() == row.member_count
+                && saved
+                    .known
+                    .get(&row.chat)
+                    .is_none_or(|n| *n == row.member_count)
+            {
+                *members = row.members.iter().map(|m| m.name().to_owned()).collect();
+            }
+        }
+    }
+    Ok(groups)
+}
+
 fn unique(root: &Path, chat: &str) -> R<()> {
     if let Some(db) = archive::open(root, DB)? {
         if has_chats(&db)? {

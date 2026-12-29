@@ -1,4 +1,5 @@
-//! Explicit operator actions only. Never automatically change the chat or
+//! Explicit operator actions and a checked attachment to a confirmed reply.
+//! Never automatically change the chat or
 //! submit a draft after an uncertain result.
 use crate::{workspace::revision, App};
 use axum::{
@@ -42,7 +43,7 @@ pub(crate) async fn text(s: &App, chat: &str, body: &str, member: &str, send: bo
     output["sent_confirmed"] = json!(send);
     Ok(output)
 }
-fn mime(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+pub(crate) fn mime(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some(("image/png", "png"))
     } else if bytes.starts_with(&[255, 216, 255]) {
@@ -56,14 +57,28 @@ fn mime(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
     }
 }
 pub(crate) async fn send_image(s: &App, chat: &str, bytes: &[u8], send: bool) -> Output {
+    let _lock = s.write.lock().await;
+    image_locked(s, chat, bytes, send, None).await
+}
+/// Caller holds the workspace write lock. Automatic attachments must still
+/// match the exact revision captured at confirmation of the preceding text.
+pub(crate) async fn image_locked(
+    s: &App,
+    chat: &str,
+    bytes: &[u8],
+    send: bool,
+    echo: Option<&str>,
+) -> Output {
     let (mime, ext) = mime(bytes)
         .filter(|(_, ext)| *ext != "webp")
         .ok_or("仅支持 PNG、JPG 或 GIF")?;
     if bytes.len() > 8_000_000 {
         return Err("图片太大".into());
     }
-    let _lock = s.write.lock().await;
     let current = s.desktop.snapshot().await?;
+    if echo.is_some_and(|r| r != revision(&current)) || crate::discovery::ambiguous(chat) {
+        return Err("会话有变化，已跳过附图".into());
+    }
     if current["active"] != chat
         || current["verified"] != true
         || current["draft"] != false
@@ -120,6 +135,12 @@ fn media_bytes(url: &str) -> Option<Vec<u8>> {
             .any(|c| !matches!(c, Component::Normal(_)))
     {
         return None;
+    }
+    if name.starts_with("workspace-gallery/") {
+        let f = crate::photos::gallery_path(&crate::runtime(), name)?;
+        return (f.metadata().ok()?.len() <= 8_000_000)
+            .then(|| fs::read(f).ok())
+            .flatten();
     }
     let root = crate::runtime().join("media").canonicalize().ok()?;
     let file = root.join(name).canonicalize().ok()?;

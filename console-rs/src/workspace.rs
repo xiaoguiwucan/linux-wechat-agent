@@ -100,6 +100,7 @@ pub async fn deliver(s: Arc<App>, input: Value, mode: &'static str) -> R<Value> 
                 return Err(REVISION_CHANGED.into());
             }
         }
+        crate::skills::recheck(&input)?;
         let rule = s.store.for_chat(name).await?.ok_or("本群接话已移除")?;
         if rule.mode != "auto" || rule.chat != name || input["rule"] != json!(rule) {
             return Err("接话规则已变更，取消本次回复".into());
@@ -587,7 +588,12 @@ async fn poll_once(s: &Arc<App>) -> R<()> {
             transcript: rows,
         });
     }
+    // The following turn checks a sequence of text-only receipts. Even an
+    // explicitly requested sticker would invalidate that chain.
     let checked = if turns.len() > 1 {
+        for turn in &mut turns {
+            turn.newest["multiple_turns"] = json!(true);
+        }
         Some(policy::settings(s, &rule.chat).await?)
     } else {
         None
@@ -795,7 +801,7 @@ async fn reply_one(
     let mut lane = "active";
     let quote;
     let out = if persona {
-        let result = policy::plan(
+        let mut result = policy::plan(
             s,
             rule,
             newest,
@@ -805,6 +811,11 @@ async fn reply_one(
             transcript,
         )
         .await?;
+        if newest["multiple_turns"] == true && result["sticker_label"].is_string() {
+            result["sticker_label"] = Value::Null;
+            result["skill_status"] = json!("skipped");
+            result["reply"] = json!("这会儿好几个人一起问，表情先欠着 😄");
+        }
         let mut decision = policy::decision(&result, &chat);
         quote = quote_for_turn(rule, newest, observed_tail, &decision);
         decision["message_source"] = json!(newest["message_source"].as_str().unwrap_or("desktop"));
@@ -849,7 +860,8 @@ async fn reply_one(
             .unwrap_or(0.)
             .clamp(0., 120.);
         checked_config = result["checked_config"].clone();
-        json!({"text":result["reply"]})
+        json!({"text":result["reply"],"skill_id":result["skill_id"],"sticker_label":result["sticker_label"],
+              "skill_signature":result["skill_signature"],"allow_extra":result["parallel_count"].as_u64().unwrap_or(1)<=1 && result["require_quote"]!=true})
     } else {
         let Some(prompt) = question(body, &rule.trigger) else {
             return Ok(None);
@@ -894,7 +906,8 @@ async fn reply_one(
             let quote=quote?;
             let input=json!({"request_id":request_id,"chat":chat,"revision":revision(frame),"observed_tail":observed_tail,"quote":quote,
                 "observed_rows":newest["parts"].is_array().then(||visible_history(frame)),
-                "rule":rule,"confirmed":true,"text":answer,"checked_config":checked_config,"lane":lane});
+                "rule":rule,"confirmed":true,"text":answer,"checked_config":checked_config,"lane":lane,
+                "skill_id":out["skill_id"],"skill_signature":out["skill_signature"]});
             let delivered=deliver(s.clone(), input, "auto").await?;
             if delivered["confirmed"]!=true {
                 state="uncertain";
@@ -902,6 +915,9 @@ async fn reply_one(
             }
             s.monitor.lock().await.scheduler.confirmed_echo(&chat);
             state="confirmed";
+            if persona && newest["multiple_turns"]!=true {
+                crate::skills::append_sticker(s,rule,&out,&delivered,&checked_config).await;
+            }
         }
         Ok(())
     }.await;

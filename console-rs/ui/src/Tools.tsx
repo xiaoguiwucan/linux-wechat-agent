@@ -17,10 +17,12 @@ import {
   Smile,
   UserRound,
 } from 'lucide-react'
-import { api, timeLabel } from './api'
+import { api, pageData, timeLabel } from './api'
 import './tools.css'
 
+import { SkillHealth, type Readiness } from './SkillHealth'
 type Skill = {
+  readiness?: Readiness
   skill_id: string
   name: string
   description: string
@@ -38,16 +40,16 @@ type Metadata = { name: string; icon: typeof Puzzle; summary: string }
 const builtins = new Map<string, Metadata>([
   [
     'image-understanding',
-    { name: '图片理解', icon: ScanLine, summary: '识别图片、截图和表情中的内容与文字。' },
+    { name: '图片理解', icon: ScanLine, summary: '用本地 OCR 读文字，或使用已配置的视觉模型分析画面。' },
   ],
   [
     'official-account-reader',
-    { name: '公众号文章', icon: Newspaper, summary: '提取分享卡片中的标题、公众号和链接。' },
+    { name: '公众号文章', icon: Newspaper, summary: '读取可访问的公众号链接，或在本地摘录粘贴的正文。' },
   ],
-  ['meme-sender', { name: '表情回复', icon: Smile, summary: '根据上下文和已设概率挑选表情图。' }],
+  ['meme-sender', { name: '表情回复', icon: Smile, summary: '可在线选图或本地生成。群内跟图需先确认文字回复。' }],
   [
     'web-search',
-    { name: '联网搜索', icon: Globe, summary: '在技能管理中手动调用 Tavily。群聊自动回复不会联网搜索。' },
+    { name: '联网搜索', icon: Globe, summary: '用必应或 Tavily 检索公开关键词，可单独开启群内搜索。' },
   ],
 ])
 const permissions = new Map([
@@ -81,7 +83,8 @@ function entry(skill: Skill): Metadata {
 function project({ skills, runs }: Registry): Registry {
   if (!Array.isArray(skills)) throw new Error('无法识别技能列表')
   return {
-    skills: skills.map(({ skill_id, name, description, enabled, source, permissions }) => ({
+    skills: skills.map(({ skill_id, name, description, enabled, source, permissions, readiness }) => ({
+      readiness,
       skill_id,
       name,
       description,
@@ -130,7 +133,7 @@ export function Tools() {
       .catch(() => {
         if (current) setMetrics(new Map())
       })
-    api<Registry>('/api/skills')
+    pageData<Registry>('/api/skills', refresh > 0)
       .then(project)
       .then((data) => {
         if (current) setRegistry(data)
@@ -164,7 +167,7 @@ export function Tools() {
         (old) =>
           old && {
             ...old,
-            skills: old.skills.map((s) => (s.skill_id === skill.skill_id ? { ...s, enabled } : s)),
+            skills: old.skills.map((s) => (s.skill_id === skill.skill_id ? { ...s, enabled, readiness:result.skill.readiness } : s)),
           },
       )
       setMessage({ text: name + (enabled ? '已启用' : '已停用'), error: false })
@@ -192,7 +195,7 @@ export function Tools() {
             <h3>技能</h3>
             {registry && (
               <span>
-                已启用 {skills.filter((s) => s.enabled).length} / {skills.length}
+                已启用 {skills.filter((s) => s.enabled).length} / {skills.length} · 已验证 {skills.filter(s=>s.readiness?.state==='verified').length}
               </span>
             )}
           </div>
@@ -250,9 +253,10 @@ export function Tools() {
                     <Icon size={20} />
                   </span>
                   <div className="tools-description">
-                    <strong>{name}</strong>
+                    <strong><a href={'#skills?skill='+encodeURIComponent(skill.skill_id)} title={'配置和测试'+name}>{name}</a></strong>
                     <span>{skill.source === 'builtin' ? '内置' : '导入'}</span>
                     <p>{summary}</p>
+                    <SkillHealth value={skill.readiness} compact />
                     <div className="tools-rights">
                       {skill.permissions.map((p) => (
                         <span key={p}>{permissions.get(p) || p}</span>

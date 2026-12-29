@@ -211,20 +211,45 @@ fn summary(root: &Path, now: i64) -> Response {
     let (mut chats, mut groups, mut messages, mut members, mut facts) =
         (0_i64, 0_i64, 0_i64, 0_i64, 0_i64);
     let mut ready = false;
-    if let Some(db) = open(root, MEMORY)? {
+    let mut workspace_messages = 0_i64;
+    let mut workspace_groups = 0_i64;
+    for path in [MEMORY, crate::maintenance::WORKSPACE] {
+        let Some(db) = open(root, path)? else {
+            continue;
+        };
         if has(&db, "chats")? {
-            (chats, groups) = db
+            let (c, g): (i64, i64) = db
                 .query_row(
                     "SELECT COUNT(*), COUNT(*) FILTER (WHERE is_group=1) FROM chats",
                     [],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .map_err(|_| DB_ERROR)?;
+            chats += c;
+            groups += g;
+            if path == crate::maintenance::WORKSPACE {
+                workspace_groups = g;
+                members = db
+                    .query_row("SELECT COUNT(*) FROM chat_members", [], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .map_err(|_| DB_ERROR)?;
+            }
         }
         if has(&db, "messages")? {
-            messages = db
-                .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+            let n = db
+                .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get::<_, i64>(0))
                 .map_err(|_| DB_ERROR)?;
+            messages += n;
+            if path == crate::maintenance::WORKSPACE {
+                workspace_messages = db
+                    .query_row(
+                        "SELECT COUNT(*) FROM messages WHERE source_message_db='workspace'",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map_err(|_| DB_ERROR)?;
+            }
             let mut stmt = db
                 .prepare(
                     "SELECT CAST((create_time - ?1) / 86400 AS INTEGER), COUNT(*)
@@ -237,10 +262,10 @@ fn summary(root: &Path, now: i64) -> Response {
             while let Some(row) = rows.next().map_err(|_| DB_ERROR)? {
                 let day = row.get::<_, usize>(0).map_err(|_| DB_ERROR)?;
                 if let Some(count) = buckets.get_mut(day) {
-                    *count = row.get(1).map_err(|_| DB_ERROR)?;
+                    *count += row.get::<_, i64>(1).map_err(|_| DB_ERROR)?;
                 }
             }
-            ready = true;
+            ready |= path == MEMORY || workspace_groups > 0;
         }
     }
     if let Some(db) = open(root, AI)? {
@@ -250,12 +275,12 @@ fn summary(root: &Path, now: i64) -> Response {
                 .map_err(|_| DB_ERROR)?;
         }
         if has(&db, "chat_member_identity_map")? {
-            members = db
+            members += db
                 .query_row(
                     "SELECT COUNT(DISTINCT member_username) FROM chat_member_identity_map
                 WHERE member_username <> ''",
                     [],
-                    |r| r.get(0),
+                    |r| r.get::<_, i64>(0),
                 )
                 .map_err(|_| DB_ERROR)?;
         }
@@ -272,6 +297,7 @@ fn summary(root: &Path, now: i64) -> Response {
     Ok(
         json!({"ready":ready, "sync_state":sync_state, "sync_time":sync_time,
               "chats":chats, "groups":groups, "messages":messages, "members":members,
+              "workspace_groups":workspace_groups,"workspace_messages":workspace_messages,
               "facts":facts, "today":buckets[6], "trend":trend}),
     )
 }
@@ -355,9 +381,44 @@ fn message_parts(kind: &str, raw: &str) -> (String, String) {
 }
 
 fn search(root: &Path, p: &Page, kind: &str, chat: &str) -> Response {
+    let local = crate::maintenance::WORKSPACE;
+    if !chat.is_empty() {
+        let primary = chat_id(open(root, MEMORY)?.as_ref(), chat)?;
+        let projected = chat_id(open(root, local)?.as_ref(), chat)?;
+        if primary != chat && projected != chat {
+            return Err("会话名称重复，请从列表选择会话".into());
+        }
+        let id = if primary != chat { primary } else { projected };
+        return search_in(root, p, kind, &id, crate::maintenance::source_name(&id));
+    }
+    if kind == "facts" || existing(root, local).map_err(|_| DB_ERROR)?.is_none() {
+        return search_in(root, p, kind, chat, MEMORY);
+    }
+    if existing(root, MEMORY).map_err(|_| DB_ERROR)?.is_none() {
+        return search_in(root, p, kind, chat, local);
+    }
+    let query = Page {
+        q: p.q.clone(),
+        offset: 0,
+        limit: p.offset + p.limit + 1,
+    };
+    let mut rows = vec![];
+    let mut available = false;
+    for source in [MEMORY, local] {
+        let mut section = search_in(root, &query, kind, chat, source)?;
+        available |= section["available"] == true;
+        if let Some(items) = section["items"].as_array_mut() {
+            rows.append(items);
+        }
+    }
+    rows.sort_by(|a, b| b["time"].as_str().cmp(&a["time"].as_str()));
+    Ok(p.result(rows.into_iter().skip(p.offset).collect(), available))
+}
+
+fn search_in(root: &Path, p: &Page, kind: &str, chat: &str, file: &str) -> Response {
     let (db_name, table, sql) = match kind {
-        "" | "messages" => (MEMORY, "messages", MESSAGES),
-        "chats" => (MEMORY, "chats", CHATS),
+        "" | "messages" => (file, "messages", MESSAGES),
+        "chats" => (file, "chats", CHATS),
         "facts" => (AI, "ai_facts", FACTS),
         _ => return Err("不支持的归档类型".into()),
     };
@@ -367,17 +428,7 @@ fn search(root: &Path, p: &Page, kind: &str, chat: &str) -> Response {
     if !has(&db, table)? || (table == "chats" && !has(&db, "messages")?) {
         return Ok(p.result(vec![], false));
     }
-    let names = if db_name == AI {
-        open(root, MEMORY)?
-    } else {
-        None
-    };
-    let memory = if db_name == AI {
-        names.as_ref()
-    } else {
-        Some(&db)
-    };
-    let scope = chat_id(memory, chat)?;
+    let scope = chat;
     let pattern = if p.q.is_empty() {
         String::new()
     } else {
@@ -393,9 +444,11 @@ fn search(root: &Path, p: &Page, kind: &str, chat: &str) -> Response {
         (false, "chats") => "AND username=?1",
         _ => "AND chat_username=?1",
     };
-    let mut stmt = db
-        .prepare(&sql.replace("/*scope*/", filter))
-        .map_err(|_| DB_ERROR)?;
+    let mut sql = sql.replace("/*scope*/", filter);
+    if table == "messages" && file == crate::maintenance::WORKSPACE {
+        sql = sql.replace("FROM messages", ",sender_display_name FROM messages");
+    }
+    let mut stmt = db.prepare(&sql).map_err(|_| DB_ERROR)?;
     let rows = stmt
         .query_map(params![scope, pattern, p.limit + 1, p.offset], |r| {
             let id: String = r.get(0)?;
@@ -421,7 +474,13 @@ fn search(root: &Path, p: &Page, kind: &str, chat: &str) -> Response {
                 }
                 _ => {
                     let label: String = r.get(4)?;
-                    let (sender, text) = message_parts(&label, &r.get::<_, String>(5)?);
+                    let raw = r.get::<_, String>(5)?;
+                    let (sender, text) = if file == crate::maintenance::WORKSPACE {
+                        item["source"] = json!("workspace");
+                        (r.get::<_, String>(6)?, raw.chars().take(2000).collect())
+                    } else {
+                        message_parts(&label, &raw)
+                    };
                     item["kind"] = json!(label);
                     item["sender"] = json!(sender);
                     item["text"] = json!(text);
@@ -451,18 +510,23 @@ fn search(root: &Path, p: &Page, kind: &str, chat: &str) -> Response {
             }
         }
     }
-    if let Some(db) = names {
-        if has(&db, "chats")? {
-            let mut stmt = db
-                .prepare("SELECT display_name FROM chats WHERE username=? AND display_name<>''")
-                .map_err(|_| DB_ERROR)?;
-            for row in &mut items {
-                if let Some(name) = stmt
-                    .query_row([row["chat_id"].as_str()], |r| r.get::<_, String>(0))
-                    .optional()
-                    .map_err(|_| DB_ERROR)?
-                {
-                    row["chat"] = json!(name);
+    if db_name == AI {
+        for name_db in [MEMORY, crate::maintenance::WORKSPACE] {
+            let Some(db) = open(root, name_db)? else {
+                continue;
+            };
+            if has(&db, "chats")? {
+                let mut stmt = db
+                    .prepare("SELECT display_name FROM chats WHERE username=? AND display_name<>''")
+                    .map_err(|_| DB_ERROR)?;
+                for row in &mut items {
+                    if let Some(name) = stmt
+                        .query_row([row["chat_id"].as_str()], |r| r.get::<_, String>(0))
+                        .optional()
+                        .map_err(|_| DB_ERROR)?
+                    {
+                        row["chat"] = json!(name);
+                    }
                 }
             }
         }
@@ -519,7 +583,14 @@ fn logs(root: &Path, page: &Page, level: &str, source: &str) -> Response {
         {
             continue;
         }
-        let text = public_message(msg);
+        let text = if category == "memory"
+            && event["error"] == "no messages found"
+            && msg == "自动记忆抽取失败"
+        {
+            "旧版自动抽取时没有可读消息，未生成记忆".to_string()
+        } else {
+            public_message(msg)
+        };
         if !term.is_empty()
             && !text.to_lowercase().contains(&term)
             && !category.to_lowercase().contains(&term)

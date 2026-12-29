@@ -43,12 +43,14 @@ import {
   Zap,
   type LucideIcon,
 } from 'lucide-react'
-import { api, type Notify } from './api'
+import { api, pageData, type Notify } from './api'
 import './SkillStudio.css'
 
 type Config = Record<string, unknown>
 
+import { SkillHealth, healthLabel, type Readiness } from './SkillHealth'
 interface Skill {
+  readiness?: Readiness
   skill_id: string
   name?: string
   description?: string
@@ -77,6 +79,7 @@ interface SkillsPayload {
 }
 
 interface ImageForm {
+  vision_engine: string
   enabled: boolean
   auto_enabled: boolean
   auto_analyze_image_messages: boolean
@@ -351,6 +354,7 @@ function imageFormFrom(c: Config): ImageForm {
     enabled: bool(c.enabled, true),
     auto_enabled: bool(c.auto_enabled, true),
     auto_analyze_image_messages: bool(c.auto_analyze_image_messages, false),
+    vision_engine: str(c.vision_engine, 'auto'),
     use_active_profile: bool(c.use_active_profile, false),
     profile_id: str(c.profile_id),
     base_url: str(c.base_url),
@@ -370,6 +374,7 @@ function buildImageConfig(f: ImageForm, fb: Config): Config {
     enabled: f.enabled,
     auto_enabled: f.auto_enabled,
     auto_analyze_image_messages: f.auto_analyze_image_messages,
+    vision_engine: f.vision_engine,
     use_active_profile: f.use_active_profile,
     profile_id: f.profile_id.trim(),
     base_url: f.base_url.trim(),
@@ -396,7 +401,7 @@ function validateImage(f: ImageForm, original: Config) {
     超时: [f.timeout_seconds, 3, 180],
     缓存: [f.cache_hours, 0, 8760],
   })
-  if (f.use_active_profile || f.profile_id.trim()) return
+  if (f.use_active_profile || f.profile_id.trim() || f.vision_engine==='ocr') return
   const url = checkedHttpUrl(f.base_url.trim())
   if (url.search) throw new Error('模型接口地址不能包含查询参数')
   const previous = str(original.base_url).trim().replace(/\/+$/, '')
@@ -415,6 +420,7 @@ function readerFormFrom(c: Config, web: boolean) {
     auto_enabled: bool(c.auto_enabled, !web),
     fetch_title_enabled: bool(c.fetch_title_enabled, true),
     cache_hours: str(c.cache_hours, '168'),
+    search_provider: str(c.search_provider, 'auto'),
     tavily_enabled: bool(c.tavily_enabled, true),
     tavily_search_depth: str(c.tavily_search_depth, 'advanced'),
     tavily_search_max_results: str(c.tavily_search_max_results, '5'),
@@ -432,6 +438,7 @@ function readerConfig(f: ReturnType<typeof readerFormFrom>, web: boolean): Confi
     })
     return {
       ...common,
+      search_provider: f.search_provider,
       tavily_enabled: f.tavily_enabled,
       tavily_search_depth: f.tavily_search_depth,
       tavily_search_max_results: Number(f.tavily_search_max_results),
@@ -484,7 +491,7 @@ function formatResult(r: unknown): string {
     out?.description,
   ]
   const headline = candidates.find((v): v is string => typeof v === 'string' && v.trim() !== '')
-  const body = JSON.stringify(maskSecrets(r), null, 2)
+  const body = JSON.stringify(maskSecrets(r), (key, value) => key === 'preview_data_url' ? undefined : value, 2)
   return headline ? `${headline.trim()}\n\n${body}` : body
 }
 
@@ -630,9 +637,12 @@ export function SkillStudio({ notify }: { notify: Notify }) {
   const [testSkillId, setTestSkillId] = useState('')
   const [testInput, setTestInput] = useState('')
   const [testMessageUid, setTestMessageUid] = useState('')
+  const [articleCopy,setArticleCopy]=useState({article_title:'',article_account:'',article_text:''})
   const [chatUsername, setChatUsername] = useState('')
   const [chatDisplayName, setChatDisplayName] = useState('')
   const [imageFile, setImageFile] = useState<File | null>(null)
+  const [localOnly,setLocalOnly]=useState(false)
+  const [testPreview, setTestPreview] = useState('')
   const [testOutput, setTestOutput] = useState('')
   const imageFileRef = useRef<HTMLInputElement>(null)
 
@@ -701,10 +711,10 @@ export function SkillStudio({ notify }: { notify: Notify }) {
   }, [runs, runFilter, selectedId])
 
   const loadSkills = useCallback(
-    async (preferId?: string) => {
+    async (preferId?: string, fresh = true) => {
       setLoading(true)
       try {
-        const data = await api<SkillsPayload>('/api/skills')
+        const data = await pageData<SkillsPayload>('/api/skills', fresh)
         const list = Array.isArray(data.skills) ? data.skills : []
         setPayload({ skills: list, runs: Array.isArray(data.runs) ? data.runs : [] })
         setSelectedId((prev) => {
@@ -722,13 +732,13 @@ export function SkillStudio({ notify }: { notify: Notify }) {
   )
 
   useEffect(() => {
-    void loadSkills()
+    void loadSkills(new URLSearchParams(location.hash.split('?')[1]).get('skill') || undefined, false)
   }, [loadSkills])
 
   useEffect(() => {
     if (kind !== 'image') return
     let current = true
-    api<{ profiles?: { id: string; name: string }[] }>('/v1/models')
+    pageData<{ profiles?: { id: string; name: string }[] }>('/v1/models')
       .then((data) => {
         if (current && Array.isArray(data.profiles)) setProfiles(data.profiles)
       })
@@ -770,8 +780,11 @@ export function SkillStudio({ notify }: { notify: Notify }) {
   }, [selectedId])
 
   useEffect(() => {
+    setTestPreview('')
     setTestOutput('')
+    setLocalOnly(false)
     setTestMessageUid('')
+    setArticleCopy({article_title:'',article_account:'',article_text:''})
     setTestInput('')
     setChatUsername('')
     setChatDisplayName('')
@@ -991,8 +1004,10 @@ export function SkillStudio({ notify }: { notify: Notify }) {
     const chatName = chatDisplayName.trim()
     if (testKind === 'image' && !imageFile && !testMessageUid.trim())
       return say('请上传图片或提供图片消息 UID', true)
+    if (testKind === 'image' && !imageFile && !chatUsername.trim()) return say('按消息识图时请填写所属群标识', true)
     if (testKind === 'web' && !text) return say('请输入搜索关键词', true)
-    if (testKind === 'article') {
+    const pasted=testKind==='article' && Object.values(articleCopy).some(item=>item.trim())
+    if (testKind === 'article' && !pasted) {
       try {
         if (checkedHttpUrl(text).hostname !== 'mp.weixin.qq.com') throw new Error()
       } catch {
@@ -1014,22 +1029,30 @@ export function SkillStudio({ notify }: { notify: Notify }) {
       skill_id: target.skill_id,
       send,
       confirm_action: send,
-      text,
+      text: pasted ? '' : text,
       ...(testKind === 'web' ? { query: text } : {}),
-      ...(testKind === 'article' ? { url: text } : {}),
-      ...(testKind === 'meme' ? { keyword: text } : {}),
-      ...(testKind === 'image' && !imageFile ? { message_uid: testMessageUid.trim() } : {}),
+      ...(testKind === 'article' ? (pasted ? articleCopy : { url: text }) : {}),
+      ...(testKind === 'meme' ? { keyword: text, ...(localOnly?{local_only:true}:{}) } : {}),
+      ...(testKind === 'image' && !imageFile ? { message_uid: testMessageUid.trim(), chat_username:chatUsername.trim() } : {}),
       ...(testKind === 'json' ? { input: { text } } : {}),
       ...(send ? { chat_username: chatUsername.trim(), chat_display_name: chatName } : {}),
     }
     setBusy(send ? 'send' : 'test')
+    setTestPreview('')
     setTestOutput('运行中…')
     try {
       if (skillKind(target.skill_id) === 'image' && imageFile) {
         body.image_upload = await readImageUpload(imageFile)
       }
       const result = await api<unknown>(send ? '/api/skills/run' : '/api/skills/test', body)
+      const preview = isRecord(result) ? str(result.preview_data_url) || (isRecord(result.output) ? str(result.output.preview_data_url) : '') : ''
+      if (preview.startsWith('data:image/png;base64,')) setTestPreview(preview)
       setTestOutput(formatResult(result))
+      if (isRecord(result) && result.ok === false) {
+        say(str(result.error) || '技能执行失败，请查看运行记录',true)
+        await loadSkills()
+        return
+      }
       if (send && (!isRecord(result) || result.sent !== true)) {
         say('未收到发送确认，请先在微信核对，避免重复发送', true)
       } else {
@@ -1040,6 +1063,7 @@ export function SkillStudio({ notify }: { notify: Notify }) {
       const p = errPayload(e)
       const message = send ? `未能确认投递，请先核对微信。${errMsg(e)}` : `运行失败 · ${errMsg(e)}`
       setTestOutput(p ? formatResult(p) : message)
+      await loadSkills()
       say(message, true)
     } finally {
       setBusy('')
@@ -1142,6 +1166,13 @@ export function SkillStudio({ notify }: { notify: Notify }) {
       <h3>
         <ImageIcon size={15} aria-hidden="true" /> 图片理解配置
       </h3>
+      <Field label="图片处理方式" hint="本地 OCR 仅提取中英文文字，图片留在飞牛。理解场景和物体需配置视觉模型。">
+        <select value={imageForm.vision_engine} onChange={e=>setImg('vision_engine',e.target.value)}>
+          <option value="auto">自动选择 · 未配置视觉服务时用本地 OCR</option>
+          <option value="ocr">仅使用本地 OCR</option>
+          <option value="remote">使用下方视觉模型</option>
+        </select>
+      </Field>
       <div className="ss-switches">
         <Switch checked={imageForm.enabled} label="启用识图能力" onChange={(v) => setImg('enabled', v)} />
         <Switch
@@ -1294,7 +1325,7 @@ export function SkillStudio({ notify }: { notify: Notify }) {
         </button>
         <button className="btn" type="button" disabled={locked} onClick={() => void testModel()}>
           {spin('test-model', <Wifi size={15} aria-hidden="true" />)}
-          {busy === 'test-model' ? '检测中' : '测试模型通断'}
+          {busy === 'test-model' ? '检测中' : '测试视觉模型通断'}
         </button>
         <span className="ss-hint">连通测试只验证文字请求。请在测试页上传图片验证识图能力。</span>
       </div>
@@ -1351,7 +1382,7 @@ export function SkillStudio({ notify }: { notify: Notify }) {
         <Switch
           checked={memeForm.auto_enabled}
           label="自动跟随回复发送"
-          hint="原自动回复服务按概率附带表情，工作台文字规则不会自动执行技能"
+          hint="文字回复确认后按设置尝试附带本地表情。未确认当前会话时跳过"
           onChange={(v) => setMeme('auto_enabled', v)}
         />
       </div>
@@ -1441,13 +1472,13 @@ export function SkillStudio({ notify }: { notify: Notify }) {
           <Switch
             checked={reader.auto_enabled}
             label="允许自动触发"
-            hint="仅影响原技能服务"
+            hint="只在明确点名本账号并提出相关请求时触发"
             onChange={(v) => update('auto_enabled', v)}
           />
           {web ? (
             <Switch
               checked={reader.tavily_enabled}
-              label="使用 Tavily 搜索"
+              label="允许使用 Tavily"
               hint="搜索失败时不会生成替代结果"
               onChange={(v) => update('tavily_enabled', v)}
             />
@@ -1463,6 +1494,13 @@ export function SkillStudio({ notify }: { notify: Notify }) {
         <div className="ss-grid">
           {web ? (
             <>
+              <Field label="搜索来源" hint="自动模式有密钥时使用 Tavily，否则使用必应。只将明确要求搜索的关键词提交给所选服务。" wide>
+                <select value={reader.search_provider} onChange={e=>update('search_provider',e.target.value)}>
+                  <option value="auto">自动选择</option>
+                  <option value="bing">必应 RSS · 无需密钥</option>
+                  <option value="tavily">Tavily · 需要密钥</option>
+                </select>
+              </Field>
               <Field
                 label="Tavily API Key"
                 wide
@@ -1706,6 +1744,18 @@ export function SkillStudio({ notify }: { notify: Notify }) {
             ))}
           </select>
         </Field>
+        {testKind==='meme' && (
+          <Switch label="只在本地生成" checked={localOnly} onChange={setLocalOnly} hint="不向表情接口提交关键词。"/>
+        )}
+        {testKind==='article' && (
+          <details className="ss-field wide">
+            <summary>微信要求验证时，可粘贴正文在本地提取</summary>
+            <p className="ss-hint">填写下方任一项后，试运行只处理粘贴内容，忽略链接。摘要为开头节选。</p>
+            <label>文章标题<input value={articleCopy.article_title} maxLength={256} onChange={e=>setArticleCopy({...articleCopy,article_title:e.target.value})}/></label>
+            <label>公众号名称<input value={articleCopy.article_account} maxLength={128} onChange={e=>setArticleCopy({...articleCopy,article_account:e.target.value})}/></label>
+            <label>文章正文<textarea rows={4} value={articleCopy.article_text} maxLength={20000} onChange={e=>setArticleCopy({...articleCopy,article_text:e.target.value})}/></label>
+          </details>
+        )}
         <Field label="输入" wide>
           <textarea
             rows={3}
@@ -1715,6 +1765,10 @@ export function SkillStudio({ notify }: { notify: Notify }) {
           />
         </Field>
         {testKind === 'image' && (
+          <>
+          <Field label="图片所属群标识" hint="使用消息 UID 时请填照片库里的群标识">
+            <input disabled={!!imageFile} value={chatUsername} onChange={e=>setChatUsername(e.target.value)} />
+          </Field>
           <Field label="图片消息 UID" hint="已上传图片时无需填写">
             <input
               disabled={!!imageFile}
@@ -1723,7 +1777,7 @@ export function SkillStudio({ notify }: { notify: Notify }) {
               placeholder="针对某条消息运行"
               onChange={(e: ChangeEvent<HTMLInputElement>) => setTestMessageUid(e.target.value)}
             />
-          </Field>
+          </Field></>
         )}
         {testKind === 'image' ? (
           <Field
@@ -1796,6 +1850,7 @@ export function SkillStudio({ notify }: { notify: Notify }) {
             <Copy size={13} aria-hidden="true" /> 复制
           </button>
         </div>
+        {testPreview && <img src={testPreview} alt="本地表情预览" className="ss-preview" />}
         <pre aria-live="polite">{testOutput || '尚未运行。试运行不会向任何会话发送消息。'}</pre>
       </div>
     </form>
@@ -1929,7 +1984,7 @@ export function SkillStudio({ notify }: { notify: Notify }) {
           </span>
           <span className="ss-stat ok">
             <Zap size={13} aria-hidden="true" />
-            启用 <b>{stats.enabled}</b>
+            启用 <b>{stats.enabled}</b> · 已验证 <b>{skills.filter(s => s.readiness?.state === 'verified').length}</b>
           </span>
           <span className="ss-stat">
             <Boxes size={13} aria-hidden="true" />
@@ -2007,7 +2062,7 @@ export function SkillStudio({ notify }: { notify: Notify }) {
                     </span>
                     <span className="ss-item-text">
                       <strong>{skillName(s)}</strong>
-                      <small>{s.skill_id}</small>
+                      <small>{s.readiness ? healthLabel(s.readiness) : s.skill_id}</small>
                     </span>
                     {s.source !== 'builtin' ? <span className="ss-tag custom">自定义</span> : null}
                   </button>
@@ -2074,6 +2129,7 @@ export function SkillStudio({ notify }: { notify: Notify }) {
           </nav>
 
           <div className="ss-body">
+            {skill && <SkillHealth value={skill.readiness} />}
             {tab === 'config' ? renderConfigTab() : null}
             {tab === 'test' ? renderTestTab() : null}
             {tab === 'runs' ? renderRunsTab() : null}

@@ -485,6 +485,21 @@ fn a_feasibility_question_is_not_a_request_for_a_code_listing() {
 }
 
 #[test]
+fn explicit_mentions_can_recall_memory_without_reviving_unrelated_topics() {
+    let mut cfg = policy();
+    cfg["memory_context"] = json!("上次说过喜欢喝茶");
+    for (body, want) in [("还记得我喜欢什么吗", true), ("帮我算个时间", false)] {
+        let input = incoming(body);
+        let mut d = local(&cfg, &input);
+        d["self_mention"] = json!(true);
+        d["topic"] = json!("new");
+        let req = voice::writer_input(&cfg, &input, &d, &[0; 16]);
+        let data: Value = serde_json::from_str(text(&req, "prompt")).unwrap();
+        assert_eq!(data["memory"] != "", want);
+    }
+}
+
+#[test]
 fn alias_greetings_stay_brief_and_private_without_direct_priority() {
     let mut cfg = policy();
     cfg["memory_context"] = json!("上次的旧任务");

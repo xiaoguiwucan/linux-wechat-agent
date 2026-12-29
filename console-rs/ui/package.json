@@ -1,11 +1,11 @@
 {
   "name": "wechat-workspace",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "description": "",
   "scripts": {
     "build": "tsc --noEmit && vite build --outDir build",
     "dev": "vite",
-    "test": "npm run build && node tests/browser.cjs && node tests/admin.cjs && node tests/groups.cjs"
+    "test": "npm run build && node tests/browser.cjs && node tests/admin.cjs && node tests/groups.cjs && node tests/navigation.cjs"
   },
   "type": "module",
   "private": true,

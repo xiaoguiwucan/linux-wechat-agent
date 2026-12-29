@@ -1,0 +1,417 @@
+//! Run tools only after the normal persona, identity, traffic and threading
+//! checks. Each request comes from one explicitly addressed message. No
+//! conversation history, group label or member names enter web search.
+use super::*;
+use crate::workspace::text;
+use std::sync::LazyLock;
+
+const WEB: &str = "web-search";
+const ARTICLE: &str = "official-account-reader";
+const IMAGE: &str = "image-understanding";
+const MEME: &str = "meme-sender";
+
+fn parse<'a>(input: &'a Value, d: &Value) -> Option<(&'static str, &'a str)> {
+    if d["decision"] != "reply"
+        || d["self_mention"] != true
+        || d["lane"] != "direct"
+        || input["evaluate_only"] == true
+        || input["classify_only"] == true
+        || text(input, "self_mention").is_empty()
+    {
+        return None;
+    }
+    let body = text(input, "text").trim();
+    let rest = body
+        .strip_prefix(['@', '＠'])?
+        .trim_start()
+        .strip_prefix(text(input, "self_mention"))?;
+    if !rest.starts_with(|c: char| c.is_whitespace() || "：:,，".contains(c)) {
+        return None;
+    }
+    let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || "：:,，".contains(c));
+    let request = rest.strip_prefix("请").unwrap_or(rest).trim_start();
+    let request = request.strip_prefix("帮我").unwrap_or(request).trim_start();
+    let after =
+        |s: &'a str| s.trim_start_matches(|c: char| c.is_whitespace() || "：:,，".contains(c));
+    for cmd in [
+        "联网搜索",
+        "联网搜一下",
+        "联网查一下",
+        "联网查",
+        "联网搜",
+        "上网查",
+        "搜一下",
+        "搜索",
+    ] {
+        if let Some(tail) = request.strip_prefix(cmd) {
+            return Some((WEB, after(tail)));
+        }
+    }
+    for cmd in ["发个表情包", "发一张表情包", "来个表情包", "斗图", "表情包"] {
+        if let Some(tail) = request.strip_prefix(cmd) {
+            return Some((MEME, after(tail)));
+        }
+    }
+    if [
+        "看图",
+        "识图",
+        "看这张图",
+        "看看这张图",
+        "图片理解",
+        "分析图片",
+        "识别图片",
+    ]
+    .iter()
+    .any(|cmd| request.starts_with(cmd))
+    {
+        return Some((IMAGE, ""));
+    }
+    let start = request.find("http")?;
+    if request[start..].starts_with("https://mp.weixin.qq.com/")
+        || request[start..].starts_with("http://mp.weixin.qq.com/")
+    {
+        let link = request[start..]
+            .split_whitespace()
+            .next()?
+            .trim_end_matches(['。', '，', '！', '？', '）']);
+        return Some((ARTICLE, link));
+    }
+    None
+}
+
+fn safe_public_query(q: &str, cfg: &Value, input: &Value) -> bool {
+    static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
+        re(
+            r"(?i)[@＠:/\\#?=&]|(?:\d[\s-]?){6}|(?:[a-z0-9_-]){24}|wxid_|sk-|api[_ -]?key|token|password|cookie|bearer|密码|验证码|密钥|身份证|手机号|聊天记录|群消息|住址",
+        )
+    });
+    !q.is_empty()
+        && q.chars().count() <= 100
+        && !q.chars().any(char::is_control)
+        && !SENSITIVE.is_match(q)
+        && ![
+            text(input, "chat"),
+            text(input, "sender"),
+            text(input, "self_mention"),
+        ]
+        .into_iter()
+        .chain(
+            cfg["other_names"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str),
+        )
+        .any(|name| !name.is_empty() && q.to_lowercase().contains(&name.to_lowercase()))
+}
+
+fn public_for_group(chat: &str, q: &str) -> bool {
+    let Ok(id) = crate::scope::group_id(chat) else {
+        return false;
+    };
+    if id.is_empty() {
+        return false;
+    }
+    if crate::maintenance::is_workspace(&id) {
+        let root = crate::runtime();
+        let file = crate::maintenance::source_path(&root, &id);
+        let Ok(c) = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        else {
+            return false;
+        };
+        return c.query_row("SELECT COUNT(*)=0 FROM chat_members WHERE chat_username=?1 AND trim(display_name)!='' AND instr(lower(?2),lower(trim(display_name)))>0", params![id,q], |r|r.get::<_,bool>(0)).unwrap_or(false);
+    }
+    true
+}
+
+fn automatic(id: &str) -> Result<(Value, String), String> {
+    let p = if id == IMAGE {
+        json!({"message_uid":"current"})
+    } else {
+        json!({})
+    };
+    let (sk, _) = authorize(id, &p, false)?;
+    if sk["config"]["auto_enabled"] != true {
+        return Err("自动触发未开启".into());
+    }
+    if id != MEME
+        && !sk["permissions"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v == "send_text"))
+    {
+        return Err("缺少文字回复权限".into());
+    }
+    let sig = readiness::fingerprint(&sk, &crate::native_admin::config()?);
+    Ok((sk["config"].clone(), sig))
+}
+
+pub(crate) fn recheck(input: &Value) -> Result<(), String> {
+    if let Some(expected) = input["skill_signature"].as_str() {
+        let (_, sig) = automatic(text(input, "skill_id"))?;
+        if sig != expected {
+            return Err("技能设置已变更，取消此次投递".into());
+        }
+    }
+    Ok(())
+}
+
+fn answer(id: &str, msg: &str, status: &str) -> Value {
+    json!({"skill_id":id,"skill_status":status,"reply":msg,"send_delay_seconds":1.0})
+}
+
+fn digest(id: &str, v: &Value) -> Result<String, String> {
+    let raw = match id {
+        WEB => text(v, "summary").to_owned(),
+        ARTICLE => {
+            let source = text(v, "account");
+            let title = text(v, "title");
+            if title.is_empty() {
+                return Err("标题读取已关闭".into());
+            }
+            if source.is_empty() {
+                format!("标题是《{title}》")
+            } else {
+                format!("《{title}》，来自「{source}」")
+            }
+        }
+        IMAGE => {
+            let content = text(v, "description");
+            if v["source"] == "ocr" {
+                format!(
+                    "图上能读到的字是「{}」",
+                    content.trim_start_matches("图片文字 · ")
+                )
+            } else {
+                content.to_owned()
+            }
+        }
+        _ => return Err("未知的回复技能".into()),
+    };
+    let out = clip(&raw.split_whitespace().collect::<Vec<_>>().join(" "), 240);
+    static UNSAFE: LazyLock<Regex> = LazyLock::new(|| {
+        re(
+            r"(?i)@|＠|https?://|www\.|<think>|wxid_|sk-[a-z0-9]{8}|api[_ -]?key|token\s*=|验证码|密码|密钥|(?:\d[\s-]?){11}",
+        )
+    });
+    if UNSAFE.is_match(&raw)
+        || UNSAFE.is_match(&out)
+        || crate::guard::validate_delivery("测试", &out, "skill-output-check").is_err()
+    {
+        return Err("技能结果含有不适合直接发送的内容".into());
+    }
+    Ok(out)
+}
+
+pub(crate) async fn reply(s: &crate::App, cfg: &Value, input: &Value, d: &Value) -> Option<Value> {
+    let (id, arg) = parse(input, d)?;
+    let chat = text(input, "chat");
+    if cfg["sender_ambiguous"] == true
+        || crate::discovery::ambiguous(chat)
+        || input["parts"].as_array().is_some_and(|a| a.len() > 1)
+    {
+        return Some(answer(
+            id,
+            "这条没法单独确认，麻烦把要查的内容单发一条吧",
+            "skipped",
+        ));
+    }
+    let Ok((set, sig)) = automatic(id) else {
+        return Some(answer(id, "我这边还没开这个功能", "disabled"));
+    };
+    if id == MEME {
+        let mut result = answer(MEME, "接招 😼", "requested");
+        result["sticker_label"] = json!(if !arg.is_empty()
+            && safe_public_query(arg, cfg, input)
+            && arg.chars().count() <= 12
+        {
+            arg
+        } else {
+            text(&set, "default_keyword")
+        });
+        result["skill_signature"] = json!(sig);
+        return Some(result);
+    }
+    if id == WEB && (!safe_public_query(arg, cfg, input) || !public_for_group(chat, arg)) {
+        return Some(answer(
+            id,
+            "发个不带个人信息的公开关键词吧，我再查",
+            "skipped",
+        ));
+    }
+    let group = crate::scope::group_id(chat).unwrap_or_default();
+    let mut p = json!({"chat_display_name":chat,"chat_username":group,"automatic":true});
+    let t = Instant::now();
+    let call = async {
+        match id {
+            WEB => search::web(s, &set, &json!({"query":arg})).await,
+            ARTICLE => {
+                article(
+                    s,
+                    &json!({"url":arg,"chat_username":group,"automatic":true}),
+                    &set,
+                )
+                .await
+            }
+            IMAGE => {
+                if group.is_empty()
+                    || set["auto_analyze_image_messages"] != true
+                    || !set["auto_analyze_chats"]
+                        .as_array()
+                        .is_some_and(|v| v.iter().any(|g| g == &group))
+                {
+                    return Err("本群没有开启图片分析".into());
+                }
+                let (mime, data, uid) = crate::photos::recent_image(chat, text(input, "sender"))?;
+                p["message_uid"] = json!(uid);
+                image_data(s, &Value::Null, &set, &mime, data, None).await
+            }
+            _ => unreachable!(),
+        }
+    };
+    let raw = tokio::time::timeout(Duration::from_secs(10), call)
+        .await
+        .unwrap_or_else(|_| Err("技能执行超时".into()));
+    let mut body = None;
+    let result = raw.and_then(|(mut data, files)| {
+        body = Some(digest(id, &data)?);
+        if let Some(m) = data.as_object_mut() {
+            m.retain(|k, _| matches!(k.as_str(), "source" | "model" | "mime" | "bytes"));
+        }
+        data["summary"] = json!("定向技能已完成，回复投递状态见工作台记录");
+        Ok((data, files))
+    });
+    let run = finish_run(id, &p, result, t, &sig);
+    let mut result = if let Some(body) = body {
+        let mut value = answer(id, &body, "success");
+        value["skill_signature"] = json!(sig);
+        value
+    } else {
+        let fallback = match id {
+            ARTICLE => "这篇的标题没读到，你把标题贴一下？",
+            IMAGE => "我没读到你刚发的图，能把关键内容打出来吗？",
+            _ => "这次没查到可靠的结果，我就不瞎猜了",
+        };
+        answer(id, fallback, "failed")
+    };
+    result["skill_run_id"] = run["run_id"].clone();
+    Some(result)
+}
+
+/// This is a single optional attachment to a confirmed text reply. The text
+/// receipt stays authoritative even when the attachment fails or is skipped.
+pub(crate) async fn append_sticker(
+    s: &crate::App,
+    rule: &crate::store::Rule,
+    out: &Value,
+    receipt: &Value,
+    checked: &Value,
+) {
+    let requested = out["skill_id"] == MEME && out["sticker_label"].is_string();
+    if !requested && (out["allow_extra"] != true || out["skill_id"].is_string()) {
+        return;
+    }
+    let Some(echo) = receipt["echo_revision"]
+        .as_str()
+        .filter(|_| receipt["confirmed"] == true)
+    else {
+        return;
+    };
+    let Ok((set, sig)) = automatic(MEME) else {
+        return;
+    };
+    if !requested
+        && uuid::Uuid::new_v4().as_u128() as f64 / u128::MAX as f64
+            >= numf(set.get("probability"), 0.).clamp(0., 1.)
+    {
+        return;
+    }
+    let label = out["sticker_label"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| text(&set, "default_keyword"));
+    let chat = &rule.chat;
+    let p = json!({"automatic":true,"chat_display_name":chat,"chat_username":crate::scope::group_id(chat).unwrap_or_default(),"requested":requested});
+    let t = Instant::now();
+    let task = async {
+        if label.trim().is_empty() {
+            return Err("表情关键词为空".into());
+        }
+        let bytes = sticker::render(label).await?;
+        let _lock = s.write.lock().await;
+        if rule.mode != "auto"
+            || s.store.for_chat(chat).await?.as_ref().map(|r| json!(r)) != Some(json!(rule))
+            || &crate::policy::settings(s, chat).await? != checked
+            || automatic(MEME)?.1 != sig
+            || (requested && out["skill_signature"] != sig)
+        {
+            return Err("群策略或技能设置发生变化，已跳过表情".into());
+        }
+        let result = crate::attachments::image_locked(s, chat, &bytes, true, Some(echo)).await?;
+        if result["confirmed"] != true || result["sent"] != true {
+            return Err("表情投递未确认，请人工核对，勿重发".into());
+        }
+        Ok((
+            json!({"source":"local","summary":"已发送本地表情图，微信回显已确认","sent":true,"confirmed":true}),
+            vec![],
+        ))
+    };
+    let result = task.await;
+    let logged = finish_run(MEME, &p, result, t, &sig);
+    if logged["record_error"].is_string() {
+        tracing::warn!("自动表情运行日志写入失败");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_explicit_single_person_commands() {
+        let d = json!({"decision":"reply","lane":"direct","self_mention":true});
+        let mut input = json!({"self_mention":"风","text":"@风\u{2005}请帮我联网搜索 Rust 教程"});
+        assert_eq!(parse(&input, &d), Some((WEB, "Rust 教程")));
+        assert!(parse(&input, &json!({"decision":"silent"})).is_none());
+        for msg in [
+            "@风儿 搜索 123",
+            "他问 @风 搜索 一下",
+            "@风 你会联网搜索吗",
+            "看图",
+            "@风 https://mp.weixin.qq.com.test/s",
+        ] {
+            input["text"] = json!(msg);
+            assert_eq!(parse(&input, &d), None);
+        }
+        for (msg, id) in [
+            ("@风 https://mp.weixin.qq.com/s/ok", ARTICLE),
+            ("@风 发个表情包", MEME),
+            ("@风 看图", IMAGE),
+        ] {
+            input["text"] = json!(msg);
+            assert_eq!(parse(&input, &d).unwrap().0, id);
+        }
+    }
+    #[test]
+    fn neither_private_queries_nor_unsafe_results_pass() {
+        let cfg = json!({"other_names":["小王"]});
+        let input = json!({"chat":"测试群","sender":"李哥","self_mention":"风"});
+        for query in [
+            "小王",
+            "验证码 123456",
+            "sk-secret",
+            "测试群",
+            "李哥",
+            "https://127.0.0.1",
+            "wxid_123",
+        ] {
+            assert!(!safe_public_query(query, &cfg, &input));
+        }
+        assert!(safe_public_query("Rust 语言", &cfg, &input));
+        assert!(digest(ARTICLE, &json!({"title":"@所有人 请看"})).is_err());
+        assert!(digest(IMAGE, &json!({"description":"验证码 1234"})).is_err());
+        assert!(digest(WEB, &json!({"summary":"http://hidden.invalid"})).is_err());
+        assert_eq!(
+            digest(ARTICLE, &json!({"title":"资料","account":"发布方"})).unwrap(),
+            "《资料》，来自「发布方」"
+        );
+    }
+}

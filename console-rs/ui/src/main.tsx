@@ -35,7 +35,7 @@ import {
   Monitor,
   BrainCircuit,
 } from 'lucide-react'
-import { api, desktopLink, type Live, type Session, type Notify, timeLabel } from './api'
+import { api, pageData, desktopLink, type Live, type Session, type Notify, timeLabel } from './api'
 import Landscape from './Landscape'
 import { Models } from './Models'
 import { Settings } from './Settings'
@@ -45,15 +45,13 @@ import { Tools } from './Tools'
 import { Groups } from './Groups'
 import { Inbox } from './Inbox'
 import { Talk } from './Talk'
-import { lazy, Suspense } from 'react'
+import { Persona } from './Persona'
+import { Notifications } from './Notifications'
+import { ReplyLab } from './ReplyLab'
+import { DataVault } from './DataVault'
+import { MemoryHub } from './MemoryHub'
+import { SkillStudio } from './SkillStudio'
 import './app.css'
-const Persona = lazy(() => import('./Persona').then((m) => ({ default: m.Persona })))
-const Notifications = lazy(() => import('./Notifications').then((m) => ({ default: m.Notifications })))
-const ReplyLab = lazy(() => import('./ReplyLab').then((m) => ({ default: m.ReplyLab })))
-const DataVault = lazy(() => import('./DataVault').then((m) => ({ default: m.DataVault })))
-const MemoryHub = lazy(() => import('./MemoryHub').then((m) => ({ default: m.MemoryHub })))
-const SkillStudio = lazy(() => import('./SkillStudio').then((m) => ({ default: m.SkillStudio })))
-
 import './inbox.css'
 import './shell.css'
 
@@ -104,6 +102,30 @@ const quickItems = [
   { id: 'automation?view=simulate', name: '接话模拟', icon: Sparkles },
   { id: 'automation?view=records', name: '记录与草稿', icon: History },
 ]
+// Begin only the selected menu's lightweight reads on pointer or keyboard intent.
+// Guard probes, Clawbot, the live desktop and scoped records stay on demand.
+const resources: Partial<Record<string, Parameters<typeof pageData>[0][]>> = {
+  settings: ['/api/status-lite', '/api/desktop-settings'],
+  notifications: ['/api/status-lite'],
+  memory: ['/api/chats', '/api/status-lite'],
+  database: ['/api/chats'],
+  photos: ['/api/chats', '/api/status-lite'],
+  tools: ['/api/skills'],
+  skills: ['/api/skills'],
+  talk: ['/api/status-lite'],
+  models: ['/v1/models'],
+}
+const menuIntent = (id: string) => {
+  const warm = () => resources[id]?.forEach((url) => void pageData(url).catch(() => {}))
+  return {
+    onPointerDown: (e: React.PointerEvent) => {
+      if (e.button === 0 && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) warm()
+    },
+    onKeyDown: (e: React.KeyboardEvent) => {
+      if (e.key === 'Enter') warm()
+    },
+  }
+}
 const route = () => items.find((i) => i.id === location.hash.slice(1).split('?')[0]) ?? items[0]
 const nav = (id: string) => {
   location.hash = id
@@ -394,6 +416,7 @@ function App() {
   const [notice, setNotice] = useState<{ text: string; bad?: boolean } | null>(null)
   const timer = useRef(0),
     seq = useRef(0),
+    pendingRead = useRef(0),
     changing = useRef(false)
   const notify: Notify = useCallback((text, bad) => {
     setNotice({ text, bad })
@@ -401,28 +424,34 @@ function App() {
     timer.current = window.setTimeout(() => setNotice(null), bad ? 8000 : 3400)
   }, [])
   const read = useCallback(
-    async (full = true) => {
-      if (changing.current || document.hidden) return
+    async (full = true, automatic = false) => {
+      if (changing.current || document.hidden || (automatic && pendingRead.current)) return
       const token = ++seq.current
-      try {
-        const [l, overview] = await Promise.allSettled([
-          api<Live>('/v1/live'),
-          full ? api('/v1/overview') : Promise.resolve(null),
-        ])
-        if (token !== seq.current) return
-        if (l.status === 'fulfilled') {
-          setLive(l.value)
+      pendingRead.current = token
+      // A slow archive or desktop must not delay the independent panel.
+      const desktop = api<Live>('/v1/live')
+        .then((value) => {
+          if (token !== seq.current) return
+          setLive(value)
           setErr('')
           setUpdated(new Date().toLocaleTimeString('zh-CN', { hour12: false }))
-        } else {
+        })
+        .catch((e) => {
+          if (token !== seq.current) return
           setLive(null)
-          setErr(l.reason.message)
-        }
-        if (overview.status === 'fulfilled' && overview.value) setData(overview.value)
-        else if (overview.status === 'rejected' && !data) notify(overview.reason.message, true)
-      } catch (e: any) {
-        notify(e.message, true)
-      }
+          setErr(e.message)
+        })
+      const overview =
+        full &&
+        api('/v1/overview')
+          .then((value) => {
+            if (token === seq.current) setData(value)
+          })
+          .catch((e) => {
+            if (token === seq.current) notify(e.message, true)
+          })
+      await Promise.all([desktop, overview])
+      if (pendingRead.current === token) pendingRead.current = 0
     },
     [notify],
   )
@@ -480,14 +509,15 @@ function App() {
       window.removeEventListener('keydown', key)
     }
   }, [])
+  const pollView = ['home', 'inbox', 'automation'].includes(page.id) ? page.id : 'admin'
   useEffect(() => {
     let n = 0
     void read()
     const id = window.setInterval(
       () => {
-        if (!document.hidden) void read(page.id !== 'inbox' || ++n % 5 === 0)
+        if (!document.hidden) void read(pollView !== 'inbox' || ++n % 5 === 0, true)
       },
-      page.id === 'inbox' ? 3000 : 15000,
+      pollView === 'inbox' ? 3000 : 15000,
     )
     const check = () => {
       if (!document.hidden) void read()
@@ -497,7 +527,7 @@ function App() {
       window.clearInterval(id)
       document.removeEventListener('visibilitychange', check)
     }
-  }, [page, read])
+  }, [pollView, read])
   const id = page.id
   const date = new Intl.DateTimeFormat('zh-CN', {
     month: 'long',
@@ -524,6 +554,7 @@ function App() {
                 .map((i) => (
                   <a
                     key={i.id}
+                    {...menuIntent(i.id)}
                     className={'navlink' + ((parents[id] || id) === i.id ? ' active' : '')}
                     aria-current={id === i.id ? 'page' : parents[id] === i.id ? 'location' : undefined}
                     href={'#' + i.id}
@@ -546,7 +577,7 @@ function App() {
             </span>
             <div>
               <strong>本地服务</strong>
-              <small>Rust · v{data?.version || '0.11.1'}</small>
+              <small>Rust{data?.version ? ' · v' + data.version : ''}</small>
             </div>
             <i className={live ? 'dot' : 'dot quiet'} />
           </div>
@@ -610,7 +641,12 @@ function App() {
                 .map((g) => (
                   <nav aria-label="相关功能" className="workspace-tabs" key={g[0]}>
                     {g.map((r) => (
-                      <a key={r} href={'#' + r} aria-current={id === r ? 'page' : undefined}>
+                      <a
+                        key={r}
+                        {...menuIntent(r)}
+                        href={'#' + r}
+                        aria-current={id === r ? 'page' : undefined}
+                      >
                         {items.find((i) => i.id === r)?.name}
                       </a>
                     ))}
@@ -643,14 +679,12 @@ function App() {
           )}
           {id === 'tools' && <Tools />}
           {id === 'talk' && <Talk notify={notify} />}
-          <Suspense fallback={<div className="panel talk-loading">正在加载…</div>}>
-            {id === 'persona' && <Persona notify={notify} />}
-            {id === 'notifications' && <Notifications notify={notify} />}
-            {id === 'test' && <ReplyLab notify={notify} />}
-            {id === 'memory' && <MemoryHub notify={notify} />}
-            {(id === 'photos' || id === 'database') && <DataVault key={id} page={id} notify={notify} />}
-            {id === 'skills' && <SkillStudio notify={notify} />}
-          </Suspense>
+          {id === 'persona' && <Persona notify={notify} />}
+          {id === 'notifications' && <Notifications notify={notify} />}
+          {id === 'test' && <ReplyLab notify={notify} />}
+          {id === 'memory' && <MemoryHub notify={notify} />}
+          {(id === 'photos' || id === 'database') && <DataVault key={id} page={id} notify={notify} />}
+          {id === 'skills' && <SkillStudio notify={notify} />}
         </main>
       </div>
       {modal && (

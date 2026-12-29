@@ -16,7 +16,7 @@ import {
   Webhook,
   X,
 } from 'lucide-react'
-import { api, timeLabel, type Notify } from './api'
+import { api, pageData, timeLabel, type Notify } from './api'
 import './notifications.css'
 
 type Channel = 'clawbot_http' | 'generic_webhook'
@@ -119,7 +119,12 @@ function LoginCode({ text }: { text: string }) {
 
 export function Notifications({ notify }: { notify: Notify }) {
   const [saved, setSaved] = useState<Guard>()
-  const [edit, setEdit] = useState<Preferences>()
+  const [edit, setEdit] = useState<Preferences>({
+    notify_enabled: false,
+    recovery_notify_enabled: false,
+    notify_template: '',
+    notify_repeat_minutes: 0,
+  })
   const [guard, setGuard] = useState<State>()
   const [bot, setBot] = useState<Clawbot>()
   const [channel, setChannel] = useState<Channel>('clawbot_http')
@@ -127,6 +132,10 @@ export function Notifications({ notify }: { notify: Notify }) {
   const [selected, setSelected] = useState('')
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
+  const [guardPending, setGuardPending] = useState(true)
+  const [botPending, setBotPending] = useState(true)
+  const [configError, setConfigError] = useState(false)
+  const chosen = useRef(false)
   const [login, setLogin] = useState<{ prior: number; until: number }>()
   const [confirm, setConfirm] = useState<Confirmation | null>(null)
   const dialog = useRef<HTMLDialogElement>(null)
@@ -135,27 +144,52 @@ export function Notifications({ notify }: { notify: Notify }) {
   function install(g: Guard) {
     setSaved(g)
     setEdit(preferences(g))
-    setChannel(g.notify_channel)
+    if (!chosen.current) setChannel(g.notify_channel)
     setHook({ ...emptyHook, target: g.notify_channel === 'generic_webhook' ? g.notify_target : '' })
     setSelected('')
   }
-  async function refresh(init = false) {
+  function refresh(config = false, fresh = true) {
     const id = ++version.current
-    setLoading(true)
-    const [status, service, config] = await Promise.allSettled([
-      api<{ login_guard: State }>('/api/login-guard/state'),
-      api<{ clawbot: Clawbot }>('/api/clawbot/status'),
-      init ? api<Config>('/api/status-lite') : Promise.resolve(null),
-    ])
-    if (id !== version.current) return
-    setGuard(status.status === 'fulfilled' ? status.value.login_guard : undefined)
-    setBot(service.status === 'fulfilled' ? service.value.clawbot : undefined)
-    if (config.status === 'fulfilled' && config.value?.config?.login_guard)
-      install(config.value.config.login_guard)
-    setLoading(false)
+    if (config) {
+      setLoading(true)
+      setConfigError(false)
+      pageData<Config>('/api/status-lite', fresh)
+        .then((data) => {
+          if (id !== version.current) return
+          const g = data.config?.login_guard
+          if (!g || typeof g.notify_template !== 'string') throw new Error('缺少提醒设置')
+          install(g)
+        })
+        .catch(() => {
+          if (id === version.current) setConfigError(true)
+        })
+        .finally(() => {
+          if (id === version.current) setLoading(false)
+        })
+    }
+    // Docker status can be much slower than reading the saved settings.
+    // Each section updates independently so it never stalls another section.
+    setGuardPending(true)
+    setBotPending(true)
+    api<{ login_guard: State }>('/api/login-guard/state')
+      .then((data) => data.login_guard)
+      .catch(() => undefined)
+      .then((state) => {
+        if (id !== version.current) return
+        setGuard(state)
+        setGuardPending(false)
+      })
+    api<{ clawbot: Clawbot }>('/api/clawbot/status')
+      .then((data) => data.clawbot)
+      .catch(() => undefined)
+      .then((state) => {
+        if (id !== version.current) return
+        setBot(state)
+        setBotPending(false)
+      })
   }
   useEffect(() => {
-    void refresh(true)
+    refresh(true, false)
     return () => {
       version.current++
     }
@@ -193,22 +227,10 @@ export function Notifications({ notify }: { notify: Notify }) {
     else dialog.current?.close()
   }, [confirm])
 
-  if (!saved || !edit)
-    return (
-      <section className="panel nt-empty">
-        <p>{loading ? '正在读取通知设置…' : '无法读取通知设置，请查看服务状态。'}</p>
-        {!loading && (
-          <button className="btn" onClick={() => refresh(true)}>
-            重试
-          </button>
-        )}
-      </section>
-    )
-
-  const active = guard?.enabled ?? saved.enabled
-  const configured = saved.notify_webhook_configured ?? guard?.notify_configured ?? false
-  const existingHook = saved.notify_channel === 'generic_webhook' && configured
-  const dirty = JSON.stringify(preferences(saved)) !== JSON.stringify(edit)
+  const active = guard?.enabled ?? saved?.enabled
+  const configured = saved?.notify_webhook_configured ?? guard?.notify_configured ?? false
+  const existingHook = saved?.notify_channel === 'generic_webhook' && configured
+  const dirty = !!saved && JSON.stringify(preferences(saved)) !== JSON.stringify(edit)
   const hookDirty = !!(
     hook.url ||
     hook.token ||
@@ -225,12 +247,19 @@ export function Notifications({ notify }: { notify: Notify }) {
     edit.notify_repeat_minutes > 1440
   const invalidAddress = replacing ? !validAddress(hook.url.trim()) : !existingHook
   const invalidToken = /[\r\n]/.test(hook.token)
-  const phase = !guard ? '状态不可用' : !active ? '守护已关闭' : phases[guard.phase] || '等待检查'
+  const phase = guardPending
+    ? '核对中'
+    : !guard
+      ? '状态不可用'
+      : !active
+        ? '守护已关闭'
+        : phases[guard.phase] || '等待检查'
   const warning = active ? '当前守护已启用，满足条件时会自动通知。' : '守护仍保持关闭，可在系统设置中开启。'
-  const locked = busy || loading
+  const locked = busy || loading || !saved || configError
+  const checking = loading || guardPending || botPending
 
   async function execute(kind: Action) {
-    if (busy || !edit || !saved) return
+    if (locked || !saved) return
     setConfirm(null)
     setBusy(true)
     try {
@@ -261,6 +290,7 @@ export function Notifications({ notify }: { notify: Notify }) {
       } else if (kind === 'apply') {
         if (!currentBot || channelDirty) return
         const result = await api<Config>('/api/clawbot/apply', { bot_id: currentBot.bot_id })
+        chosen.current = false
         install(result.config.login_guard)
         setLogin(undefined)
         notify('已将所选 Clawbot 账号用于掉线通知')
@@ -284,6 +314,12 @@ export function Notifications({ notify }: { notify: Notify }) {
 
   return (
     <div className="nt-page">
+      {configError && (
+        <div className="errorbar" role="alert">
+          通知设置读取失败，已暂停编辑。
+          <button onClick={() => refresh(true)}>重试</button>
+        </div>
+      )}
       <section className="panel nt-summary">
         <div className="nt-symbol">
           <ShieldCheck size={22} />
@@ -294,15 +330,17 @@ export function Notifications({ notify }: { notify: Notify }) {
             <span className={'nt-tag' + (active && guard?.phase === 'online' ? ' nt-ok' : '')}>{phase}</span>
           </div>
           <p>
-            {active
-              ? '检查结果来自守护服务，刷新仅查询状态。'
-              : '通知仅随 Agent 登录守护运行。可先配置接收方式。'}
+            {active === undefined
+              ? '掉线与恢复提醒由 Agent 登录守护控制。'
+              : active
+                ? '检查结果来自守护服务，刷新仅查询状态。'
+                : '通知仅随 Agent 登录守护运行。可先配置接收方式。'}
           </p>
         </div>
         <div className="nt-stats">
           <div>
             <small>当前渠道</small>
-            <strong>{configured ? channelName(saved.notify_channel) : '未配置'}</strong>
+            <strong>{!saved ? '—' : configured ? channelName(saved.notify_channel) : '未配置'}</strong>
           </div>
           <div>
             <small>最近检查</small>
@@ -316,12 +354,12 @@ export function Notifications({ notify }: { notify: Notify }) {
         <div className="nt-actions">
           <button
             className="btn"
-            disabled={locked}
+            disabled={busy || checking}
             onClick={() => refresh(!channelDirty)}
             title="只读取守护与通知服务状态"
           >
             <RefreshCw size={15} />
-            {loading ? '读取中…' : '刷新状态'}
+            {checking ? '检测中…' : '刷新状态'}
           </button>
           <a className="link" href="#settings">
             系统设置 <ArrowUpRight size={14} />
@@ -336,7 +374,15 @@ export function Notifications({ notify }: { notify: Notify }) {
           </div>
           <div className="nt-tabs" role="group" aria-label="配置接收方式">
             {(['clawbot_http', 'generic_webhook'] as Channel[]).map((c) => (
-              <button key={c} disabled={busy} aria-pressed={channel === c} onClick={() => setChannel(c)}>
+              <button
+                key={c}
+                disabled={busy}
+                aria-pressed={channel === c}
+                onClick={() => {
+                  chosen.current = true
+                  setChannel(c)
+                }}
+              >
                 {c === 'generic_webhook' ? <Webhook size={15} /> : <QrCode size={15} />}
                 {channelName(c)}
               </button>
@@ -350,14 +396,16 @@ export function Notifications({ notify }: { notify: Notify }) {
                   <p>
                     {bot
                       ? (bot.running ? '运行中' : bot.exists ? '已停止' : '未安装') + ' · 端口 ' + bot.port
-                      : '无法读取服务状态'}
+                      : botPending
+                        ? '检测中…'
+                        : '无法读取服务状态'}
                   </p>
                 </div>
                 {bot &&
                   (bot.running ? (
                     <button
                       className="btn"
-                      disabled={locked || !!login}
+                      disabled={locked || botPending || !!login}
                       onClick={() =>
                         setConfirm({
                           kind: 'login',
@@ -374,15 +422,13 @@ export function Notifications({ notify }: { notify: Notify }) {
                   ) : (
                     <button
                       className="btn"
-                      disabled={locked}
+                      disabled={locked || botPending}
                       onClick={() =>
                         setConfirm({
                           kind: 'start',
                           title: '启动 Clawbot 服务？',
                           detail:
-                            '将启动容器。首次安装会创建容器，并在 NAS 的所有网络接口开放 ' +
-                            bot.port +
-                            ' 端口，请先核对访问权限。',
+                            '将启动通知容器。首次创建时需要已安装的镜像和工作台所在的专用 Docker 网络。已有容器会沿用原网络设置。',
                           button: '确认启动',
                         })
                       }
@@ -411,11 +457,13 @@ export function Notifications({ notify }: { notify: Notify }) {
                 <span className="nt-select">
                   <select
                     className="input"
-                    disabled={locked || !bot?.bots.length}
+                    disabled={locked || botPending || !bot?.bots.length}
                     value={selected}
                     onChange={(e) => setSelected(e.target.value)}
                   >
-                    <option value="">{bot?.bots.length ? '选择已登录账号' : '暂无可用账号'}</option>
+                    <option value="">
+                      {bot?.bots.length ? '选择已登录账号' : botPending ? '检测中…' : '暂无可用账号'}
+                    </option>
                     {bot?.bots.map((item, i) => (
                       <option
                         key={i}
@@ -431,7 +479,7 @@ export function Notifications({ notify }: { notify: Notify }) {
                 </span>
               </label>
               <p>
-                {configured && saved.notify_channel === channel
+                {configured && saved?.notify_channel === channel
                   ? '当前账号为 ' + (saved.notify_target || '自定义接收端')
                   : '扫码登录后选择账号，服务端会自动填写接收地址和凭据。'}
               </p>
@@ -439,7 +487,7 @@ export function Notifications({ notify }: { notify: Notify }) {
                 <small>{channelDirty ? '请先处理其他未保存的修改。' : '应用后会启用掉线通知。'}</small>
                 <button
                   className="btn primary"
-                  disabled={locked || channelDirty || !currentBot || !bot?.running}
+                  disabled={locked || botPending || channelDirty || !currentBot || !bot?.running}
                   onClick={() =>
                     setConfirm({
                       kind: 'apply',
@@ -465,7 +513,7 @@ export function Notifications({ notify }: { notify: Notify }) {
                   maxLength={1000}
                   placeholder={existingHook ? '已配置，留空保留原地址' : 'https://…'}
                   value={hook.url}
-                  disabled={busy}
+                  disabled={locked}
                   onChange={(e) => setHook({ ...hook, url: e.target.value, clear: false })}
                 />
               </label>
@@ -476,7 +524,7 @@ export function Notifications({ notify }: { notify: Notify }) {
                   placeholder="可选，按接收服务要求填写"
                   maxLength={200}
                   value={hook.target}
-                  disabled={busy}
+                  disabled={locked}
                   onChange={(e) => setHook({ ...hook, target: e.target.value })}
                 />
               </label>
@@ -496,7 +544,7 @@ export function Notifications({ notify }: { notify: Notify }) {
                       : '可选，不含 Bearer 前缀'
                   }
                   value={hook.token}
-                  disabled={busy || hook.clear}
+                  disabled={locked || hook.clear}
                   onChange={(e) => setHook({ ...hook, token: e.target.value })}
                 />
               </label>
@@ -505,7 +553,7 @@ export function Notifications({ notify }: { notify: Notify }) {
                   <input
                     type="checkbox"
                     checked={hook.clear}
-                    disabled={busy}
+                    disabled={locked}
                     onChange={(e) => setHook({ ...hook, clear: e.target.checked, token: '' })}
                   />
                   移除现有令牌
@@ -515,7 +563,7 @@ export function Notifications({ notify }: { notify: Notify }) {
               <div className="nt-footer">
                 <button
                   className="btn"
-                  disabled={busy || !hookDirty}
+                  disabled={locked || !hookDirty}
                   onClick={() => setHook({ ...emptyHook, target: existingHook ? saved.notify_target : '' })}
                 >
                   重置
@@ -549,6 +597,7 @@ export function Notifications({ notify }: { notify: Notify }) {
           <div className="nt-line">
             <Bell size={18} />
             <h3>提醒设置</h3>
+            {loading && <small role="status">正在核对已保存的设置</small>}
           </div>
           <div className="nt-stack">
             <label className="nt-between">
@@ -560,7 +609,7 @@ export function Notifications({ notify }: { notify: Notify }) {
                 type="checkbox"
                 role="switch"
                 checked={edit.notify_enabled}
-                disabled={busy}
+                disabled={locked}
                 onChange={(e) => setEdit({ ...edit, notify_enabled: e.target.checked })}
               />
             </label>
@@ -573,7 +622,7 @@ export function Notifications({ notify }: { notify: Notify }) {
                 type="checkbox"
                 role="switch"
                 checked={edit.recovery_notify_enabled}
-                disabled={busy || !edit.notify_enabled}
+                disabled={locked || !edit.notify_enabled}
                 onChange={(e) => setEdit({ ...edit, recovery_notify_enabled: e.target.checked })}
               />
             </label>
@@ -588,7 +637,7 @@ export function Notifications({ notify }: { notify: Notify }) {
                   type="number"
                   min={1}
                   max={1440}
-                  disabled={busy || !edit.notify_enabled}
+                  disabled={locked || !edit.notify_enabled}
                   value={edit.notify_repeat_minutes || ''}
                   onChange={(e) => setEdit({ ...edit, notify_repeat_minutes: Number(e.target.value) })}
                 />
@@ -603,13 +652,13 @@ export function Notifications({ notify }: { notify: Notify }) {
                 className="input"
                 rows={4}
                 maxLength={1000}
-                disabled={busy}
+                disabled={locked}
                 value={edit.notify_template}
                 onChange={(e) => setEdit({ ...edit, notify_template: e.target.value })}
               />
             </label>
             <p>发送时会补充掉线时间、检查结果和手机确认提示。</p>
-            {(!configured || invalid) && (
+            {!locked && (!configured || invalid) && (
               <div className="nt-note">
                 <CircleAlert size={15} />
                 <span>
@@ -620,7 +669,11 @@ export function Notifications({ notify }: { notify: Notify }) {
               </div>
             )}
             <div className="nt-footer">
-              <button className="btn" disabled={!dirty || busy} onClick={() => setEdit(preferences(saved))}>
+              <button
+                className="btn"
+                disabled={!dirty || locked}
+                onClick={() => saved && setEdit(preferences(saved))}
+              >
                 还原
               </button>
               <button
