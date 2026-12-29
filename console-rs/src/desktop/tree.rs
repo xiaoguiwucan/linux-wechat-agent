@@ -699,6 +699,8 @@ pub(super) struct Frame {
     members: Option<u32>,
     sessions: Vec<Session>,
     messages: Vec<Message>,
+    // Private to the desktop driver. Do not expose off-screen chat history.
+    transcript_end: Option<String>,
     quote_visible: bool,
     quote_label: Option<String>,
     quote_remove: Option<[i64; 2]>,
@@ -746,6 +748,26 @@ impl Frame {
             }
             _ => Vec::new(),
         };
+        // Pasting an image grows Qt's editor and clips visible history. The
+        // named control rows still exist without geometry, so use them only
+        // to confirm that an existing tail has not changed during the paste.
+        let transcript_end = match parts.transcripts.as_slice() {
+            [list] if verified => list["children"].as_array().and_then(|rows| {
+                let names = rows
+                    .iter()
+                    .rev()
+                    .take(6)
+                    .map(|r| {
+                        (role(r) == "list item")
+                            .then(|| r["name"].as_str().filter(|s| !s.is_empty()))
+                            .flatten()
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                (names.len() >= 3)
+                    .then(|| crate::store::hash(&json!([rows.len(), names]).to_string()))
+            }),
+            _ => None,
+        };
         let send_enabled = match parts.send.as_slice() {
             [send] => send["states"]["enabled"].as_bool(),
             _ => None,
@@ -789,6 +811,7 @@ impl Frame {
             members,
             sessions,
             messages,
+            transcript_end,
             editor_text,
             editor_focused,
             editor_point,
@@ -886,6 +909,39 @@ impl Frame {
             return Err("输入框焦点或草稿内容不符，未提交消息".into());
         }
         Ok(())
+    }
+
+    pub(super) fn image_reflow(&self, before: &Self) -> bool {
+        let Ok(a) = self.session(&self.active) else {
+            return false;
+        };
+        let Ok(b) = before.session(&before.active) else {
+            return false;
+        };
+        self.window.id == before.window.id
+            && self.active == before.active
+            && self.members == before.members
+            && self.transcript_end.is_some()
+            && self.transcript_end == before.transcript_end
+            && a.selected
+            && b.selected
+            && a.preview == b.preview
+            && a.time == b.time
+            && a.unread == b.unread
+            && !self.messages.is_empty()
+            && self.messages.len() < before.messages.len()
+            && self
+                .messages
+                .iter()
+                .rev()
+                .zip(before.messages.iter().rev())
+                .all(|(a, b)| {
+                    a.sender == b.sender
+                        && a.text == b.text
+                        && a.kind == b.kind
+                        && a.quoted_target == b.quoted_target
+                        && a.quote_text == b.quote_text
+                })
     }
 
     pub fn has_new_echo(&self, before: &Self, body: &str) -> bool {

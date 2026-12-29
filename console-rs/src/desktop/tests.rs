@@ -376,6 +376,41 @@ fn scaled_point_uses_viewport_and_root_offsets() {
 }
 
 #[test]
+fn native_image_paste_can_clip_only_the_top_of_the_same_transcript() {
+    let before = read(&payload());
+    let mut data = payload();
+    data["tree"]["children"][4]["children"][2]["bounds"] = Value::Null;
+    let clipped = read(&data);
+    assert_ne!(
+        crate::workspace::revision(&before.summary()),
+        crate::workspace::revision(&clipped.summary())
+    );
+    assert!(clipped.image_reflow(&before));
+    assert!(!before.image_reflow(&before));
+    for (ptr, new) in [
+        ("/tree/children/4/children/2/name", "不可见行被编辑"),
+        ("/tree/children/4/children/4/name", "新消息"),
+        (
+            "/tree/children/3/children/0/name",
+            "演练甲群\n其他人：好的\n09:18",
+        ),
+        (
+            "/tree/children/3/children/0/name",
+            "演练甲群\n小禾：好的\n09:19",
+        ),
+    ] {
+        let mut changed = data.clone();
+        *changed.pointer_mut(ptr).unwrap() = json!(new);
+        assert!(!read(&changed).image_reflow(&before));
+    }
+    data["tree"]["children"][4]["children"]
+        .as_array_mut()
+        .unwrap()
+        .push(item("好的", 411, 80));
+    assert!(!read(&data).image_reflow(&before));
+}
+
+#[test]
 fn existing_matching_body_is_not_a_confirmation() {
     let before = read(&payload());
     assert!(!before.has_new_echo(&read(&payload()), "好的"));

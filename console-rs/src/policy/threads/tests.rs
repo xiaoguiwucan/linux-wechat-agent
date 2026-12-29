@@ -51,6 +51,9 @@ async fn confirmed_links_survive_restart_and_reconstruct_two_distinct_tasks() {
     assert_eq!(history.len(), 4);
     assert_eq!(history[0]["delivery"], "confirmed");
     assert_eq!(history[1]["reply_to"], history[0]["id"]);
+    assert_eq!(history[2]["delivery"], "confirmed", "{history:?}");
+    assert_eq!(history[3]["reply_to"], history[2]["id"], "{history:?}");
+    assert_eq!(history[3]["lane"], history[2]["lane"], "{history:?}");
     let mut cfg = json!({"parallel_limit":2});
     for (name, answer, forbidden, interleaved) in [
         ("甲", "需要多少路程", "表格", true),
@@ -93,6 +96,31 @@ async fn confirmed_links_survive_restart_and_reconstruct_two_distinct_tasks() {
     let mut next = input("甲", "继续");
     prepare(&mut cfg, &mut next, &broken, Source::Recorded);
     assert_eq!(next["recent"], json!([]));
+}
+
+#[test]
+fn linked_history_tolerates_small_clock_corrections_only() {
+    let now = chrono::Utc::now().timestamp();
+    for (backward, expected) in [(0, 1), (1, 1), (2, 1), (5, 0)] {
+        let stamp = |seconds: i64| {
+            chrono::DateTime::from_timestamp(now - seconds, 0)
+                .unwrap()
+                .to_rfc3339()
+        };
+        let rows = json!({"items":[
+           {"id":3,"reply_to":1,"kind":"sent","text":"什么时间？","chat":"测试群","lane":"direct","time":stamp(10+backward)},
+           {"id":1,"sender":"甲","kind":"received","text":"接着说","chat":"测试群","lane":"direct","time":stamp(10),"delivery":"confirmed","decision":"reply","session_state":"started"}
+        ]});
+        let mut next = input("甲", "刚才的计划呢");
+        let history = history_for("测试群", &rows);
+        prepare(
+            &mut json!({"parallel_limit":2}),
+            &mut next,
+            &history,
+            Source::Recorded,
+        );
+        assert_eq!(next["parallel_count"], expected, "{backward} {history:?}");
+    }
 }
 
 #[test]

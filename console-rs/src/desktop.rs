@@ -436,8 +436,11 @@ impl Desktop {
         client.tool(&pin, "key", json!({"keys":"ctrl+v"})).await?;
         sleep(Duration::from_millis(350)).await;
         let draft = client.frame(Some(&pin)).await?;
-        check(&draft)?;
+        draft.require_group(chat)?;
         draft.require_draft("\u{fffc}")?;
+        if crate::workspace::revision(&draft.summary()) != revision && !draft.image_reflow(&frame) {
+            return Err("粘贴后群消息已变化，未提交。请核对微信图片草稿".into());
+        }
         if !send {
             return Ok(json!({"ok":true,"pasted":true,"sent":false}));
         }

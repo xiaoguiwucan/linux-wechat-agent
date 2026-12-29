@@ -85,12 +85,18 @@ fn restricted_lane(cfg: &Value, lane: &str, counts: (i64, i64, i64)) -> Option<&
 
 fn history_for(chat: &str, recent: &Value) -> Vec<Value> {
     let now = chrono::Utc::now().timestamp();
+    // Store::recent returns descending insertion sequence. A small backward
+    // system clock adjustment must not make a confirmed echo older than
+    // its trigger. Never reorder inputs or accept a larger clock discrepancy.
+    let mut newer_age = 0_i64;
     let mut history:Vec<_>=recent["items"].as_array().into_iter().flatten()
         .filter(|item|item["chat"]==chat && matches!(text(item,"kind"),"received"|"sent"))
         .take(300)
         .filter_map(|item|{
             let age=now-chrono::DateTime::parse_from_rfc3339(text(item,"time")).ok()?.timestamp();
-            if !(0..=86400).contains(&age){return None;}
+            if !(-2..=86400).contains(&age){return None;}
+            let age=if (1..=2).contains(&(newer_age-age)){newer_age}else{age.max(0)};
+            newer_age=age;
             let mut row=json!({"id":item["id"],"reply_to":item["reply_to"],"text":text(item,"text").chars().take(1000).collect::<String>(),
                 "part_count":item["parts"].as_array().map_or(1,Vec::len),
                 "sender":text(item,"sender"),"is_self_message":item["kind"]=="sent","age_seconds":age});
