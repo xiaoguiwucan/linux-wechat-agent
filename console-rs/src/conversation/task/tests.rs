@@ -268,3 +268,51 @@ fn reconstruct_a_confirmed_task_from_plain_history_with_spaced_units() {
         json!(["每组至少 3 人", "一共改成 18 人"])
     );
 }
+
+#[test]
+fn edits_to_one_weekday_keep_the_total_and_other_days_across_turns() {
+    let cfg = config();
+    let parts = [
+        "帮我做个排班表",
+        "一共 8 个人",
+        "周一安排 2 个人",
+        "周三安排 4 个人",
+    ];
+    let first = local(&cfg, &input(&parts, &opening()));
+    assert_eq!(first["task_constraints"], json!(&parts[1..]));
+    let history = [
+        record(&parts.join(" "), &first, 28),
+        reply("还有别的要求吗？", 18),
+    ];
+    let q = input(&["周四安排 3 个人", "星期一改成 5 人"], &history);
+    let updated = local(&cfg, &q);
+    assert_eq!(updated["topic"], "same");
+    assert_eq!(
+        updated["task_constraints"],
+        json!([
+            "一共 8 个人",
+            "周三安排 4 个人",
+            "周四安排 3 个人",
+            "星期一改成 5 人"
+        ])
+    );
+    let prompt = voice::writer_input(&cfg, &q, &updated, &[0; 16]);
+    let payload: Value = serde_json::from_str(prompt["prompt"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["task"]["constraints"], updated["task_constraints"]);
+}
+
+#[test]
+fn edits_to_one_shift_preserve_the_other_shift_and_separate_recurring_days() {
+    let parts = [
+        "帮我做个排班表",
+        "一共 12 人",
+        "周日上午安排 2 人",
+        "周日下午安排 3 人",
+        "每周二安排 5 人",
+        "每周四安排 4 人",
+        "星期天上午改成 6 人",
+        "总人数改成 16 人",
+    ];
+    let d = local(&config(), &input(&parts, &opening()));
+    assert_eq!(d["task_constraints"], json!(&parts[3..]));
+}

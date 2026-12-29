@@ -550,3 +550,83 @@
     transition: none;
   }
 }
+
+.ws-pick {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ws-pick button,
+.ws-disclosure > summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  line-height: 1.5;
+  padding: 8px 14px;
+  border-radius: 9px;
+  color: var(--ink);
+  background: var(--card);
+  border: 1px solid var(--line);
+  cursor: pointer;
+}
+.ws-pick button[aria-pressed='true'] {
+  color: var(--green);
+  font-weight: 600;
+  background: var(--soft);
+  border-color: #89b7a4;
+}
+.ws-pick small {
+  color: inherit;
+  font-weight: 400;
+  font-size: 12px;
+}
+.ws-disclosure {
+  min-width: 0;
+}
+.ws-disclosure > summary {
+  list-style: none;
+  padding: 14px 18px;
+  font-weight: 600;
+}
+.ws-disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+.ws-disclosure > summary::after {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  transform: rotate(45deg);
+  margin: 0 4px 4px auto;
+}
+.ws-disclosure[open] > summary::after {
+  transform: rotate(225deg);
+  margin-bottom: -3px;
+}
+.ws-disclosure[open] > summary {
+  margin-bottom: 8px;
+}
+@container settings (min-width: 800px) {
+  .ws-layout .ws-desktop-options {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 28px;
+  }
+  .ws-desktop-options .ws-option {
+    align-content: start;
+  }
+}
+@container settings (max-width: 470px) {
+  .ws-pick button {
+    flex-direction: column;
+    flex: 1;
+    gap: 1px;
+    padding-inline: 4px;
+    font-size: 13px;
+  }
+  .ws-disclosure > summary {
+    padding: 12px;
+    gap: 7px;
+  }
+}

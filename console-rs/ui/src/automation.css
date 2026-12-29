@@ -52,8 +52,6 @@
 .au-actions,
 .au-head,
 .au-head h3,
-.au-group,
-.au-group > span,
 .au-warning,
 .au-instruction > span,
 .au-guide > p,
@@ -63,11 +61,6 @@
   display: flex;
   align-items: center;
   gap: 9px;
-}
-.au-status.panel {
-  padding: 17px 21px;
-  gap: 14px;
-  margin-bottom: 18px;
 }
 .au-pulse {
   width: 42px;
@@ -145,8 +138,6 @@
 .au-list h3 {
   flex-wrap: wrap;
 }
-.au-list > p,
-.au-sim > p,
 .au-advanced small,
 .au-custom > small {
   font-size: 12px;
@@ -217,8 +208,7 @@
   border-top: 1px solid var(--line);
 }
 .au-custom .au-fields,
-.au-custom .au-instruction,
-.au-sim > label {
+.au-custom .au-instruction {
   margin-top: 13px;
 }
 .au-advanced .au-head label,
@@ -257,10 +247,6 @@
 .au-root .au-sim textarea {
   line-height: 1.6;
   resize: vertical;
-}
-.au-sim > .btn {
-  margin-top: 12px;
-  width: 100%;
 }
 .au-tags {
   display: flex;
@@ -338,57 +324,11 @@
 .au-root .au-mode-hint {
   margin: 9px 0 19px;
 }
-.au-target > strong,
 .au-root label,
 .au-drafts li {
   font-size: 13px;
 }
-.au-target > strong,
 .au-root label {
-  font-weight: 550;
-}
-.au-group {
-  margin: 8px 0 18px;
-  border: 1px solid var(--line);
-  padding: 12px;
-  border-radius: 10px;
-  gap: 12px;
-}
-.au-group > span:first-child {
-  justify-content: center;
-  flex: none;
-  border-radius: 10px;
-  width: 36px;
-  height: 36px;
-  color: var(--green);
-  background: var(--au-tint);
-}
-.au-group > div {
-  flex: 1;
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-.au-group b,
-.au-group small {
-  display: block;
-}
-.au-group b {
-  font-size: 14px;
-  font-weight: 630;
-}
-.au-group small {
-  margin-top: 3px;
-}
-.au-group .btn {
-  font-size: 12px;
-  min-height: 32px;
-  padding: 6px 10px;
-}
-.au-group .au-ok {
-  color: var(--green);
-  font-size: 12px;
-  flex: none;
-  gap: 4px;
   font-weight: 550;
 }
 .au-fields,
@@ -735,21 +675,15 @@
   .au-side {
     gap: 14px;
   }
-  .au-status.panel {
-    margin-bottom: 14px;
-  }
 }
 @container au (max-width: 465px) {
-  .au-root .au-card,
-  .au-status.panel {
+  .au-root .au-card {
     padding: 16px;
   }
-  .au-status.panel,
-  .au-group {
+  .au-status {
     gap: 8px;
   }
-  .au-pulse,
-  .au-group > span:first-child {
+  .au-pulse {
     display: none;
   }
   .au-root .au-modes button {

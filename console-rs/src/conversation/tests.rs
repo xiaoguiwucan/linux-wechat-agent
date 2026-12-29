@@ -262,6 +262,68 @@ fn decay_controls_the_actual_text_exposed_to_the_writer() {
 }
 
 #[test]
+fn a_spoken_capability_followup_requires_the_same_speaker_and_semantic_confirmation() {
+    let cfg = policy();
+    let q = incoming("好吧 那你能画图不");
+    let pending = local(&cfg, &q);
+    assert_eq!(pending["semantic_reason"], CAPABILITY, "{pending}");
+    assert_eq!(pending["decision"], "silent");
+    assert_eq!(pending["semantic_candidate"], true);
+    for (addr, topic, confidence, expected) in [
+        ("assistant", "new", 0.95, true),
+        ("assistant", "same", 0.95, true),
+        ("assistant", "unclear", 0.95, false),
+        ("assistant", "new", 0.38, false),
+        ("group", "same", 0.99, false),
+        ("other", "same", 0.99, false),
+    ] {
+        let answer = verdict(
+            &json!({"decision":"reply","confidence":confidence,
+            "topic":topic,"addressee":addr})
+            .to_string(),
+        );
+        let mut d = pending.clone();
+        apply_verdict(&mut d, answer, true, 0.75);
+        assert_eq!(d["decision"] == "reply", expected);
+        assert_eq!(d["lane"] == "passive", expected);
+        assert_eq!(d["followup"], expected);
+        assert_eq!(d["self_mention"], false);
+        assert_eq!(d["task_goal"], "");
+    }
+    let mut no_answer = pending;
+    apply_verdict(&mut no_answer, None, true, 0.75);
+    assert_eq!(no_answer["decision"], "silent");
+    for (key, value) in [
+        ("sender", json!("路人")),
+        ("recent", json!([])),
+        ("interrupted", json!(true)),
+    ] {
+        let mut other = q.clone();
+        other[key] = value;
+        assert_ne!(local(&cfg, &other)["semantic_reason"], CAPABILITY);
+    }
+    let mut unanswered = q.clone();
+    unanswered["recent"].as_array_mut().unwrap().pop();
+    assert_ne!(local(&cfg, &unanswered)["semantic_reason"], CAPABILITY);
+    for (key, value) in [
+        ("followup_seconds", json!(10)),
+        ("session_seconds", json!(10)),
+        ("session_enabled", json!(false)),
+        ("cross_topic", json!(false)),
+        ("semantic", json!(false)),
+        ("auto_reply_enabled", json!(false)),
+    ] {
+        let mut off = cfg.clone();
+        off[key] = value;
+        assert_ne!(local(&off, &q)["semantic_reason"], CAPABILITY, "{key}");
+    }
+    let end = local(&cfg, &incoming("好吧"));
+    assert_eq!(end["session_state"], "closed");
+    assert_eq!(end["decision"], "silent");
+    assert_eq!(end["semantic_candidate"], false);
+}
+
+#[test]
 fn routing_is_minimal_and_does_not_include_secrets_or_unrelated_history() {
     let cfg = policy();
     let mut input = incoming("云杉，为什么？");
@@ -399,6 +461,63 @@ fn a_feasibility_question_is_not_a_request_for_a_code_listing() {
     let code = prompt("能不能帮我写一个完整代码？");
     assert!(!text(&code, "system").contains("这次只问可行性"));
     assert!(text(&code, "system").contains("明确索要完整代码"));
+}
+
+#[test]
+fn alias_greetings_stay_brief_and_private_without_direct_priority() {
+    let mut cfg = policy();
+    cfg["memory_context"] = json!("上次的旧任务");
+    cfg["greeting_max_chars"] = json!(6);
+    for raw in ["青禾在吗", "小白，在吗", "@小白 在吗", "小白"] {
+        let input = incoming(raw);
+        let d = local(&cfg, &input);
+        assert_eq!(d["lane"], "passive");
+        assert!(quick_greeting(&cfg, &input, &d).is_none());
+        let req = voice::writer_input(&cfg, &input, &d, &[0; 16]);
+        let data: Value = serde_json::from_str(text(&req, "prompt")).unwrap();
+        assert_eq!(data["direct"], false);
+        assert_eq!(data["recent"], json!([]));
+        assert_eq!(data["memory"], "");
+        assert!(data.get("task").is_none());
+        assert!(text(&req, "system").contains("最多 6 字"));
+        assert_eq!(
+            voice::finish("嗯，在。还有什么想问我的吗？", &cfg, &input, &d, &[0; 16]).unwrap(),
+            "嗯，在。"
+        );
+    }
+    let input = incoming("小白，在吗，帮我算算这两列");
+    let d = local(&cfg, &input);
+    assert_eq!(
+        language::writer_text(&cfg, &input, &d),
+        input["text"].as_str().unwrap()
+    );
+    assert!(!natural::instruction(&cfg, &input, &d).contains("最多 6 字"));
+}
+
+#[test]
+fn followup_guidance_acknowledges_an_offer_without_inventing_tool_results() {
+    let mut cfg = policy();
+    let input = incoming("那这个表格我来给你加个接口，需要传哪些列？");
+    let d = local(&cfg, &input);
+    assert_eq!(d["followup"], true);
+    let req = voice::writer_input(&cfg, &input, &d, &[255; 16]);
+    assert!(text(&req, "prompt").contains("表格里的两列"));
+    let system = text(&req, "system");
+    for hint in ["未调用外部工具", "不推测网络", "这次新问", "需要什么输入"] {
+        assert!(system.contains(hint), "{hint}");
+    }
+    assert!(system.contains("第一句直接提议"));
+    for body in [
+        "我来给你加一个接口，详细列出具体步骤",
+        "给你发了两个表，帮我汇总一下",
+    ] {
+        assert!(!natural::instruction(&cfg, &incoming(body), &d).contains("第一句直接提议"));
+    }
+    cfg["natural_voice"] = json!(false);
+    let req = voice::writer_input(&cfg, &input, &d, &[255; 16]);
+    assert!(!text(&req, "system").contains("需要什么输入"));
+    assert!(text(&req, "system").contains("未调用外部工具"));
+    assert!(text(&req, "system").contains("群聊回复没有联网查询"));
 }
 
 #[test]

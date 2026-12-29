@@ -215,7 +215,7 @@ impl Reader {
         }
         child.ok_or("stale")
     }
-    fn snapshot(&self, pid: u32, rect: Rect) -> R<Vec<Candidate>> {
+    fn application(&self, pid: u32) -> R<Object> {
         // SAFETY: An initialized AT-SPI session, index 0 is the local desktop.
         let desktop = unsafe { object((self.api.atspi_get_desktop)(0))? };
         let mut app = None;
@@ -232,8 +232,56 @@ impl Reader {
                 return Err("application");
             }
         }
+        app.ok_or("application")
+    }
+
+    // Deep Qt buttons can lack geometry in Pelorus 1.0.6. Resolve only
+    // the named header button of this exact visible frame, never chat rows.
+    fn chat_info(&self, pid: u32, rect: Rect) -> R<[i64; 2]> {
+        let mut frame = None;
+        for node in self.children(self.application(pid)?)? {
+            if self.label(node, true)? == "frame"
+                && self.showing(node, false)?
+                && self.rect(node)? == rect
+                && frame.replace(node).is_some()
+            {
+                return Err("ambiguous");
+            }
+        }
+        let frame = frame.ok_or("stale")?;
+        let mut todo = vec![frame];
+        let mut remaining = 1024usize;
+        let mut found = None;
+        while let Some(node) = todo.pop() {
+            remaining = remaining.checked_sub(1).ok_or("layout")?;
+            if !self.showing(node, false)? {
+                continue;
+            }
+            match self.label(node, true)?.as_str() {
+                "button" | "push button" | "toggle button" => {
+                    if matches!(self.label(node, false)?.as_str(), "聊天信息" | "Chat Info")
+                        && self.showing(node, true)?
+                        && found.replace(node).is_some()
+                    {
+                        return Err("ambiguous");
+                    }
+                }
+                "list" | "list box" | "list item" | "tree" | "table" | "log" | "document web"
+                | "document text" | "text" | "label" | "menu" => (),
+                _ => todo.extend(self.children(node)?),
+            }
+        }
+        let button = found.ok_or("not_found")?;
+        let bounds = self.rect(button)?;
+        if !bounds.inside(rect) || !self.showing(button, true)? || self.rect(frame)? != rect {
+            return Err("stale");
+        }
+        Ok(bounds.center())
+    }
+
+    fn snapshot(&self, pid: u32, rect: Rect) -> R<Vec<Candidate>> {
         let mut popup = None;
-        for node in self.children(app.ok_or("application")?)? {
+        for node in self.children(self.application(pid)?)? {
             if self.label(node, true)? == "filler"
                 && self.showing(node, false)?
                 && self.rect(node)? == rect
@@ -294,13 +342,14 @@ pub(super) fn lookup(raw: &str) -> R<Option<[i64; 2]>> {
     let q: Value = serde_json::from_str(raw).map_err(|_| "request")?;
     let name = q["name"].as_str().ok_or("request")?;
     let kind = match q["kind"].as_str() {
+        Some("chat-info") if name == "聊天信息" => None,
         Some("search") if q["group"] == true => {
             single_name(name).map_err(|_| "request")?;
-            Kind::Search
+            Some(Kind::Search)
         }
         Some("mention") => {
             member_name(name).map_err(|_| "request")?;
-            Kind::Mention
+            Some(Kind::Mention)
         }
         _ => return Err("request"),
     };
@@ -341,6 +390,9 @@ pub(super) fn lookup(raw: &str) -> R<Option<[i64; 2]>> {
         ]));
     }
     let reader = Reader::new()?;
+    let Some(kind) = kind else {
+        return reader.chat_info(pid, bounds).map(Some);
+    };
     let first = reader.snapshot(pid, bounds)?;
     let point = Query { kind, name }
         .pick(&first, false, true)

@@ -162,7 +162,7 @@ fn constraint(s: &str) -> bool {
                 [0-9０-９零〇一二两三四五六七八九十百千万]+\s*
                 (?:[个位名人组班条列张份套次天周月年页字块元万台项种行点%％]|小时|分钟|以内|左右|起|到|$)
             | (?:每(?:个|天|日|人|晚|次|轮|班|组|周|月|年|小时|页|行|列)|周末|工作日|双休|节假日|
-                 星期|周[一二三四五六日]|平时|晚上|白天|早上|上午|下午)
+                 (?:星期|周|礼拜)[一二三四五六日天1-7]|平时|晚上|白天|早上|上午|下午)
                  (?:(?:也|一律|尽量|能|可以|最好|是否|全都|就|都|改成|统一|一起)*
                      (?:要|不|只|得|排|限|均|轮|按|休息|放假|跳过|停用|关闭|开放|启用|保留|取消|留空|暂停|停工|照常)
                     | .{0,10}[0-9０-９零〇一二两三四五六七八九十])
@@ -266,7 +266,7 @@ fn dimension(s: &str) -> Option<String> {
     });
     static PERIOD: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-        r"每天|每日|每人|每周|每月|每组|每次|每轮|每班|周末|工作日|每个(?:人|月|组|班|周)|早上|晚上|白天|上午|下午"
+            r"(?:每个?|这|本|下|上)?(?:星期|周|礼拜)[一二三四五六日天1-7]|每天|每日|每人|每周|每月|每组|每次|每轮|每班|周末|工作日|节假日|平时|每个(?:人|月|组|班|周)|早上|晚上|白天|上午|下午"
     ).unwrap()
     });
     if contains(
@@ -291,12 +291,20 @@ fn dimension(s: &str) -> Option<String> {
     if NUMBER.find_iter(s).count() != 1 {
         return None;
     }
-    let period = PERIOD.find(s).map_or("", |m| m.as_str());
-    let period = match period {
-        "每日" => "每天",
-        "每个人" => "每人",
-        other => other,
-    };
+    // A revision replaces only an identical scope. In particular, a weekday
+    // is neither the overall headcount nor another shift on that same day.
+    let period = PERIOD
+        .find_iter(s)
+        .map(|m| match m.as_str() {
+            "每日" => "每天".to_owned(),
+            "每个人" => "每人".to_owned(),
+            other => other
+                .replace("星期", "周")
+                .replace("礼拜", "周")
+                .replace("周天", "周日"),
+        })
+        .collect::<Vec<_>>()
+        .join("/");
     let unit = match &cap[2] {
         "位" | "名" => "人",
         other => other,

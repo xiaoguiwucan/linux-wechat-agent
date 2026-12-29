@@ -228,7 +228,14 @@ pub(crate) fn member_names(chat: &str) -> HashMap<String, String> {
         .collect()
 }
 fn load_members(chat: &str, limit: i64) -> Result<Vec<Obj>, String> {
-    if let Ok(c) = ai_db() {
+    read_members_at(&crate::runtime(), chat, limit)
+}
+pub(crate) fn read_members_at(
+    root: &std::path::Path,
+    chat: &str,
+    limit: i64,
+) -> Result<Vec<Obj>, String> {
+    if let Some(c) = crate::archive::open(root, "ai-memory/ai_memory.sqlite")? {
         if !cols(&c, "chat_member_identity_map").is_empty() {
             let members=rows(&c,"SELECT member_username,group_nickname,nickname,remark,alias,avatar_url,chat_username, COALESCE(NULLIF(group_nickname,''),NULLIF(nickname,''),member_username) AS display_name FROM chat_member_identity_map WHERE chat_username=?1 LIMIT ?2",&[Sv::Text(chat.to_owned()),Sv::Integer(limit)])?;
             if !members.is_empty() {
@@ -236,7 +243,9 @@ fn load_members(chat: &str, limit: i64) -> Result<Vec<Obj>, String> {
             }
         }
     }
-    let Some(c) = mem_db() else { return Ok(vec![]) };
+    let Some(c) = crate::archive::open(root, "memory/wechat_memory.sqlite")? else {
+        return Ok(vec![]);
+    };
     for t in [
         "chat_members",
         "group_members",

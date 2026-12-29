@@ -186,7 +186,7 @@ export function Inbox({ live, overview, open, refresh, busy, notify }: Props) {
         </div>
         <small className="in-source">
           <span className="dot" />
-          来自微信当前窗口
+          微信当前窗口 <a href="#history">消息归档</a>
         </small>
       </section>
       <section className="conversation">
@@ -198,7 +198,14 @@ export function Inbox({ live, overview, open, refresh, busy, notify }: Props) {
           <div>
             <strong>{chat || '暂无已确认会话'}</strong>
             <small>
-              {live?.group ? live.members + ' 位成员 · ' : ''}
+              {live?.verified && live.group && (
+                <>
+                  <a className="member-entry" href={'#groups?chat=' + encodeURIComponent(chat)}>
+                    {live.members} 位成员
+                  </a>{' '}
+                  ·{' '}
+                </>
+              )}
               {live?.verified ? '当前窗口已核对' : '等待微信窗口'}
             </small>
           </div>

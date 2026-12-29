@@ -2,6 +2,7 @@
 //! desktop write is replayed, even if the HTTP outcome is unknown.
 
 mod actions;
+mod roster;
 pub(crate) use actions::popup_cli;
 #[cfg(test)]
 mod tests;

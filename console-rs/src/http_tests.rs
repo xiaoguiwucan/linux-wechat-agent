@@ -129,9 +129,32 @@ async fn health_and_assets_have_private_response_headers() {
 }
 
 #[tokio::test]
+async fn member_lookup_needs_a_directory_id_and_a_verified_desktop() {
+    let f = Fixture::offline();
+    let err = f
+        .json(
+            get_request("/v1/groups?id=invalid"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await;
+    assert_eq!(err["ok"], false);
+    let err = f
+        .json(
+            submit(
+                "/v1/refresh-members",
+                json!({"chat":"示例群","members":["forged"]}),
+            ),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await;
+    assert_eq!(err["ok"], false);
+    assert_eq!(err["error"], "模拟桌面未启用");
+}
+
+#[tokio::test]
 async fn csrf_and_content_type_checks_apply_before_native_or_classic_operations() {
     let f = Fixture::offline();
-    for path in ["/v1/rule", "/api/config"] {
+    for path in ["/v1/rule", "/v1/refresh-members", "/api/config"] {
         for (name, value) in [
             ("origin", "https://foreign.test"),
             ("origin", "https://console.test:9000"),

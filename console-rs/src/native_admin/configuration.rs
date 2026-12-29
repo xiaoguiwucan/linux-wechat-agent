@@ -22,7 +22,7 @@ pub(super) fn admin_file(name: &str) -> PathBuf {
     config_path().with_file_name(name)
 }
 
-pub(super) fn load_json(p: &Path) -> R<Value> {
+pub(crate) fn load_json(p: &Path) -> R<Value> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -69,7 +69,7 @@ pub(super) fn stage(p: &Path, v: &Value) -> R<PathBuf> {
     Ok(tmp)
 }
 
-pub(super) fn atomic_save(p: &Path, v: &Value) -> R<()> {
+pub(crate) fn atomic_save(p: &Path, v: &Value) -> R<()> {
     let tmp = stage(p, v)?;
     if fs::rename(&tmp, p).is_err() {
         let _ = fs::remove_file(&tmp);

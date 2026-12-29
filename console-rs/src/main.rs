@@ -4,6 +4,7 @@ mod attachments;
 mod burst;
 mod conversation;
 mod desktop;
+mod directory;
 mod guard;
 #[cfg(test)]
 mod http_tests;
@@ -65,6 +66,7 @@ async fn view(
     let params = json!(q);
     result(match page.as_str() {
         "health" => Ok(json!({"ok":true,"version":VERSION,"runtime":"rust"})),
+        "groups" => directory::view(&s, &params).await,
         "live" => s.desktop.snapshot().await.map(workspace::annotated),
         "models" => s.models.list().await,
         "rule" => s.store.rule().await.map(|r| json!({"rule":r})),
@@ -124,6 +126,14 @@ async fn update(
     Json(v): Json<Value>,
 ) -> Response {
     result(match page.as_str() {
+        "refresh-members" => tokio::spawn(async move {
+            let _lock = s.write.lock().await;
+            let chat = text(&v, "chat");
+            let (members, count) = s.desktop.roster(chat).await?;
+            directory::save_roster(chat, members, count).await
+        })
+        .await
+        .unwrap_or_else(|_| Err("读取群成员时中断，请核对微信窗口".into())),
         "open" => workspace::open(&s, &v).await,
         "generate" => {
             let mut v = v;

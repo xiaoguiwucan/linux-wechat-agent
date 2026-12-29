@@ -15,7 +15,7 @@
   <a href="https://hub.docker.com/r/xiaoguiwucan/linux-wechat-agent">
     <img alt="DockerHub" src="https://img.shields.io/badge/DockerHub-xiaoguiwucan%2Flinux--wechat--agent-2496ED?style=for-the-badge&logo=docker&logoColor=white">
   </a>
-  <img alt="Version" src="https://img.shields.io/badge/Version-v0.10.0-00A86B?style=for-the-badge">
+  <img alt="Version" src="https://img.shields.io/badge/Version-v0.11.0-00A86B?style=for-the-badge">
   <img alt="Platforms" src="https://img.shields.io/badge/Platforms-amd64%20%7C%20arm64-6C5CE7?style=for-the-badge">
 </p>
 
@@ -31,7 +31,7 @@
 
 </div>
 
-WeChatAgent v0.10.0 通过 Rust 和 React 工作台统一管理微信消息、自动接话、群记忆、技能和系统设置。登录微信后，可在“消息中心”查看当前窗口、起草回复和核对投递。在“自动接话”为不同群分别设置关闭、仅生成草稿或自动发送。**新安装默认关闭自动接话。**
+WeChatAgent v0.11.0 通过 Rust 和 React 工作台统一管理微信消息、自动接话、群记忆、技能和系统设置。登录微信后，可在“消息中心”查看当前窗口、起草回复和核对投递。在“自动接话”为不同群分别设置关闭、仅生成草稿或自动发送。**新安装默认关闭自动接话。**
 
 [工作台使用指南](docs/WORKSPACE.md) · [NAS 部署与回滚](docs/DEPLOY_NAS.md) · [更新日志](CHANGELOG.md)
 
@@ -43,6 +43,7 @@ WeChatAgent v0.10.0 通过 Rust 和 React 工作台统一管理微信消息、�
 | --- | --- |
 | 工作概览 | 查看桌面连接、当前会话、模型、接话规则、今日收发数量和最近投递 |
 | 消息中心 | 读取可见消息、精确切换会话、保存快照、引用消息交给模型起草、确认群文本发送 |
+| 群组与成员 | 搜索已配置或已核对的群，查看人数、群员昵称、来源和采集时间，按需同步当前群成员 |
 | 多群接话 | 按群设置策略。监听已打开群和可见会话的新未读预览，有新消息时按需切群核对，显示判定理由 |
 | 记录与日志 | 分开查看工作台记录、历史消息、事实和会话，恢复草稿，核对投递状态，筛选并导出本页 JSON |
 | 浏览器微信 | 通过 `wechat-selkies` 在浏览器操作 Linux 微信，HTTPS 端口 `3001`，容器间访问 Pelorus 使用 `3000` |
@@ -62,6 +63,21 @@ WeChatAgent v0.10.0 通过 Rust 和 React 工作台统一管理微信消息、�
 > 每一个发布版本都必须写入 `CHANGELOG.md`。发布脚本会自动检查更新日志，缺少对应版本记录会拒绝发布镜像。
 
 <table>
+  <tr>
+    <td width="20%" align="center">
+      <h3>v0.11.0</h3><strong>精简工作台与群成员目录</strong><br>
+      <sub>2026-12-29</sub><br>
+    </td>
+    <td>
+      <ul>
+        <li>七个常用入口，首页提供快速上手。全局策略、人格、系统设置分区操作。</li>
+        <li>在群组与成员里搜索已知群，核对当前微信群人数，按需读取群成员昵称。</li>
+        <li>按群查看接话判定、设置、模拟和草稿。明确 @ 本人仍优先回复。</li>
+      </ul>
+      <a href="docs/WORKSPACE.md#快速上手">查看设置与示例</a>
+      <img alt="群组与成员目录，使用模拟数据" src="docs/images/v0110-groups.png">
+    </td>
+  </tr>
   <tr>
     <td width="20%" align="center">
       <h3>v0.10.0</h3><strong>任务跟进与自适应等待</strong><br>
@@ -444,8 +460,8 @@ docker compose restart wechat-workspace
 在仓库根目录可分别构建两个镜像。现有 `scripts/publish-dockerhub.sh` 仅处理历史同步镜像。工作台、记忆索引和桌面控制程序使用同一个 Rust 镜像。
 
 ```bash
-docker build -t linux-wechat-agent:0.10.0 .
-docker build -f console-rs/Dockerfile -t linux-wechat-workspace:0.10.0 .
+docker build -t linux-wechat-agent:0.11.0 .
+docker build -f console-rs/Dockerfile -t linux-wechat-workspace:0.11.0 .
 ```
 
 使用自有镜像仓库时，请分别填写 `WECHAT_AGENT_IMAGE` 和 `WECHAT_WORKSPACE_IMAGE`，并检查两个服务的拉取策略。

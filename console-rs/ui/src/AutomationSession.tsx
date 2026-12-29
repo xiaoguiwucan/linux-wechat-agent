@@ -242,13 +242,15 @@ export function SessionPath({
   )
 }
 
-function jump(id: string) {
-  const node = document.getElementById(id)
-  node?.focus({ preventScroll: true })
-  node?.scrollIntoView({ block: 'start' })
-}
-
-export function SessionPanel({ feed, describe }: { feed: FeedState; describe: (row: Decision) => string }) {
+export function SessionPanel({
+  feed,
+  describe,
+  jump,
+}: {
+  feed: FeedState
+  describe: (row: Decision) => string
+  jump: (id: 'au-rhythm' | 'au-scenarios') => void
+}) {
   const { chat, items, error, retry, queue } = feed
   const item = queue?.item
   const [pin, setPin] = useState<string>()

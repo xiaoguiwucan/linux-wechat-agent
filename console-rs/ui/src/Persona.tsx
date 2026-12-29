@@ -625,6 +625,7 @@ export function Persona({ notify }: { notify: Notify }) {
     notifyRef.current = notify
   }, [notify])
 
+  const [section, setSection] = useState<'基础人格' | '风格设置' | '群人格库'>('基础人格')
   const [booting, setBooting] = useState(true)
   const [bootError, setBootError] = useState('')
   const [config, setConfig] = useState<AppConfig | null>(null)
@@ -835,11 +836,17 @@ export function Persona({ notify }: { notify: Notify }) {
     const original = agentToForm(config.agent)
     const agent: AgentConfig = {}
     if (form.name !== original.name) {
-      if (!form.name.trim()) return notify('助手名称不能为空', true)
+      if (!form.name.trim()) {
+        setSection('基础人格')
+        return notify('助手名称不能为空', true)
+      }
       agent.name = form.name.trim()
     }
     if (form.aliases !== original.aliases) {
-      if (aliasList.length > 30) return notify('别名最多可设置 30 个', true)
+      if (aliasList.length > 30) {
+        setSection('基础人格')
+        return notify('别名最多可设置 30 个', true)
+      }
       agent.aliases = aliasList
     }
     if (form.safety !== original.safety) agent.safety_policy = form.safety
@@ -864,6 +871,7 @@ export function Persona({ notify }: { notify: Notify }) {
           n > max ||
           (key !== 'strength' && !Number.isInteger(n))
         ) {
+          setSection('风格设置')
           return notify(`请填写${min} 至 ${max} 之间的${STYLE_LABELS[key]}`, true)
         }
         stylePatch[key] = n
@@ -1099,508 +1107,545 @@ export function Persona({ notify }: { notify: Notify }) {
         </div>
       )}
 
+      <div className="pp-picker" role="group" aria-label="人格设置分区">
+        {(['基础人格', '风格设置', '群人格库'] as const).map((part) => (
+          <button
+            type="button"
+            key={part}
+            aria-pressed={section === part}
+            onClick={() => setSection(part)}
+            disabled={saving}
+          >
+            {part}
+            {((part === '基础人格' && agentDirty) || (part === '风格设置' && styleDirty)) && (
+              <i aria-hidden className="pp-dot" title="尚未保存" />
+            )}
+          </button>
+        ))}
+      </div>
       <div className="pp-grid">
-        <form
-          className="panel pp-card pp-agent"
-          onSubmit={(e: FormEvent<HTMLFormElement>) => void handleSave(e)}
-        >
-          <header className="pp-head">
-            <span className="pp-ico">
-              <Bot size={18} />
-            </span>
-            <div className="pp-head-text">
-              <h2>Agent 人格偏好</h2>
-              <p>名称、别名、性格与安全边界</p>
-            </div>
-            <button
-              type="button"
-              className="btn pp-btn-ghost pp-btn-icon"
-              onClick={handleReloadAll}
-              disabled={locked}
-              title="重新加载配置"
-              aria-label="重新加载配置"
-            >
-              {spin(booting, RefreshCw)}
-            </button>
-          </header>
-
-          {booting && !config ? (
-            <div className="pp-skeleton">
-              <span />
-              <span />
-              <span className="tall" />
-              <span className="tall" />
-            </div>
-          ) : (
-            <fieldset className="pp-fields" disabled={!config || !!bootError || locked}>
-              <div className="pp-toggles">
-                <Toggle
-                  checked={form.enabled}
-                  onChange={(v) => setField('enabled', v)}
-                  label="启用 Agent"
-                  hint="影响全部自动接话规则"
-                />
-                <Toggle
-                  checked={form.style_rewrite_enabled}
-                  onChange={(v) => setField('style_rewrite_enabled', v)}
-                  label="风格改写"
-                  hint="所有风格改写的总开关"
-                />
+        {section !== '群人格库' && (
+          <form
+            className="panel pp-card pp-agent"
+            onSubmit={(e: FormEvent<HTMLFormElement>) => void handleSave(e)}
+          >
+            <header className="pp-head">
+              <span className="pp-ico">
+                <Bot size={18} />
+              </span>
+              <div className="pp-head-text">
+                <h2>{section === '基础人格' ? '助手怎么说话' : '风格改写'}</h2>
+                <p>
+                  {section === '基础人格'
+                    ? '先设置名字和性格，未单独设置人格的群会沿用。'
+                    : '选择群人格后，按该成员的说话习惯调整回复。'}
+                </p>
               </div>
-
-              <Field label="Agent 名称" icon={<UserRound size={14} />}>
-                <input
-                  type="text"
-                  value={form.name}
-                  onChange={onFormText('name')}
-                  placeholder="例如：小助手"
-                  maxLength={40}
-                />
-              </Field>
-
-              <Field
-                label="别名 / 唤醒词"
-                icon={<Tags size={14} />}
-                hint={
-                  aliasList.length > 0 ? (
-                    <span className="pp-chips">
-                      {aliasList.map((a) => (
-                        <span key={a} className="pp-chip pp-chip-green">
-                          {a}
-                        </span>
-                      ))}
-                    </span>
-                  ) : (
-                    '用逗号或顿号分隔，最多 30 个'
-                  )
-                }
+              <button
+                type="button"
+                className="btn pp-btn-ghost pp-btn-icon"
+                onClick={handleReloadAll}
+                disabled={locked}
+                title="重新加载配置"
+                aria-label="重新加载配置"
               >
-                <input
-                  type="text"
-                  value={form.aliases}
-                  onChange={onFormText('aliases')}
-                  placeholder="小助，助手，阿助"
-                />
-              </Field>
+                {spin(booting, RefreshCw)}
+              </button>
+            </header>
 
-              <Field label="性格设定" icon={<Sparkles size={14} />}>
-                <textarea
-                  rows={4}
-                  value={form.personality}
-                  onChange={onFormText('personality')}
-                  placeholder="描述说话风格、语气、兴趣与表达习惯…"
-                />
-              </Field>
-
-              <Field label="安全规则" icon={<ShieldCheck size={14} />} hint="隐私信息、敏感话题与回复边界">
-                <textarea
-                  rows={3}
-                  value={form.safety}
-                  onChange={onFormText('safety')}
-                  placeholder="例如：不透露隐私，不参与争吵，不承诺金钱相关事项…"
-                />
-              </Field>
-
-              <div className="pp-subhead">
-                <Users size={14} />
-                <span>风格人格库设置</span>
-                {styleDirty && <em className="pp-dot-badge">已修改</em>}
+            {booting && !config ? (
+              <div className="pp-skeleton">
+                <span />
+                <span />
+                <span className="tall" />
+                <span className="tall" />
               </div>
-
-              <div className="pp-style-fields">
-                {draft.order.map((key) => {
-                  const kind = draft.kinds[key]
-                  const v = draft.values[key]
-                  const label = STYLE_LABELS[key] ?? key
-                  if (kind === 'bool') {
-                    return (
+            ) : (
+              <fieldset className="pp-fields" disabled={!config || !!bootError || locked}>
+                {section === '基础人格' ? (
+                  <div className="pp-basics">
+                    <div className="pp-toggles">
                       <Toggle
-                        key={key}
-                        checked={v === true}
-                        onChange={(val) => setStyleValue(key, val)}
-                        label={label}
-                        hint={key === 'enabled' ? '全局开关，选择人格后才会生效' : undefined}
+                        checked={form.enabled}
+                        onChange={(v) => setField('enabled', v)}
+                        label="启用助手"
+                        hint="影响全部自动接话规则"
                       />
-                    )
-                  }
-                  const [min, max] = STYLE_RANGES[key]
-                  return (
-                    <Field key={key} label={label} hint={`范围 ${min}–${max}`}>
+                      <Toggle
+                        checked={form.style_rewrite_enabled}
+                        onChange={(v) => setField('style_rewrite_enabled', v)}
+                        label="风格改写"
+                        hint="搭配群人格库使用"
+                      />
+                    </div>
+
+                    <Field label="助手名称" icon={<UserRound size={14} />}>
                       <input
-                        type="number"
-                        min={min}
-                        max={max}
-                        step={key === 'strength' ? 'any' : 1}
-                        inputMode="decimal"
-                        value={typeof v === 'string' ? v : ''}
-                        onChange={(e: ChangeEvent<HTMLInputElement>) => setStyleValue(key, e.target.value)}
+                        type="text"
+                        value={form.name}
+                        onChange={onFormText('name')}
+                        placeholder="例如：小助手"
+                        maxLength={40}
                       />
                     </Field>
-                  )
-                })}
-              </div>
 
-              <div className="pp-managed">
-                {draft.order.length
-                  ? '群人格选择单独保存，偏好设置对所有群生效。'
-                  : '当前服务未提供人格库设置。'}
-              </div>
-            </fieldset>
-          )}
+                    <Field
+                      label="别名 / 唤醒词"
+                      icon={<Tags size={14} />}
+                      hint={
+                        aliasList.length > 0 ? (
+                          <span className="pp-chips">
+                            {aliasList.map((a) => (
+                              <span key={a} className="pp-chip pp-chip-green">
+                                {a}
+                              </span>
+                            ))}
+                          </span>
+                        ) : (
+                          '用逗号或顿号分隔，最多 30 个'
+                        )
+                      }
+                    >
+                      <input
+                        type="text"
+                        value={form.aliases}
+                        onChange={onFormText('aliases')}
+                        placeholder="小助，助手，阿助"
+                      />
+                    </Field>
 
-          <footer className="pp-actions">
-            <span className={`pp-state ${dirty ? 'is-dirty' : ''}`}>
-              {booting ? (
-                '正在加载'
-              ) : bootError ? (
-                '配置不可用'
-              ) : dirty ? (
-                <>
-                  <span className="pp-dot" />
-                  有未保存修改
-                </>
-              ) : (
-                <>
-                  <CheckCircle2 size={14} />
-                  已同步
-                </>
-              )}
-            </span>
-            <button
-              type="button"
-              className="btn pp-btn-ghost"
-              onClick={handleReset}
-              disabled={!dirty || locked}
-            >
-              <RotateCcw size={15} />
-              还原
-            </button>
-            <button
-              type="submit"
-              className="btn pp-btn-primary"
-              disabled={!config || !dirty || locked || !!bootError}
-            >
-              {spin(saving, Save)}
-              {saving ? '保存中' : '保存'}
-            </button>
-          </footer>
-        </form>
+                    <Field label="性格设定" icon={<Sparkles size={14} />}>
+                      <textarea
+                        rows={4}
+                        value={form.personality}
+                        onChange={onFormText('personality')}
+                        placeholder="描述说话风格、语气、兴趣与表达习惯…"
+                      />
+                    </Field>
 
-        <section className="panel pp-card pp-lab">
-          <header className="pp-head">
-            <span className="pp-ico">
-              <Users size={18} />
-            </span>
-            <div className="pp-head-text">
-              <h2>群人格 Top10</h2>
-              <p>从群聊高频成员中学习说话风格</p>
-            </div>
-          </header>
+                    <Field
+                      label="安全规则"
+                      icon={<ShieldCheck size={14} />}
+                      hint="隐私信息、敏感话题与回复边界"
+                    >
+                      <textarea
+                        rows={4}
+                        value={form.safety}
+                        onChange={onFormText('safety')}
+                        placeholder="例如：不透露隐私，不参与争吵，不承诺金钱相关事项…"
+                      />
+                    </Field>
+                  </div>
+                ) : (
+                  <>
+                    {!form.style_rewrite_enabled && (
+                      <p className="pp-managed">风格改写总开关已关闭，可在「基础人格」中开启。</p>
+                    )}
+                    <div className="pp-style-fields">
+                      {draft.order.map((key) => {
+                        const kind = draft.kinds[key]
+                        const v = draft.values[key]
+                        const label = STYLE_LABELS[key] ?? key
+                        if (kind === 'bool') {
+                          return (
+                            <Toggle
+                              key={key}
+                              checked={v === true}
+                              onChange={(val) => setStyleValue(key, val)}
+                              label={label}
+                              hint={key === 'enabled' ? '全局开关，选择人格后才会生效' : undefined}
+                            />
+                          )
+                        }
+                        const [min, max] = STYLE_RANGES[key]
+                        return (
+                          <Field key={key} label={label} hint={`范围 ${min}–${max}`}>
+                            <input
+                              type="number"
+                              min={min}
+                              max={max}
+                              step={key === 'strength' ? 'any' : 1}
+                              inputMode="decimal"
+                              value={typeof v === 'string' ? v : ''}
+                              onChange={(e: ChangeEvent<HTMLInputElement>) =>
+                                setStyleValue(key, e.target.value)
+                              }
+                            />
+                          </Field>
+                        )
+                      })}
+                    </div>
 
-          <div className="pp-chatbar">
-            <div className="pp-chat-search">
-              <Search size={14} />
-              <input
-                type="search"
-                value={chatFilter}
-                onChange={onChatFilter}
-                placeholder="筛选群聊"
-                aria-label="筛选群聊"
-              />
-            </div>
-            <select
-              value={chat}
-              onChange={onChatChange}
-              aria-label="选择群聊"
-              disabled={locked || !chats.length}
-            >
-              {!chat && <option value="">{booting ? '正在读取群聊' : '暂无已同步群聊'}</option>}
-              {chatOptions.map((c) => (
-                <option key={c.username} value={c.username}>
-                  {c.display_name || c.username}
-                </option>
-              ))}
-            </select>
-            <div className="pp-chat-actions">
+                    <div className="pp-managed">
+                      {draft.order.length
+                        ? '群人格选择单独保存，偏好设置对所有群生效。'
+                        : '当前服务未提供人格库设置。'}
+                    </div>
+                  </>
+                )}
+              </fieldset>
+            )}
+
+            <footer className="pp-actions">
+              <span className={`pp-state ${dirty ? 'is-dirty' : ''}`}>
+                {booting ? (
+                  '正在加载'
+                ) : bootError ? (
+                  '配置不可用'
+                ) : dirty ? (
+                  <>
+                    <span className="pp-dot" />
+                    {agentDirty && styleDirty ? '两项偏好待保存' : '有未保存修改'}
+                  </>
+                ) : (
+                  <>
+                    <CheckCircle2 size={14} />
+                    已同步
+                  </>
+                )}
+              </span>
               <button
                 type="button"
                 className="btn pp-btn-ghost"
-                onClick={handleRefresh}
-                disabled={locked || !!personaLoading}
+                onClick={handleReset}
+                disabled={!dirty || locked}
               >
-                {spin(personaLoading !== null, RefreshCw)}
-                刷新
+                <RotateCcw size={15} />
+                还原
               </button>
               <button
-                type="button"
-                className="btn pp-btn-warn"
-                onClick={() => void handleRebuild()}
-                disabled={actionsLocked || running || !canBuild}
-                title={canBuild ? '将符合条件的样本提交给当前配置的模型' : '暂无达到样本门槛的群成员'}
+                type="submit"
+                className="btn pp-btn-primary"
+                disabled={!config || !dirty || locked || !!bootError}
               >
-                {spin(busy === 'rebuild', Hammer)}
-                {busy === 'rebuild' ? '重建中' : '批量构建 Top10'}
+                {spin(saving, Save)}
+                {saving ? '保存中' : '保存'}
               </button>
-            </div>
-          </div>
-
-          {booting ? (
-            <div className="pp-status is-loading">正在读取群聊</div>
-          ) : !chat ? (
-            <div className={`pp-status ${chatError ? 'is-bad' : ''}`}>
-              <strong>{chatError ? '群聊列表读取失败' : '暂无可用群聊'}</strong>
-              <em>{chatError || '同步群聊记录后，即可选择成员和构建人格卡。'}</em>
-            </div>
-          ) : running ? (
-            <div className="pp-status is-loading">
-              <span className="pp-status-tag">构建中</span>
-              <strong>
-                {build.current || 'Top10 人格'} · {fmt(build.done ?? 0)} / {fmt(build.total ?? 0)}
-              </strong>
-              <em>{buildPct}%</em>
-              <div className="pp-progress">
-                <span style={{ width: `${buildPct}%` }} />
+            </footer>
+          </form>
+        )}
+        {section === '群人格库' && (
+          <section className="panel pp-card pp-lab">
+            <header className="pp-head">
+              <span className="pp-ico">
+                <Users size={18} />
+              </span>
+              <div className="pp-head-text">
+                <h2>群人格 Top10</h2>
+                <p>
+                  基于归档消息学习高频成员的说话风格。查看全部群成员请到 <a href="#groups">群组与成员</a>。
+                </p>
               </div>
-            </div>
-          ) : personaError ? (
-            <div className="pp-status is-bad">
-              <span className="pp-status-tag">失败</span>
-              <strong>人格库读取失败</strong>
-              <em title={personaError}>{personaError}</em>
-            </div>
-          ) : personaLoading && !personas ? (
-            <div className="pp-status is-loading">
-              <span className="pp-status-tag">加载中</span>
-              <strong>正在读取当前群 Top10 人格库</strong>
-            </div>
-          ) : (
-            <div className={`pp-status ${personaEnabled ? 'is-on' : ''}`}>
-              <span className="pp-status-tag">{personaEnabled ? '已开启改写' : '未开启改写'}</span>
-              <strong>
-                {chatName} ·{' '}
-                {enabledKey
-                  ? `当前人格 ${top10.find((p) => p.person_key === enabledKey)?.display_name || enabledKey}`
-                  : '未选择人格'}
-              </strong>
-              {enabledKey && !top10.some((p) => p.person_key === enabledKey) ? (
+            </header>
+
+            <div className="pp-chatbar">
+              <div className="pp-chat-search">
+                <Search size={14} />
+                <input
+                  type="search"
+                  value={chatFilter}
+                  onChange={onChatFilter}
+                  placeholder="筛选群聊"
+                  aria-label="筛选群聊"
+                />
+              </div>
+              <select
+                value={chat}
+                onChange={onChatChange}
+                aria-label="选择群聊"
+                disabled={locked || !chats.length}
+              >
+                {!chat && <option value="">{booting ? '正在读取群聊' : '暂无已同步群聊'}</option>}
+                {chatOptions.map((c) => (
+                  <option key={c.username} value={c.username}>
+                    {c.display_name || c.username}
+                  </option>
+                ))}
+              </select>
+              <div className="pp-chat-actions">
                 <button
                   type="button"
-                  className="btn pp-btn-danger"
-                  onClick={() => void selectForChat('')}
-                  disabled={actionsLocked}
+                  className="btn pp-btn-ghost"
+                  onClick={handleRefresh}
+                  disabled={locked || !!personaLoading}
                 >
-                  取消本群选择
+                  {spin(personaLoading !== null, RefreshCw)}
+                  刷新
                 </button>
-              ) : (
-                <em>Top10 {fmt(top10.length)}</em>
-              )}
+                <button
+                  type="button"
+                  className="btn pp-btn-warn"
+                  onClick={() => void handleRebuild()}
+                  disabled={actionsLocked || running || !canBuild}
+                  title={canBuild ? '将符合条件的样本提交给当前配置的模型' : '暂无达到样本门槛的群成员'}
+                >
+                  {spin(busy === 'rebuild', Hammer)}
+                  {busy === 'rebuild' ? '重建中' : '批量构建 Top10'}
+                </button>
+              </div>
             </div>
-          )}
 
-          {chat && !personaError && !booting && (
-            <>
-              <div className="pp-split">
-                <div className="pp-list" role="list">
-                  {personaLoading && !personas ? (
-                    Array.from({ length: 4 }, (_, i) => <div key={i} className="pp-person-skel" />)
-                  ) : top10.length === 0 ? (
-                    <div className="pp-empty">
-                      <Users size={22} />
-                      <p>当前群还没有可用 Top10 成员。</p>
-                      <span>请先同步本群的历史消息。</span>
-                    </div>
-                  ) : (
-                    top10.map((person) => {
-                      const active = person.person_key === selectedKey
-                      const enabled = person.person_key === enabledKey
-                      const weak = person.sample_status !== undefined && person.sample_status !== 'ok'
-                      const name = person.display_name || person.person_key
-                      return (
-                        <button
-                          key={person.person_key}
-                          type="button"
-                          role="listitem"
-                          aria-pressed={active}
-                          className={`pp-person${active ? ' is-active' : ''}${enabled ? ' is-enabled' : ''}${weak ? ' is-weak' : ''}`}
-                          disabled={locked || !!personaLoading}
-                          onClick={() => {
-                            setSelectedKey(person.person_key)
-                            setOutput(null)
-                          }}
-                        >
-                          <span className="pp-rank">#{person.rank ?? '-'}</span>
-                          <Avatar key={person.avatar_url ?? 'none'} name={name} url={person.avatar_url} />
-                          <span className="pp-person-info">
-                            <strong>{name}</strong>
-                            <em>
-                              <span className={`pp-lv pp-lv-${levelClass(person.level)}`}>
-                                {person.level || 'D'}
-                              </span>
-                              {fmt(person.text_message_count || person.message_count || 0)} 样本
-                            </em>
-                          </span>
-                          <span className={`pp-score${person.has_card ? '' : ' is-none'}`}>
-                            {person.has_card ? `${fmt(person.quality_score?.total ?? 0)}分` : '未构建'}
-                          </span>
-                          {enabled && (
-                            <span className="pp-enabled-mark" title="当前人格">
-                              <CheckCircle2 size={13} />
-                            </span>
-                          )}
-                        </button>
-                      )
-                    })
-                  )}
-                </div>
-
-                <div className="pp-detail">
-                  {selectedPerson ? (
-                    <>
-                      <div className="pp-detail-head">
-                        <Avatar
-                          key={selectedPerson.avatar_url ?? 'none'}
-                          name={selectedPerson.display_name || selectedPerson.person_key}
-                          url={selectedPerson.avatar_url}
-                          size="lg"
-                        />
-                        <div className="pp-detail-title">
-                          <strong>{selectedPerson.display_name || selectedPerson.person_key}</strong>
-                          <span className="pp-detail-meta">
-                            <span className={`pp-lv pp-lv-${levelClass(selectedPerson.level)}`}>
-                              {selectedPerson.level || 'D'}
-                            </span>
-                            #{selectedPerson.rank ?? '-'} ·{' '}
-                            {fmt(selectedPerson.text_message_count || selectedPerson.message_count || 0)} 样本
-                            {selectedPerson.sample_status && selectedPerson.sample_status !== 'ok' && (
-                              <span className="pp-tag-warn">样本不足</span>
-                            )}
-                            {selectedPerson.person_key === enabledKey && personaEnabled && (
-                              <span className="pp-tag-on">使用中</span>
-                            )}
-                          </span>
-                        </div>
-                        {selectedPerson.has_card && (
-                          <div className="pp-total" title="质量总分">
-                            <strong>{fmt(selectedPerson.quality_score?.total ?? 0)}</strong>
-                            <span>质量分</span>
-                          </div>
-                        )}
-                      </div>
-
-                      {qualityEntries.length > 0 && (
-                        <div className="pp-quality">
-                          {qualityEntries.map(([k, v]) => (
-                            <div key={k} className="pp-q-row">
-                              <span>{QUALITY_LABELS[k] ?? k}</span>
-                              <div className="pp-q-track">
-                                <span style={{ width: `${clampPct((Number(v) * 100) / QUALITY_MAX[k])}%` }} />
-                              </div>
-                              <em>
-                                {fmt(v)}/{QUALITY_MAX[k]}
-                              </em>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-
-                      <div className="pp-detail-actions">
-                        {selectedPerson.person_key === enabledKey ? (
-                          <button
-                            type="button"
-                            className="btn pp-btn-danger"
-                            onClick={() => void selectForChat('')}
-                            disabled={actionsLocked || running}
-                          >
-                            {spin(busy === 'disable', PowerOff)}
-                            取消本群选择
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            className="btn pp-btn-primary"
-                            onClick={() => void selectForChat(selectedKey)}
-                            disabled={actionsLocked || running || !selectedCard}
-                            title={selectedCard ? undefined : '请先构建人格卡'}
-                          >
-                            {spin(busy === 'select', Power)}
-                            设为本群人格
-                          </button>
-                        )}
-                      </div>
-
-                      {selectedCard ? (
-                        <CardView card={selectedCard} />
-                      ) : (
-                        <div className="pp-empty-mini">该成员尚未生成人格卡，请先批量构建。</div>
-                      )}
-                    </>
-                  ) : (
-                    <div className="pp-empty">
-                      <UserRound size={22} />
-                      <p>选择左侧成员查看人格卡</p>
-                    </div>
-                  )}
+            {booting ? (
+              <div className="pp-status is-loading">正在读取群聊</div>
+            ) : !chat ? (
+              <div className={`pp-status ${chatError ? 'is-bad' : ''}`}>
+                <strong>{chatError ? '群聊列表读取失败' : '暂无可用群聊'}</strong>
+                <em>{chatError || '需先同步群聊历史消息。仅有群名单时无法学习说话风格。'}</em>
+              </div>
+            ) : running ? (
+              <div className="pp-status is-loading">
+                <span className="pp-status-tag">构建中</span>
+                <strong>
+                  {build.current || 'Top10 人格'} · {fmt(build.done ?? 0)} / {fmt(build.total ?? 0)}
+                </strong>
+                <em>{buildPct}%</em>
+                <div className="pp-progress">
+                  <span style={{ width: `${buildPct}%` }} />
                 </div>
               </div>
-
-              <div className="pp-test">
-                <div className="pp-subhead">
-                  <Wand2 size={14} />
-                  <span>贴脸改写测试</span>
-                  <em className="pp-muted-badge">改写会调用模型，不会发送微信消息</em>
-                </div>
-                <div className="pp-test-grid">
-                  <Field label="对方消息（可选）" icon={<MessageSquareQuote size={14} />}>
-                    <textarea
-                      rows={2}
-                      value={testMessage}
-                      disabled={locked || !selectedPerson}
-                      maxLength={1000}
-                      onChange={onTestMessage}
-                      placeholder="例如：周末一起去爬山吗？"
-                    />
-                  </Field>
-                  <Field label="待改写回复" icon={<Sparkles size={14} />}>
-                    <textarea
-                      rows={2}
-                      value={testReply}
-                      disabled={locked || !selectedPerson}
-                      maxLength={1000}
-                      onChange={onTestReply}
-                      placeholder="例如：好的，我周六有空。"
-                    />
-                  </Field>
-                </div>
-                <div className="pp-test-actions">
-                  {dirty && <span className="pp-hint">左侧有未保存修改，测试使用已保存的配置</span>}
+            ) : personaError ? (
+              <div className="pp-status is-bad">
+                <span className="pp-status-tag">失败</span>
+                <strong>人格库读取失败</strong>
+                <em title={personaError}>{personaError}</em>
+              </div>
+            ) : personaLoading && !personas ? (
+              <div className="pp-status is-loading">
+                <span className="pp-status-tag">加载中</span>
+                <strong>正在读取当前群 Top10 人格库</strong>
+              </div>
+            ) : (
+              <div className={`pp-status ${personaEnabled ? 'is-on' : ''}`}>
+                <span className="pp-status-tag">{personaEnabled ? '已开启改写' : '未开启改写'}</span>
+                <strong>
+                  {chatName} ·{' '}
+                  {enabledKey
+                    ? `当前人格 ${top10.find((p) => p.person_key === enabledKey)?.display_name || enabledKey}`
+                    : '未选择人格'}
+                </strong>
+                {enabledKey && !top10.some((p) => p.person_key === enabledKey) ? (
                   <button
                     type="button"
-                    className="btn pp-btn-ghost"
-                    onClick={() => void handleEvidence()}
-                    disabled={!selectedPerson || actionsLocked || running}
+                    className="btn pp-btn-danger"
+                    onClick={() => void selectForChat('')}
+                    disabled={actionsLocked}
                   >
-                    {spin(busy === 'evidence', Search)}
-                    {busy === 'evidence' ? '检索中' : '检索原话'}
+                    取消本群选择
                   </button>
-                  <button
-                    type="button"
-                    className="btn pp-btn-primary"
-                    onClick={() => void handleRewrite()}
-                    disabled={!selectedCard || actionsLocked || running || !testReply.trim()}
-                  >
-                    {spin(busy === 'rewrite', Wand2)}
-                    {busy === 'rewrite' ? '改写中' : '测试贴脸改写'}
-                  </button>
-                </div>
-                {output && (
-                  <div className="pp-output" aria-live="polite">
-                    <OutputView output={output} onCopy={handleCopy} />
-                  </div>
+                ) : (
+                  <em>Top10 {fmt(top10.length)}</em>
                 )}
               </div>
-            </>
-          )}
-        </section>
+            )}
+
+            {chat && !personaError && !booting && (
+              <>
+                <div className="pp-split">
+                  <div className="pp-list" role="list">
+                    {personaLoading && !personas ? (
+                      Array.from({ length: 4 }, (_, i) => <div key={i} className="pp-person-skel" />)
+                    ) : top10.length === 0 ? (
+                      <div className="pp-empty">
+                        <Users size={22} />
+                        <p>当前群还没有可用 Top10 成员。</p>
+                        <span>请先同步本群的历史消息。</span>
+                      </div>
+                    ) : (
+                      top10.map((person) => {
+                        const active = person.person_key === selectedKey
+                        const enabled = person.person_key === enabledKey
+                        const weak = person.sample_status !== undefined && person.sample_status !== 'ok'
+                        const name = person.display_name || person.person_key
+                        return (
+                          <button
+                            key={person.person_key}
+                            type="button"
+                            role="listitem"
+                            aria-pressed={active}
+                            className={`pp-person${active ? ' is-active' : ''}${enabled ? ' is-enabled' : ''}${weak ? ' is-weak' : ''}`}
+                            disabled={locked || !!personaLoading}
+                            onClick={() => {
+                              setSelectedKey(person.person_key)
+                              setOutput(null)
+                            }}
+                          >
+                            <span className="pp-rank">#{person.rank ?? '-'}</span>
+                            <Avatar key={person.avatar_url ?? 'none'} name={name} url={person.avatar_url} />
+                            <span className="pp-person-info">
+                              <strong>{name}</strong>
+                              <em>
+                                <span className={`pp-lv pp-lv-${levelClass(person.level)}`}>
+                                  {person.level || 'D'}
+                                </span>
+                                {fmt(person.text_message_count || person.message_count || 0)} 样本
+                              </em>
+                            </span>
+                            <span className={`pp-score${person.has_card ? '' : ' is-none'}`}>
+                              {person.has_card ? `${fmt(person.quality_score?.total ?? 0)}分` : '未构建'}
+                            </span>
+                            {enabled && (
+                              <span className="pp-enabled-mark" title="当前人格">
+                                <CheckCircle2 size={13} />
+                              </span>
+                            )}
+                          </button>
+                        )
+                      })
+                    )}
+                  </div>
+
+                  <div className="pp-detail">
+                    {selectedPerson ? (
+                      <>
+                        <div className="pp-detail-head">
+                          <Avatar
+                            key={selectedPerson.avatar_url ?? 'none'}
+                            name={selectedPerson.display_name || selectedPerson.person_key}
+                            url={selectedPerson.avatar_url}
+                            size="lg"
+                          />
+                          <div className="pp-detail-title">
+                            <strong>{selectedPerson.display_name || selectedPerson.person_key}</strong>
+                            <span className="pp-detail-meta">
+                              <span className={`pp-lv pp-lv-${levelClass(selectedPerson.level)}`}>
+                                {selectedPerson.level || 'D'}
+                              </span>
+                              #{selectedPerson.rank ?? '-'} ·{' '}
+                              {fmt(selectedPerson.text_message_count || selectedPerson.message_count || 0)}{' '}
+                              样本
+                              {selectedPerson.sample_status && selectedPerson.sample_status !== 'ok' && (
+                                <span className="pp-tag-warn">样本不足</span>
+                              )}
+                              {selectedPerson.person_key === enabledKey && personaEnabled && (
+                                <span className="pp-tag-on">使用中</span>
+                              )}
+                            </span>
+                          </div>
+                          {selectedPerson.has_card && (
+                            <div className="pp-total" title="质量总分">
+                              <strong>{fmt(selectedPerson.quality_score?.total ?? 0)}</strong>
+                              <span>质量分</span>
+                            </div>
+                          )}
+                        </div>
+
+                        {qualityEntries.length > 0 && (
+                          <div className="pp-quality">
+                            {qualityEntries.map(([k, v]) => (
+                              <div key={k} className="pp-q-row">
+                                <span>{QUALITY_LABELS[k] ?? k}</span>
+                                <div className="pp-q-track">
+                                  <span
+                                    style={{ width: `${clampPct((Number(v) * 100) / QUALITY_MAX[k])}%` }}
+                                  />
+                                </div>
+                                <em>
+                                  {fmt(v)}/{QUALITY_MAX[k]}
+                                </em>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        <div className="pp-detail-actions">
+                          {selectedPerson.person_key === enabledKey ? (
+                            <button
+                              type="button"
+                              className="btn pp-btn-danger"
+                              onClick={() => void selectForChat('')}
+                              disabled={actionsLocked || running}
+                            >
+                              {spin(busy === 'disable', PowerOff)}
+                              取消本群选择
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn pp-btn-primary"
+                              onClick={() => void selectForChat(selectedKey)}
+                              disabled={actionsLocked || running || !selectedCard}
+                              title={selectedCard ? undefined : '请先构建人格卡'}
+                            >
+                              {spin(busy === 'select', Power)}
+                              设为本群人格
+                            </button>
+                          )}
+                        </div>
+
+                        {selectedCard ? (
+                          <CardView card={selectedCard} />
+                        ) : (
+                          <div className="pp-empty-mini">该成员尚未生成人格卡，请先批量构建。</div>
+                        )}
+                      </>
+                    ) : (
+                      <div className="pp-empty">
+                        <UserRound size={22} />
+                        <p>选择成员查看人格卡</p>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="pp-test">
+                  <div className="pp-subhead">
+                    <Wand2 size={14} />
+                    <span>贴脸改写测试</span>
+                    <em className="pp-muted-badge">改写会调用模型，不会发送微信消息</em>
+                  </div>
+                  <div className="pp-test-grid">
+                    <Field label="对方消息（可选）" icon={<MessageSquareQuote size={14} />}>
+                      <textarea
+                        rows={2}
+                        value={testMessage}
+                        disabled={locked || !selectedPerson}
+                        maxLength={1000}
+                        onChange={onTestMessage}
+                        placeholder="例如：周末一起去爬山吗？"
+                      />
+                    </Field>
+                    <Field label="待改写回复" icon={<Sparkles size={14} />}>
+                      <textarea
+                        rows={2}
+                        value={testReply}
+                        disabled={locked || !selectedPerson}
+                        maxLength={1000}
+                        onChange={onTestReply}
+                        placeholder="例如：好的，我周六有空。"
+                      />
+                    </Field>
+                  </div>
+                  <div className="pp-test-actions">
+                    {dirty && <span className="pp-hint">全局偏好有未保存修改，测试使用已保存的配置</span>}
+                    <button
+                      type="button"
+                      className="btn pp-btn-ghost"
+                      onClick={() => void handleEvidence()}
+                      disabled={!selectedPerson || actionsLocked || running}
+                    >
+                      {spin(busy === 'evidence', Search)}
+                      {busy === 'evidence' ? '检索中' : '检索原话'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn pp-btn-primary"
+                      onClick={() => void handleRewrite()}
+                      disabled={!selectedCard || actionsLocked || running || !testReply.trim()}
+                    >
+                      {spin(busy === 'rewrite', Wand2)}
+                      {busy === 'rewrite' ? '改写中' : '测试贴脸改写'}
+                    </button>
+                  </div>
+                  {output && (
+                    <div className="pp-output" aria-live="polite">
+                      <OutputView output={output} onCopy={handleCopy} />
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+          </section>
+        )}
       </div>
     </div>
   )

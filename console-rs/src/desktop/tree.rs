@@ -9,6 +9,8 @@ use serde_json::{json, Value};
 
 #[path = "actions/controls.rs"]
 mod action_controls;
+#[path = "roster_controls.rs"]
+mod roster_controls;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Rect {
@@ -202,6 +204,8 @@ fn group_title(n: &Value) -> Option<(&str, u32)> {
 
 #[derive(Default)]
 struct Controls<'a> {
+    info: Vec<&'a Value>,
+    roster: Vec<&'a Value>,
     sessions: Vec<&'a Value>,
     transcripts: Vec<&'a Value>,
     editors: Vec<&'a Value>,
@@ -220,6 +224,7 @@ impl<'a> Controls<'a> {
         match role(n) {
             "list" | "list box" | "tree" | "tree table" | "table" => {
                 match name(n) {
+                    "聊天成员" | "Chat Members" => self.roster.push(n),
                     "会话" | "会话列表" | "聊天列表" | "Chats" | "Conversations" => {
                         self.sessions.push(n)
                     }
@@ -233,6 +238,7 @@ impl<'a> Controls<'a> {
             | "menu item" | "log" | "document web" | "document text" => return,
             "button" | "push button" | "toggle button" | "image" => {
                 match name(n) {
+                    "聊天信息" | "Chat Info" if role(n) != "image" => self.info.push(n),
                     "二维码" | "登录" | "重新登录" | "进入微信" | "扫码登录" | "Log in"
                     | "Log In" | "QR Code" => self.login = true,
                     "发送" | "Send" if role(n) != "image" => self.send.push(n),

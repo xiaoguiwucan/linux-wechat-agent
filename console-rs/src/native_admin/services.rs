@@ -134,7 +134,9 @@ pub(crate) async fn image_clipboard(file: &str, mime: &str) -> R<()> {
     Ok(())
 }
 pub(crate) async fn popup(query: &Value) -> R<Value> {
-    if !matches!(text(query, "kind"), "search" | "mention") || query.to_string().len() > 4096 {
+    if !matches!(text(query, "kind"), "search" | "mention" | "chat-info")
+        || query.to_string().len() > 4096
+    {
         return Err("无效的弹窗定位请求".into());
     }
     let uid = desktop_uid()?;

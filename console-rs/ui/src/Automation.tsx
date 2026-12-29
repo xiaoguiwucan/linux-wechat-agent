@@ -1,6 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import {
   Activity,
+  AtSign,
+  ChevronRight,
+  History as HistoryIcon,
+  MessagesSquare,
   ArrowUpRight,
   Bot,
   Check,
@@ -24,6 +28,7 @@ import { api, timeLabel } from './api'
 import type { Live, Notify } from './api'
 import { activity, lengths, GroupPolicy, overrideError, overrides, type Overrides } from './AutomationPolicy'
 import './automation.css'
+import './automation-desk.css'
 import {
   SessionPanel,
   SessionPath,
@@ -207,7 +212,7 @@ function PolicyDetails({
   return (
     <section className="au-policy" aria-label="目标群策略">
       <div className="au-head">
-        <h3>当前生效策略</h3>
+        <h3>已保存的参数</h3>
       </div>
       {!chat ? (
         <p className="au-mode-hint">选择目标群后，查看这个群使用的人格、评分门槛和回复频率。</p>
@@ -501,8 +506,9 @@ function LastDecision({
           <div className="au-verdict" data-reply={reply}>
             <strong>{reply ? '建议回复' : '跳过'}</strong>
             <span>
-              {decision.mode_label} · {decision.score == null ? '未评分' : '得分 ' + decision.score} / 门槛{' '}
-              {decision.threshold ?? '—'}
+              {decision.mode_label && decision.mode_label + ' · '}
+              {decision.score == null ? '未评分' : '得分 ' + decision.score}
+              {decision.threshold != null && ' / 门槛 ' + decision.threshold}
             </span>
           </div>
           <p>{reasons[decision.reason] || decision.reason || (reply ? '满足接话条件' : '未满足接话条件')}</p>
@@ -715,209 +721,234 @@ function Simulator({ rule, blocked }: { rule: Rule; blocked: boolean }) {
   }
   return (
     <section className="panel au-card au-sim">
-      <div className="au-head">
-        <h3 id="au-scenarios" tabIndex={-1}>
-          <Play size={16} />
-          接话模拟
-        </h3>
-        <small>不会发到微信</small>
-      </div>
-      <p>试用当前编辑的群策略。示例只填入内容，点击「模拟判定」后才开始判断。</p>
-      <div className="as-scenarios" role="group" aria-label="填入模拟场景">
-        {scenes.map((name) => (
-          <button
-            type="button"
-            key={name}
-            aria-pressed={scene === name}
-            disabled={
-              busy ||
-              ((name === '明确 @ 我' || name === '先 @ 后提问') && !rule.self_name) ||
-              ((name === '分条追问' || name === '先 @ 后提问' || name === '补充任务条件') && !canMerge)
-            }
-            onClick={() => choose(name)}
-          >
-            {name}
-          </button>
-        ))}
-      </div>
-      {!rule.self_name && <small>填写本群昵称后可模拟明确 @ 本人。</small>}
-      {!canMerge && <small>开启「连发合并」后可模拟多条消息。</small>}
-      {(scene === '含蓄追问' || scene === '补充任务条件') &&
-        (!rule.policy?.followup_seconds || rule.policy.session_enabled === false) && (
-          <small>当前未启用会话衔接。开启连续对话和「记住同一人的对话」后可对比效果。</small>
-        )}
-      {scene === '含蓄追问' && (
-        <small>要让模型判断含蓄追问，需启用本群语义判断、含蓄追问开关，并在下方勾选允许本次调用模型。</small>
-      )}
-      {original && (
-        <div className="as-restore">
-          <span role="status">已填入「{scene}」</span>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => {
-              setSample(original)
-              setOriginal(undefined)
-              setScene(undefined)
-            }}
-          >
-            恢复原输入
-          </button>
+      <div className="ad-sim-input">
+        <div className="au-head">
+          <h3 id="au-scenarios" tabIndex={-1}>
+            <Play size={16} />
+            接话模拟
+          </h3>
+          <small>不会发到微信</small>
         </div>
-      )}
-      <label>
-        模拟发言人
-        <input className="input" value={sender} onChange={(e) => setSender(e.target.value)} />
-      </label>
-      <label>
-        模拟消息
-        <textarea
-          className="input"
-          aria-label="模拟消息"
-          rows={3}
-          placeholder={multi ? '一行一条，按收到的先后顺序填写' : '例如，今天谁负责交接？'}
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-        />
-      </label>
-      <label className="au-check">
-        <input
-          type="checkbox"
-          checked={multi}
-          disabled={!canMerge && !multi}
-          onChange={(e) => setMulti(e.target.checked)}
-        />
-        按行模拟连发
-      </label>
-      {multi && <small>按顺序填写，最多 {maxParts} 条。假定同一人在合并窗口内发来，合计最多 2000 字。</small>}
-      <div className="as-test-timing">
-        <label>
-          距同类回复（秒）
-          <input
-            type="number"
-            className="input"
-            min={0}
-            max={86400}
-            value={elapsed}
-            placeholder="不核对间隔"
-            onChange={(e) => setElapsed(e.target.value)}
-          />
-        </label>
-        <label>
-          近一分钟消息数
-          <input
-            type="number"
-            className="input"
-            min={0}
-            max={1000}
-            value={volume}
-            placeholder="含本轮，选填"
-            onChange={(e) => setVolume(e.target.value)}
-          />
-        </label>
-      </div>
-      <small>用于比较冷却时长。主动接话和被动回复各自计时，留空可跳过间隔检查。</small>
-      <label className="au-check">
-        <input
-          type="checkbox"
-          checked={recent}
-          onChange={(e) => {
-            setRecent(e.target.checked)
-            if (e.target.checked) setCustom(false)
-          }}
-        />
-        带入本群最近对话，模拟连续追问
-      </label>
-      <label className="au-check">
-        <input
-          type="checkbox"
-          checked={custom}
-          onChange={(e) => {
-            setCustom(e.target.checked)
-            if (e.target.checked) setRecent(false)
-          }}
-        />
-        自定义上轮对话
-      </label>
-      {custom && (
-        <div className="au-context">
-          <label>
-            上轮发言人
-            <input
-              className="input"
-              placeholder="留空表示同一人"
-              value={beforeSender}
-              onChange={(e) => setBeforeSender(e.target.value)}
-            />
-          </label>
-          <label>
-            上轮消息
-            <textarea
-              className="input"
-              aria-label="上轮消息"
-              rows={2}
-              value={before}
-              onChange={(e) => setBefore(e.target.value)}
-            />
-          </label>
-          <label>
-            助手上次回复
-            <textarea
-              className="input"
-              aria-label="助手上次回复"
-              rows={2}
-              value={answer}
-              onChange={(e) => setAnswer(e.target.value)}
-            />
-          </label>
-          <label>
-            距上次回复（秒）
-            <input
-              className="input"
-              type="number"
-              min={0}
-              max={86400}
-              step={1}
-              value={age}
-              onChange={(e) => setAge(e.target.value)}
-            />
-          </label>
+        <p>试用当前编辑的群策略。示例只填入内容，点击「模拟判定」后才开始判断。</p>
+        <div className="as-scenarios" role="group" aria-label="填入模拟场景">
+          {scenes.map((name) => (
+            <button
+              type="button"
+              key={name}
+              aria-pressed={scene === name}
+              disabled={
+                busy ||
+                ((name === '明确 @ 我' || name === '先 @ 后提问') && !rule.self_name) ||
+                ((name === '分条追问' || name === '先 @ 后提问' || name === '补充任务条件') && !canMerge)
+              }
+              onClick={() => choose(name)}
+            >
+              {name}
+            </button>
+          ))}
+        </div>
+        {!rule.self_name && <small>填写本群昵称后可模拟明确 @ 本人。</small>}
+        {!canMerge && <small>开启「连发合并」后可模拟多条消息。</small>}
+        {(scene === '含蓄追问' || scene === '补充任务条件') &&
+          (!rule.policy?.followup_seconds || rule.policy.session_enabled === false) && (
+            <small>当前未启用会话衔接。开启连续对话和「记住同一人的对话」后可对比效果。</small>
+          )}
+        {scene === '含蓄追问' && (
           <small>
-            可输入「那用宏行吗？」或「老张，合同弄好了吗？」比较判定。上轮问答采用同一时间，每条最多 500
-            字，时间可设为 0 至 86400 秒。
+            要让模型判断含蓄追问，需启用本群语义判断、含蓄追问开关，并在下方勾选允许本次调用模型。
           </small>
-        </div>
-      )}
-      <label className="au-check">
-        <input type="checkbox" checked={semantic} onChange={(e) => setSemantic(e.target.checked)} />
-        允许本次调用模型做语义判断
-      </label>
-      {semantic && <small>本群开启语义判断后，模拟消息和选用的上下文可能交给当前模型。</small>}
-      <label className="au-check">
-        <input type="checkbox" checked={preview} onChange={(e) => setPreview(e.target.checked)} />
-        建议回复时调用当前模型预览措辞
-      </label>
-      {preview && <small>按本群人格、选用的对话和可用记忆生成示例。模拟不操作微信，也不消耗接话额度。</small>}
-      {multiIssue || timeIssue ? (
-        <p className="au-warning" role="alert">
-          {multiIssue || timeIssue}
-        </p>
-      ) : (
-        input.text &&
-        invalid &&
-        input.chat && <small>请检查对话内容和时间。发言人最多 128 字，模拟消息最多 2000 字。</small>
-      )}
-      <button type="button" className="btn" disabled={busy || blocked || invalid} onClick={run}>
-        {busy ? '判定中…' : '模拟判定'}
-      </button>
-      {result?.key === key &&
-        (result.error ? (
+        )}
+        {original && (
+          <div className="as-restore">
+            <span role="status">已填入「{scene}」</span>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                setSample(original)
+                setOriginal(undefined)
+                setScene(undefined)
+              }}
+            >
+              恢复原输入
+            </button>
+          </div>
+        )}
+        <label>
+          模拟发言人
+          <input className="input" value={sender} onChange={(e) => setSender(e.target.value)} />
+        </label>
+        <label>
+          模拟消息
+          <textarea
+            className="input"
+            aria-label="模拟消息"
+            rows={3}
+            placeholder={multi ? '一行一条，按收到的先后顺序填写' : '例如，今天谁负责交接？'}
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+          />
+        </label>
+        <label className="au-check">
+          <input
+            type="checkbox"
+            checked={multi}
+            disabled={!canMerge && !multi}
+            onChange={(e) => setMulti(e.target.checked)}
+          />
+          按行模拟连发
+        </label>
+        {multi && (
+          <small>按顺序填写，最多 {maxParts} 条。假定同一人在合并窗口内发来，合计最多 2000 字。</small>
+        )}
+        <details className="ad-options" open={!!elapsed || !!volume}>
+          <summary>模拟回复间隔与群活跃度</summary>
+          <div className="as-test-timing">
+            <label>
+              距同类回复（秒）
+              <input
+                type="number"
+                className="input"
+                min={0}
+                max={86400}
+                value={elapsed}
+                placeholder="不核对间隔"
+                onChange={(e) => setElapsed(e.target.value)}
+              />
+            </label>
+            <label>
+              近一分钟消息数
+              <input
+                type="number"
+                className="input"
+                min={0}
+                max={1000}
+                value={volume}
+                placeholder="含本轮，选填"
+                onChange={(e) => setVolume(e.target.value)}
+              />
+            </label>
+          </div>
+          <small>主动接话和被动回复各自计时，留空可跳过间隔检查。</small>
+        </details>
+        <label className="au-check">
+          <input
+            type="checkbox"
+            checked={recent}
+            onChange={(e) => {
+              setRecent(e.target.checked)
+              if (e.target.checked) setCustom(false)
+            }}
+          />
+          带入本群最近对话，模拟连续追问
+        </label>
+        <label className="au-check">
+          <input
+            type="checkbox"
+            checked={custom}
+            onChange={(e) => {
+              setCustom(e.target.checked)
+              if (e.target.checked) setRecent(false)
+            }}
+          />
+          自定义上轮对话
+        </label>
+        {custom && (
+          <details className="ad-options" key={scene || 'manual'} open={!scene}>
+            <summary>上轮问答{age && ' · ' + age + ' 秒前'}</summary>
+            <div className="au-context">
+              <label>
+                上轮发言人
+                <input
+                  className="input"
+                  placeholder="留空表示同一人"
+                  value={beforeSender}
+                  onChange={(e) => setBeforeSender(e.target.value)}
+                />
+              </label>
+              <label>
+                上轮消息
+                <textarea
+                  className="input"
+                  aria-label="上轮消息"
+                  rows={2}
+                  value={before}
+                  onChange={(e) => setBefore(e.target.value)}
+                />
+              </label>
+              <label>
+                助手上次回复
+                <textarea
+                  className="input"
+                  aria-label="助手上次回复"
+                  rows={2}
+                  value={answer}
+                  onChange={(e) => setAnswer(e.target.value)}
+                />
+              </label>
+              <label>
+                距上次回复（秒）
+                <input
+                  className="input"
+                  type="number"
+                  min={0}
+                  max={86400}
+                  step={1}
+                  value={age}
+                  onChange={(e) => setAge(e.target.value)}
+                />
+              </label>
+              <small>
+                可输入「那用宏行吗？」或「老张，合同弄好了吗？」比较判定。上轮问答采用同一时间，每条最多 500
+                字，时间可设为 0 至 86400 秒。
+              </small>
+            </div>
+          </details>
+        )}
+        <label className="au-check">
+          <input type="checkbox" checked={semantic} onChange={(e) => setSemantic(e.target.checked)} />
+          允许本次调用模型做语义判断
+        </label>
+        {semantic && <small>本群开启语义判断后，模拟消息和选用的上下文可能交给当前模型。</small>}
+        <label className="au-check">
+          <input type="checkbox" checked={preview} onChange={(e) => setPreview(e.target.checked)} />
+          建议回复时调用当前模型预览措辞
+        </label>
+        {preview && (
+          <small>按本群人格、选用的对话和可用记忆生成示例。模拟不操作微信，也不消耗接话额度。</small>
+        )}
+        {multiIssue || timeIssue ? (
           <p className="au-warning" role="alert">
-            {result.error}
+            {multiIssue || timeIssue}
           </p>
         ) : (
-          <LastDecision decision={result.decision} chat={rule.chat} simulation />
-        ))}
+          input.text &&
+          invalid &&
+          input.chat && <small>请检查对话内容和时间。发言人最多 128 字，模拟消息最多 2000 字。</small>
+        )}
+        <button type="button" className="btn primary" disabled={busy || blocked || invalid} onClick={run}>
+          {busy ? '判定中…' : '模拟判定'}
+        </button>
+      </div>
+      <div className="ad-sim-result" aria-live="polite">
+        {result?.key === key ? (
+          result.error ? (
+            <p className="au-warning" role="alert">
+              {result.error}
+            </p>
+          ) : (
+            <LastDecision decision={result.decision} chat={rule.chat} simulation />
+          )
+        ) : (
+          <div className="ad-sim-hint">
+            <Play size={21} />
+            <strong>{busy ? '正在判断…' : '模拟结果'}</strong>
+            <span>
+              {busy ? '模型响应可能需要一点时间。' : '填写示例或消息，点击「模拟判定」查看接话依据。'}
+            </span>
+          </div>
+        )}
+      </div>
     </section>
   )
 }
@@ -1000,10 +1031,56 @@ function Drafts({ chat, checked, notify }: { chat: string; checked: string; noti
   )
 }
 
+type DeskView = 'overview' | 'settings' | 'simulate' | 'records'
+const deskPages = [
+  ['overview', '概览', Activity],
+  ['settings', '群设置', SlidersHorizontal],
+  ['simulate', '接话模拟', Play],
+  ['records', '记录与草稿', HistoryIcon],
+] as const
+
+function deskTarget() {
+  const hash = window.location.hash
+  if (hash !== '#automation' && !hash.startsWith('#automation?')) return null
+  const query = new URLSearchParams(hash.slice('#automation'.length))
+  const view = deskPages.find(([id]) => id === query.get('view'))?.[0] ?? 'overview'
+  return { chat: query.get('chat') || '', view }
+}
+
+function syncDeskTarget(chat: string, view: DeskView) {
+  // Keep an existing link useful on reload without adding group names to the
+  // address of someone who simply opened the unfiltered automation page.
+  if (!window.location.hash.startsWith('#automation?')) return
+  const query = new URLSearchParams()
+  if (chat && deskTarget()?.chat) query.set('chat', chat)
+  if (view !== 'overview') query.set('view', view)
+  const hash = query.size ? '#automation?' + query.toString() : '#automation'
+  window.history.replaceState(window.history.state, '', hash)
+}
+
 export function Automation({ live, overview, onChange, notify }: Props) {
   const [index, setIndex] = useState<RuleList>()
   const [indexError, setIndexError] = useState('')
   const [selected, setSelected] = useState('')
+  const [view, setView] = useState<DeskView>('overview')
+  const [requested, setRequested] = useState(() =>
+    window.location.hash.startsWith('#automation?') ? deskTarget() : null,
+  )
+  const roster = useRef<HTMLDetailsElement>(null)
+  useEffect(() => {
+    const dismiss = (event: PointerEvent) => {
+      const list = roster.current
+      if (list?.open && !list.contains(event.target as Node)) list.open = false
+    }
+    document.addEventListener('pointerdown', dismiss)
+    return () => document.removeEventListener('pointerdown', dismiss)
+  }, [])
+  const workspace = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const onHash = () => setRequested(deskTarget())
+    window.addEventListener('hashchange', onHash)
+    return () => window.removeEventListener('hashchange', onHash)
+  }, [])
   const sequence = useRef(0)
   const removed = useRef('')
   const rules = index?.rules ?? []
@@ -1144,7 +1221,13 @@ export function Automation({ live, overview, onChange, notify }: Props) {
     setConfirmation('')
   }
   function selectRule(rule: Rule, force = false) {
-    if (!force && dirty && !window.confirm('切换群聊会放弃当前未保存的修改，继续吗？')) return
+    if (!force && dirty && !window.confirm('切换群聊会放弃当前未保存的修改，继续吗？')) {
+      syncDeskTarget(saved.chat, view)
+      return false
+    }
+    if (!requested)
+      syncDeskTarget(rule.chat, rule.strategy === 'simple' && view !== 'records' ? 'overview' : view)
+    if (roster.current) roster.current.open = false
     dialog.current?.close()
     setSelected(rule.chat)
     last.current = rule
@@ -1155,6 +1238,53 @@ export function Automation({ live, overview, onChange, notify }: Props) {
     setConflict(false)
     setError('')
     setConfirmation('')
+    return true
+  }
+
+  // A link selects an existing rule only. It cannot add a group, move the
+  // WeChat desktop, change a mode, or bypass the unsaved-edit prompt.
+  useEffect(() => {
+    if (!requested || !index || pending || indexError) return
+    setRequested(null)
+    if (roster.current) roster.current.open = false
+    const match = requested.chat ? index.rules.find((r) => r.chat === requested.chat) : undefined
+    if (requested.chat && !match) {
+      notify('没有找到这个群的已保存规则，请从群列表中选择。', true)
+      syncDeskTarget(saved.chat, view)
+      return
+    }
+    if (match && match.chat !== edit.chat && !selectRule(match)) return
+    const rule = match && match.chat !== edit.chat ? match : !dirty ? remote : edit
+    if (requested.view === 'simulate' && rule.strategy !== 'persona') {
+      notify('接话模拟需要先选择「人格与评分」。')
+      setView('overview')
+      syncDeskTarget(rule.chat, 'overview')
+    } else setView(requested.view)
+  }, [requested, index, pending, indexError])
+
+  function moveTo(next: DeskView, id?: string) {
+    setView(next)
+    syncDeskTarget(edit.chat, next)
+    if (!id) {
+      // A sticky toolbar may be several screens below the start of a long
+      // editor. Show the first controls of the newly selected pane.
+      const header = workspace.current?.querySelector('.au-desk')
+      if (header && header.getBoundingClientRect().bottom < 68) {
+        window.requestAnimationFrame(() =>
+          workspace.current?.querySelector('.ad-tools')?.scrollIntoView({ block: 'start' }),
+        )
+      }
+      return
+    }
+    window.requestAnimationFrame(() => {
+      const node = workspace.current?.querySelector<HTMLElement>('#' + id)
+      if (!node) return
+      const details = node.closest('details')
+      if (details) details.open = true
+      const target = node instanceof HTMLDetailsElement ? node.querySelector('summary') : node
+      target?.focus({ preventScroll: true })
+      target?.scrollIntoView({ block: 'start' })
+    })
   }
   function useCurrent() {
     if (!live || groupError) return
@@ -1252,17 +1382,147 @@ export function Automation({ live, overview, onChange, notify }: Props) {
 
   const running = saved.mode !== 'off'
   const status = running ? (same(saved, remote) && monitor?.status) || '等待核对当前群' : '接话已关闭'
+  const page = persona || view === 'records' ? view : 'overview'
+  const attention =
+    error ||
+    (blocking && !indexError && (dirty || conflict) && blocking) ||
+    (persona && edit.chat && (policyError || (policy && policyBlock(policy)))) ||
+    ''
+  const menu = deskPages.filter(([id]) => persona || id === 'overview' || id === 'records')
+  const links = [
+    {
+      name: '@ 本人',
+      detail: saved.self_name ? '@' + saved.self_name : '设置群昵称',
+      icon: AtSign,
+      target: 'au-self-name',
+    },
+    {
+      name: '接话条件',
+      detail: !policy
+        ? '查看设置'
+        : acceptsOrdinary(policy)
+          ? (policy.mode_label || policy.mode) + ' · ' + policy.threshold + ' 分'
+          : '仅被提及时',
+      icon: Bot,
+      target: 'au-criteria',
+    },
+    {
+      name: '连续对话',
+      detail: policy?.followup_seconds
+        ? policy.followup_seconds + ' 秒'
+        : policy
+          ? '连续对话已关'
+          : '查看设置',
+      icon: MessagesSquare,
+      target: 'au-followup',
+    },
+    {
+      name: '回复频率',
+      detail: policy
+        ? '主动 ' + (policy.hourly_limit ? policy.hourly_limit + ' 次/小时' : '每小时不限')
+        : '查看设置',
+      icon: Clock3,
+      target: 'au-frequency',
+    },
+  ]
+
   return (
-    <div className="au-root">
-      <section className="panel au-card au-list" aria-label="群接话列表">
-        <div className="au-head">
-          <h3>
-            <UsersRound size={18} />
-            管理群聊{' '}
-            <small>
-              {activeCount} / {rules.length} 已启用
-            </small>
-          </h3>
+    <div className="au-root" ref={workspace}>
+      <section className="panel au-card au-list au-desk" aria-label="群接话列表">
+        <div className="ad-pick">
+          <div className="ad-group">
+            <UsersRound size={18} aria-hidden="true" />
+            {rules.length ? (
+              <select
+                className="input"
+                aria-label="选择受管群"
+                disabled={!!pending}
+                value={edit.chat}
+                onChange={(e) => {
+                  const next = rules.find((r) => r.chat === e.currentTarget.value)
+                  if (next && next.chat !== edit.chat) selectRule(next)
+                }}
+              >
+                {isNew && <option value={edit.chat}>新群 · {edit.chat}</option>}
+                {rules.map((rule) => (
+                  <option value={rule.chat} key={rule.chat}>
+                    {rule.chat}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <strong>{edit.chat || '选择要接话的群'}</strong>
+            )}
+          </div>
+          <details
+            ref={roster}
+            className="ad-list"
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.currentTarget.open = false
+                e.currentTarget.querySelector('summary')?.focus()
+              }
+            }}
+            onBlur={(e) => {
+              if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) e.currentTarget.open = false
+            }}
+          >
+            <summary aria-label="查看全部群状态">
+              <span>
+                {activeCount} / {rules.length} 已启用
+              </span>
+            </summary>
+            <div className="ad-list-pop">
+              <strong>管理群聊</strong>
+              <p>
+                请保留微信会话列表里的受管群。收到新消息后，工作台会切群核对。手动操作、草稿或弹窗可能暂停处理。
+              </p>
+              <div className="au-roster">
+                {rules.map((r) => (
+                  <button
+                    key={r.chat}
+                    type="button"
+                    aria-pressed={r.chat === edit.chat}
+                    aria-label={'管理 ' + r.chat}
+                    disabled={!!pending}
+                    onClick={() => {
+                      if (r.chat !== edit.chat) selectRule(r)
+                      else if (roster.current) roster.current.open = false
+                    }}
+                  >
+                    <strong>{r.chat}</strong>
+                    <small data-mode={r.mode}>
+                      {modes.find((m) => m.id === r.mode)?.label} ·{' '}
+                      {r.strategy === 'persona' ? '人格与评分' : '简单规则'}
+                    </small>
+                    {r.mode !== 'off' && index?.monitors[r.chat]?.status && (
+                      <small>{index.monitors[r.chat].status}</small>
+                    )}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </details>
+          <div className="ad-target">
+            {targetReady ? (
+              <span className="ad-ok">
+                <Check size={14} />
+                微信已核对
+              </span>
+            ) : (
+              <>
+                <small>{groupError || '当前微信 · ' + live?.active}</small>
+                <button
+                  className="btn"
+                  type="button"
+                  disabled={!!pending || !known || !!groupError || !live}
+                  onClick={useCurrent}
+                >
+                  使用当前群
+                </button>
+              </>
+            )}
+          </div>
           <button
             className="btn au-stop"
             type="button"
@@ -1273,34 +1533,6 @@ export function Automation({ live, overview, onChange, notify }: Props) {
             {pending === 'all' ? '正在停止…' : '全部停止'}
           </button>
         </div>
-        <p>
-          请让受管群留在微信会话列表中。其他群出现新消息时，工作台会切换到该群核对，遇到手动操作、草稿或弹窗时暂停。
-        </p>
-        {!!rules.length && (
-          <div className="au-roster">
-            {rules.map((r) => (
-              <button
-                key={r.chat}
-                type="button"
-                aria-pressed={r.chat === edit.chat}
-                aria-label={'管理 ' + r.chat}
-                disabled={!!pending}
-                onClick={() => {
-                  if (r.chat !== edit.chat) selectRule(r)
-                }}
-              >
-                <strong>{r.chat}</strong>
-                <small data-mode={r.mode}>
-                  {modes.find((m) => m.id === r.mode)?.label} ·{' '}
-                  {r.strategy === 'persona' ? '人格与评分' : '简单规则'}
-                </small>
-                {r.mode !== 'off' && index?.monitors[r.chat]?.status && (
-                  <small>{index.monitors[r.chat].status}</small>
-                )}
-              </button>
-            ))}
-          </div>
-        )}
         {indexError && (
           <p role="alert" className="au-warning">
             {indexError}
@@ -1309,111 +1541,200 @@ export function Automation({ live, overview, onChange, notify }: Props) {
             </button>
           </p>
         )}
-      </section>
-      <section className="panel au-status" aria-label="接话状态">
-        <div className={'au-pulse' + (running ? ' is-live' : '')}>
-          <Activity size={21} />
-        </div>
-        <div className="au-state" role="status">
-          <strong>{known ? status : '正在核对接话状态'}</strong>
-          <span>
-            {running && (
-              <>
-                {saved.mode === 'auto' ? '自动发送' : '仅生成草稿'} · {saved.chat} ·{' '}
-                {saved.strategy === 'persona' ? '人格与评分' : saved.trigger === '' ? '无需触发词' : '触发词'}
-                {monitor?.checked && ' · 上次检查 ' + timeLabel(monitor.checked)}
-              </>
-            )}
-            {!running && (edit.chat || '在微信中打开要管理的群聊')}
-          </span>
-        </div>
-        <button
-          className="btn au-stop"
-          type="button"
-          disabled={!!pending || !running}
-          onClick={() => save(true)}
-        >
-          <OctagonPause size={16} />
-          {pending === 'stop' ? '正在停止…' : '立即停止'}
-        </button>
-      </section>
 
-      {persona && (
-        <SessionPanel
-          key={edit.chat}
-          feed={feed}
-          describe={(d) => reasons[d.reason] || d.reason || '未记录判定原因'}
-        />
-      )}
-      <div className="au-grid">
-        <section className="panel au-card au-editor">
-          <div className="au-head">
-            <h3>{isNew ? '新群规则' : '接话规则'}</h3>
-            {saved.chat && !isNew && !running && (
+        <section className="au-status" aria-label="接话状态">
+          <div className={'au-pulse' + (running ? ' is-live' : '')}>
+            <Activity size={21} />
+          </div>
+          <div className="au-state" role="status">
+            <strong>{known ? status : '正在核对接话状态'}</strong>
+            <span>
+              {running && (
+                <>
+                  {saved.mode === 'auto' ? '自动发送' : '仅生成草稿'} · {saved.chat} ·{' '}
+                  {saved.strategy === 'persona'
+                    ? '人格与评分'
+                    : saved.trigger === ''
+                      ? '无需触发词'
+                      : '触发词'}
+                  {monitor?.checked && ' · 上次检查 ' + timeLabel(monitor.checked)}
+                </>
+              )}
+              {!running && (edit.chat || '在微信中打开要管理的群聊')}
+            </span>
+          </div>
+          <button
+            className="btn au-stop"
+            type="button"
+            disabled={!!pending || !running}
+            onClick={() => save(true)}
+          >
+            <OctagonPause size={16} />
+            {pending === 'stop' ? '正在停止…' : '立即停止'}
+          </button>
+        </section>
+
+        <fieldset className="ad-controls" disabled={!!pending || !known}>
+          <div className="au-modes" role="group" aria-label="选择接话模式">
+            {modes.map(({ id, label, icon: Icon }) => (
               <button
+                key={id}
+                aria-pressed={edit.mode === id}
                 type="button"
-                className="au-remove"
-                disabled={!!pending || dirty || !!indexError}
-                onClick={() => manage('remove')}
+                onClick={() => patch({ mode: id })}
               >
-                <Trash2 size={14} />
-                删除规则
+                <Icon size={16} />
+                {label}
+              </button>
+            ))}
+          </div>
+          <div className="au-strategies" role="group" aria-label="选择接话策略">
+            <button
+              type="button"
+              aria-pressed={persona}
+              onClick={() => {
+                if (!persona) {
+                  patch({ strategy: 'persona' })
+                  moveTo('settings')
+                }
+              }}
+            >
+              <Bot size={17} />
+              人格与评分
+            </button>
+            <button
+              type="button"
+              aria-pressed={!persona}
+              onClick={() => {
+                if (persona) {
+                  patch({ strategy: 'simple' })
+                  moveTo('overview')
+                }
+              }}
+            >
+              <SlidersHorizontal size={16} />
+              简单规则
+            </button>
+          </div>
+        </fieldset>
+        {(!edit.chat || edit.mode !== saved.mode) && (
+          <p className={'au-mode-hint' + (edit.mode === 'auto' ? ' au-caution' : '')}>
+            {!edit.chat ? '在微信打开目标群，选择「使用当前群」，再选择接话模式。' : mode.hint}
+          </p>
+        )}
+      </section>
+      <div className="ad-tools" data-dirty={dirty} data-compact={!dirty && page !== 'settings'}>
+        <div className="ad-tabs" role="group" aria-label="接话工作区">
+          {menu.map(([id, title, Icon]) => (
+            <button
+              type="button"
+              key={id}
+              aria-pressed={page === id}
+              disabled={!!requested && !indexError}
+              aria-controls={'au-view-' + id}
+              onClick={() => moveTo(id)}
+            >
+              <Icon size={16} aria-hidden="true" />
+              {!persona && id === 'overview' ? '触发设置' : title}
+            </button>
+          ))}
+        </div>
+        <div className="au-actions">
+          <span>{!known ? '等待同步' : dirty ? '有未保存的修改' : '已与当前设置同步'}</span>
+          <button className="btn" type="button" disabled={!!pending || (!dirty && !conflict)} onClick={reset}>
+            取消编辑
+          </button>
+          <button
+            className="btn primary"
+            type="button"
+            disabled={!!pending || !dirty || !known || !!blocking || policyUnavailable}
+            onClick={apply}
+          >
+            {pending === 'save' ? (
+              <>
+                <LoaderCircle className="au-spin" size={15} />
+                正在保存
+              </>
+            ) : edit.mode === 'auto' ? (
+              '核对并开启'
+            ) : (
+              '保存规则'
+            )}
+          </button>
+        </div>
+
+        {attention && (
+          <p className="au-warning" role="alert">
+            <CircleAlert size={15} />
+            {attention}
+            {policyError && (
+              <button type="button" onClick={onChange}>
+                重试
               </button>
             )}
-          </div>
-          <fieldset disabled={!!pending || !known}>
-            <div className="au-modes" role="group" aria-label="选择接话模式">
-              {modes.map(({ id, label, icon: Icon }) => (
-                <button
-                  key={id}
-                  aria-pressed={edit.mode === id}
-                  type="button"
-                  onClick={() => patch({ mode: id })}
-                >
-                  <Icon size={16} />
-                  {label}
+            {persona && fieldsError && page !== 'settings' && (
+              <button type="button" onClick={() => moveTo('settings')}>
+                检查设置
+              </button>
+            )}
+          </p>
+        )}
+      </div>
+      {persona ? (
+        <>
+          <div id="au-view-overview" hidden={page !== 'overview'}>
+            <div className="panel ad-links" role="group" aria-label="本群已保存设置">
+              {links.map(({ name, detail, icon: Icon, target }) => (
+                <button type="button" key={name} onClick={() => moveTo('settings', target)}>
+                  <Icon size={17} aria-hidden="true" />
+                  <span>
+                    {name}
+                    <b>{detail}</b>
+                  </span>
+                  <ChevronRight size={15} aria-hidden="true" />
                 </button>
               ))}
             </div>
-            <p className={'au-mode-hint' + (edit.mode === 'auto' ? ' au-caution' : '')}>{mode.hint}</p>
-
-            <div className="au-target">
-              <strong>目标群</strong>
-              <div className="au-group">
-                <span>
-                  <UsersRound size={19} />
-                </span>
-                <div>
-                  <b>{edit.chat || '尚未选择'}</b>
-                  <small>
-                    {groupError || (targetReady ? '与微信当前群一致' : '当前打开 · ' + live?.active)}
-                  </small>
-                </div>
-                {targetReady ? (
-                  <span className="au-ok">
-                    <Check size={14} />
-                    已核对
-                  </span>
-                ) : (
-                  <button type="button" className="btn" disabled={!!groupError || !live} onClick={useCurrent}>
-                    使用当前群
+            <SessionPanel
+              key={edit.chat}
+              feed={feed}
+              describe={(d) => reasons[d.reason] || d.reason || '未记录判定原因'}
+              jump={(id) => moveTo(id === 'au-rhythm' ? 'settings' : 'simulate', id)}
+            />
+            {(!feed.chat || isNew) && (
+              <section className="panel au-card ad-start">
+                <h3>{edit.chat ? '先试一条，再开启接话' : '先在微信中打开目标群'}</h3>
+                <p>
+                  {edit.chat
+                    ? '在群设置里填写自己的群昵称，试用模拟判定。开启草稿模式后，可在记录里核对措辞。'
+                    : '请确认群名唯一、输入框为空，再选择「使用当前群」。'}
+                </p>
+                {edit.chat && (
+                  <button className="btn" type="button" onClick={() => moveTo('settings', 'au-self-name')}>
+                    设置本群昵称
+                  </button>
+                )}
+              </section>
+            )}
+          </div>
+          <div id="au-view-settings" className="au-grid" hidden={page !== 'settings'}>
+            <section className="panel au-card au-editor">
+              <div className="au-head">
+                <h3>{isNew ? '新群规则' : '接话规则'}</h3>{' '}
+                {saved.chat && !isNew && !running && (
+                  <button
+                    type="button"
+                    className="au-remove"
+                    disabled={!!pending || dirty || !!indexError}
+                    onClick={() => manage('remove')}
+                  >
+                    <Trash2 size={14} />
+                    删除规则
                   </button>
                 )}
               </div>
-            </div>
-
-            <div className="au-strategies" role="group" aria-label="选择接话策略">
-              <button type="button" aria-pressed={persona} onClick={() => patch({ strategy: 'persona' })}>
-                <Bot size={17} />
-                人格与评分
-              </button>
-              <button type="button" aria-pressed={!persona} onClick={() => patch({ strategy: 'simple' })}>
-                <SlidersHorizontal size={16} />
-                简单规则
-              </button>
-            </div>
-            {persona ? (
-              <>
+              <fieldset disabled={!!pending || !known}>
+                {' '}
                 <div className="au-self-name">
                   <div className="au-head">
                     <label htmlFor="au-self-name">我在本群的昵称</label>
@@ -1449,107 +1770,11 @@ export function Automation({ live, overview, onChange, notify }: Props) {
                   value={edit.policy}
                   onChange={(policy) => patch({ policy })}
                 />
-              </>
-            ) : (
-              <>
-                <div className="au-trigger-option" data-enabled={withoutTrigger}>
-                  <label>
-                    <input
-                      type="checkbox"
-                      checked={withoutTrigger}
-                      onChange={(e) => toggleTrigger(e.target.checked)}
-                    />
-                    无需触发词
-                  </label>
-                  {withoutTrigger && (
-                    <p role="status">
-                      仅识别该群其他成员的单行文字，普通消息也会触发回复。冷却期内的新消息会跳过。
-                    </p>
-                  )}
-                </div>
-                <div className="au-fields">
-                  <label>
-                    触发词
-                    <input
-                      className="input"
-                      value={edit.trigger}
-                      disabled={withoutTrigger}
-                      autoComplete="off"
-                      placeholder={withoutTrigger ? '无需触发词' : '2–32 个字'}
-                      onChange={(e) => patch({ trigger: e.target.value })}
-                    />
-                  </label>
-                  <label>
-                    冷却时间（秒）
-                    <input
-                      className="input"
-                      type="number"
-                      min={30}
-                      max={3600}
-                      step={1}
-                      value={edit.cooldown || ''}
-                      onChange={(e) => patch({ cooldown: Number(e.target.value) })}
-                    />
-                  </label>
-                </div>
-                <div className="au-sample">
-                  示例 {!withoutTrigger && <span>{edit.trigger || '触发词'}</span>} 今天有哪些交接事项？
-                </div>
-                <label className="au-instruction">
-                  <span>
-                    回复要求 <small>{edit.instruction.length} / 1200</small>
-                  </span>
-                  <textarea
-                    className="input"
-                    rows={4}
-                    maxLength={1200}
-                    value={edit.instruction}
-                    placeholder="例如，先回答问题，再列出下一步。不确定的事项请提醒对方核实。"
-                    onChange={(e) => patch({ instruction: e.target.value })}
-                  />
-                </label>
-              </>
-            )}
-          </fieldset>
-          {(error || (blocking && blocking !== nameError && !indexError)) && (
-            <p className="au-warning" role="alert">
-              <CircleAlert size={15} />
-              {error || blocking}
-            </p>
-          )}
-          <div className="au-actions">
-            <span>{!known ? '等待同步' : dirty ? '有未保存的修改' : '已与当前设置同步'}</span>
-            <button
-              className="btn"
-              type="button"
-              disabled={!!pending || (!dirty && !conflict)}
-              onClick={reset}
-            >
-              取消编辑
-            </button>
-            <button
-              className="btn primary"
-              type="button"
-              disabled={!!pending || !dirty || !known || !!blocking || policyUnavailable}
-              onClick={apply}
-            >
-              {pending === 'save' ? (
-                <>
-                  <LoaderCircle className="au-spin" size={15} />
-                  正在保存
-                </>
-              ) : edit.mode === 'auto' ? (
-                '核对并开启'
-              ) : (
-                '保存规则'
-              )}
-            </button>
-          </div>
-        </section>
-        <div className="au-side">
-          {persona && (
-            <>
-              <div className="panel au-card">
+              </fieldset>
+            </section>
+            <div className="au-side">
+              <details className="panel au-card ad-details">
+                <summary>查看生效策略</summary>
                 <PolicyDetails
                   policy={policy}
                   chat={edit.chat}
@@ -1557,48 +1782,128 @@ export function Automation({ live, overview, onChange, notify }: Props) {
                   refresh={onChange}
                   customized={!!saved.policy?.mode || saved.policy?.threshold != null}
                 />
-              </div>
-              <Simulator
-                key={edit.chat}
-                rule={candidate}
-                blocked={!!fieldsError || !!pending || !known || !!indexError}
-              />
-            </>
-          )}
-          {persona && <LastDecision decision={recorded} chat={edit.chat} />}
-          {persona && <History key={edit.chat} feed={feed} />}
-          <section className="panel au-card au-guide">
-            <div className="au-head">
-              <h3>
-                <ShieldCheck size={17} />
-                接话条件
-              </h3>
+              </details>
+              <LastDecision decision={recorded} chat={edit.chat} />
             </div>
-            <p>
-              <Bot size={15} />
-              <span>当前模型</span>
-              <strong>{activeModel?.name || activeModel?.model || '未配置'}</strong>
-            </p>
-            <ul>
-              <li>启用时请先在微信中打开目标群，确保群名唯一、输入框为空。已关闭的规则可以直接删除。</li>
-              <li>
-                只处理能核对发言者的单行文字。
-                {persona
-                  ? '本群开启合并时，可把同一成员连续发来的消息一起判断。'
-                  : withoutTrigger
-                    ? '无需在消息开头加触发词。'
-                    : '触发词须在开头，后面要有问题。'}
-              </li>
-              <li>
-                {persona
-                  ? '主动接话和被动回复按本群各自限额执行。模型结合本群人格和关联上下文生成回复。'
-                  : '匹配的内容会交给当前模型。冷却期结束后只处理新消息。要让 @ 本人优先回复，请选「人格与评分」。'}
-              </li>
-            </ul>
-          </section>
+          </div>
+          <div id="au-view-simulate" hidden={page !== 'simulate'}>
+            <Simulator
+              key={edit.chat}
+              rule={candidate}
+              blocked={!!fieldsError || !!pending || !known || !!indexError}
+            />
+          </div>
+        </>
+      ) : (
+        <section id="au-view-overview" className="panel au-card au-editor" hidden={page !== 'overview'}>
+          <div className="au-head">
+            <h3>{isNew ? '新群规则' : '接话规则'}</h3>{' '}
+            {saved.chat && !isNew && !running && (
+              <button
+                type="button"
+                className="au-remove"
+                disabled={!!pending || dirty || !!indexError}
+                onClick={() => manage('remove')}
+              >
+                <Trash2 size={14} />
+                删除规则
+              </button>
+            )}
+          </div>
+          <fieldset disabled={!!pending || !known}>
+            {' '}
+            <div className="au-trigger-option" data-enabled={withoutTrigger}>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={withoutTrigger}
+                  onChange={(e) => toggleTrigger(e.target.checked)}
+                />
+                无需触发词
+              </label>
+              {withoutTrigger && (
+                <p role="status">
+                  仅识别该群其他成员的单行文字，普通消息也会触发回复。冷却期内的新消息会跳过。
+                </p>
+              )}
+            </div>
+            <div className="au-fields">
+              <label>
+                触发词
+                <input
+                  className="input"
+                  value={edit.trigger}
+                  disabled={withoutTrigger}
+                  autoComplete="off"
+                  placeholder={withoutTrigger ? '无需触发词' : '2–32 个字'}
+                  onChange={(e) => patch({ trigger: e.target.value })}
+                />
+              </label>
+              <label>
+                冷却时间（秒）
+                <input
+                  className="input"
+                  type="number"
+                  min={30}
+                  max={3600}
+                  step={1}
+                  value={edit.cooldown || ''}
+                  onChange={(e) => patch({ cooldown: Number(e.target.value) })}
+                />
+              </label>
+            </div>
+            <div className="au-sample">
+              示例 {!withoutTrigger && <span>{edit.trigger || '触发词'}</span>} 今天有哪些交接事项？
+            </div>
+            <label className="au-instruction">
+              <span>
+                回复要求 <small>{edit.instruction.length} / 1200</small>
+              </span>
+              <textarea
+                className="input"
+                rows={4}
+                maxLength={1200}
+                value={edit.instruction}
+                placeholder="例如，先回答问题，再列出下一步。不确定的事项请提醒对方核实。"
+                onChange={(e) => patch({ instruction: e.target.value })}
+              />
+            </label>
+          </fieldset>
+        </section>
+      )}
+      <div id="au-view-records" hidden={page !== 'records'} className={persona ? 'au-grid' : ''}>
+        {persona && <History key={edit.chat} feed={feed} />}
+        {page === 'records' && (
           <Drafts key={edit.chat} chat={edit.chat} checked={monitor?.checked ?? ''} notify={notify} />
-        </div>
+        )}
       </div>
+      <details className="panel au-card au-guide ad-details" hidden={page !== 'overview'}>
+        <summary>
+          <ShieldCheck size={16} aria-hidden="true" />
+          接话条件与当前模型
+        </summary>
+        <p>
+          <Bot size={15} />
+          <span>当前模型</span>
+          <strong>{activeModel?.name || activeModel?.model || '未配置'}</strong>
+        </p>
+        <ul>
+          <li>启用时请先在微信中打开目标群，确保群名唯一、输入框为空。已关闭的规则可以直接删除。</li>
+          <li>
+            只处理能核对发言者的单行文字。
+            {persona
+              ? '本群开启合并时，可把同一成员连续发来的消息一起判断。'
+              : withoutTrigger
+                ? '无需在消息开头加触发词。'
+                : '触发词须在开头，后面要有问题。'}
+          </li>
+          <li>
+            {persona
+              ? '主动接话和被动回复按本群各自限额执行。模型结合本群人格和关联上下文生成回复。'
+              : '匹配的内容会交给当前模型。冷却期结束后只处理新消息。要让 @ 本人优先回复，请选「人格与评分」。'}
+          </li>
+        </ul>
+      </details>
       <dialog
         className="au-dialog"
         ref={dialog}

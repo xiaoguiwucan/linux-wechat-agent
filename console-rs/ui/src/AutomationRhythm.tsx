@@ -222,7 +222,7 @@ export function SessionEditor({ value, put }: { value: Settings; put: (change: S
               {value.implicit_semantic !== false && (
                 <small>
                   {value.semantic !== true
-                    ? '请先开启上方的「语义判断」，再由模型核对含蓄的追问。'
+                    ? '请先开启本群「语义判断」，再由模型核对含蓄的追问。'
                     : '结合上轮对话辨别「那再加一列呢」这类补充。明确 @ 本人优先，转问别人时不插话。'}
                 </small>
               )}

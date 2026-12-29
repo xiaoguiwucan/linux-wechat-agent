@@ -138,7 +138,7 @@ fn existing(root: &Path, name: &str) -> Result<Option<PathBuf>, &'static str> {
     }
 }
 
-fn open(root: &Path, name: &str) -> Result<Option<Connection>, String> {
+pub(crate) fn open(root: &Path, name: &str) -> Result<Option<Connection>, String> {
     let Some(path) = existing(root, name)? else {
         return Ok(None);
     };

@@ -248,6 +248,7 @@ function Footer({
 }
 
 function Preferences() {
+  const [panel, setPanel] = useState<'desktop' | 'guard'>('desktop')
   const [stored, setStored] = useState<DesktopState>()
   const [draft, setDraft] = useState<Policy>()
   const [savedGuard, setSavedGuard] = useState<Guard>()
@@ -276,6 +277,7 @@ function Preferences() {
       setGuardCheck(config.status === 'fulfilled' ? config.value.status : '')
       setCheckError('')
       setStored(p)
+      setPanel(!p || (g?.enabled && !isOn(p.settings) && !p.running) ? 'guard' : 'desktop')
       setDraft(p?.settings)
       setSavedGuard(g)
       setGuard(g)
@@ -382,12 +384,17 @@ function Preferences() {
   const checkBlocked = !savedGuard?.enabled || guardBlocked || guardDirty || desktopDirty || !!guardHint
   async function checkGuard() {
     if (!savedGuard || busy || checkBlocked) return
-    if (!window.confirm([
-      '立即执行一次登录守护？',
-      savedGuard.auto_click_relogin ? '检测到登录窗口时可能点击登录。' : '不会自动点击登录。',
-      savedGuard.notify_enabled ? '可能按通知设置发送掉线或恢复提醒。' : '通知已关闭。',
-      '本次按已保存的设置和提醒间隔执行。',
-    ].join('\n'))) return
+    if (
+      !window.confirm(
+        [
+          '立即执行一次登录守护？',
+          savedGuard.auto_click_relogin ? '检测到登录窗口时可能点击登录。' : '不会自动点击登录。',
+          savedGuard.notify_enabled ? '可能按通知设置发送掉线或恢复提醒。' : '通知已关闭。',
+          '本次按已保存的设置和提醒间隔执行。',
+        ].join('\n'),
+      )
+    )
+      return
     setBusy('check')
     setCheckError('')
     try {
@@ -401,9 +408,13 @@ function Preferences() {
         '/api/login-guard/run-once',
         { force_action: false, force_notify: false, confirm_action: true },
       )
-      setGuardCheck(result.skipped
-        ? result.reason === 'disabled' ? '守护已关闭，本次未执行' : '等待聊天同步信号，本次已跳过'
-        : lastCheck(result.state))
+      setGuardCheck(
+        result.skipped
+          ? result.reason === 'disabled'
+            ? '守护已关闭，本次未执行'
+            : '等待聊天同步信号，本次已跳过'
+          : lastCheck(result.state),
+      )
     } catch (e) {
       setCheckError(errorText(e))
     } finally {
@@ -432,7 +443,21 @@ function Preferences() {
           </button>
         </div>
       )}
-      {draft && stored && (
+      {draft && guard && (
+        <div className="ws-pick" role="group" aria-label="微信登录设置">
+          <button type="button" aria-pressed={panel === 'desktop'} onClick={() => setPanel('desktop')}>
+            <span>登录与重启</span>
+            <small>
+              {desktopDirty ? '未保存' : stored?.running || isOn(stored?.settings) ? '已启用' : '已关闭'}
+            </small>
+          </button>
+          <button type="button" aria-pressed={panel === 'guard'} onClick={() => setPanel('guard')}>
+            <span>旧版登录守护</span>
+            <small>{guardDirty ? '未保存' : savedGuard?.enabled ? '已启用' : '已关闭'}</small>
+          </button>
+        </div>
+      )}
+      {panel === 'desktop' && draft && stored && (
         <section className="panel ws-panel">
           <div className="ws-title">
             <span className="ws-icon">
@@ -450,7 +475,7 @@ function Preferences() {
               </Badge>
             )}
           </div>
-          <fieldset disabled={!!busy}>
+          <fieldset disabled={!!busy} className="ws-desktop-options">
             <div className="ws-option">
               <Toggle
                 label="启动时自动登录"
@@ -511,7 +536,7 @@ function Preferences() {
                   </span>
                 </div>
               )}
-              {desktopBlocked && <small>如需开启桌面功能，请先关闭并保存下方的登录守护。</small>}
+              {desktopBlocked && <small>开启桌面功能前，请先在「旧版登录守护」中关闭守护并保存。</small>}
             </div>
           </fieldset>
           <Footer
@@ -528,7 +553,7 @@ function Preferences() {
           />
         </section>
       )}
-      {guard && savedGuard && (
+      {panel === 'guard' && guard && savedGuard && (
         <section className="panel ws-panel">
           <div className="ws-title">
             <span className="ws-icon ws-neutral">
@@ -554,7 +579,7 @@ function Preferences() {
               {guardBlocked && (
                 <div className="ws-note">
                   <Info size={16} />
-                  为避免重复点击，启用守护前请关闭并保存上方两项桌面功能。
+                  启用守护前，请先在「登录与重启」中关闭自动登录和夜间重启并保存，避免重复点击。
                 </div>
               )}
             </div>
@@ -613,11 +638,15 @@ function Preferences() {
             <div>
               <strong>立即检查登录状态</strong>
               <small role="status" className={checkError ? 'ws-warning-text' : ''}>
-                {busy === 'check' ? '正在核对并执行守护…'
-                  : guardDirty || desktopDirty ? '请先保存或撤销修改'
-                  : !savedGuard.enabled ? '启用并保存登录守护后可执行'
-                  : guardBlocked ? '请先核对桌面计划'
-                  : checkError || guardCheck || '按已保存的守护设置执行'}
+                {busy === 'check'
+                  ? '正在核对并执行守护…'
+                  : guardDirty || desktopDirty
+                    ? '请先保存或撤销修改'
+                    : !savedGuard.enabled
+                      ? '启用并保存登录守护后可执行'
+                      : guardBlocked
+                        ? '请先核对桌面计划'
+                        : checkError || guardCheck || '按已保存的守护设置执行'}
               </small>
             </div>
             <button className="btn" type="button" onClick={checkGuard} disabled={!!busy || checkBlocked}>
@@ -712,12 +741,18 @@ function RuntimeCleanup() {
   const [deleted, setDeleted] = useState<number[]>()
   const [error, setError] = useState('')
   async function clean() {
-    if (busy || !window.confirm([
-      '永久删除超过以下保留数量的旧记录？',
-      ...retention.map(([, title, n]) => title + '保留最近 ' + n + ' 条'),
-      '包含回复发件箱中的旧草稿和发送记录。此操作无法撤销。',
-      '聊天消息、记忆内容和媒体文件会保留。',
-    ].join('\n'))) return
+    if (
+      busy ||
+      !window.confirm(
+        [
+          '永久删除超过以下保留数量的旧记录？',
+          ...retention.map(([, title, n]) => title + '保留最近 ' + n + ' 条'),
+          '包含回复发件箱中的旧草稿和发送记录。此操作无法撤销。',
+          '聊天消息、记忆内容和媒体文件会保留。',
+        ].join('\n'),
+      )
+    )
+      return
     setBusy(true)
     setError('')
     setDeleted(undefined)
@@ -739,7 +774,9 @@ function RuntimeCleanup() {
   return (
     <section className="panel ws-panel">
       <div className="ws-title">
-        <span className="ws-icon ws-neutral"><Trash2 size={19} /></span>
+        <span className="ws-icon ws-neutral">
+          <Trash2 size={19} />
+        </span>
         <div>
           <h3>清理运行记录</h3>
           <small>永久删除超过保留数量的旧记录，包括回复发件箱里的旧草稿和发送记录。</small>
@@ -916,38 +953,37 @@ function Diagnostics() {
           </p>
         </section>
       </div>
-      <section className="panel ws-panel">
-        <div className="ws-title">
-          <span className="ws-icon ws-neutral">
-            <Server size={20} />
-          </span>
-          <div>
-            <h3>服务与容器</h3>
-            <small>展开查看端口、重启次数与镜像</small>
-          </div>
+      <details className="ws-disclosure">
+        <summary>
+          <Server size={16} /> 服务与容器
           {!!services.length && (
             <Badge tone={healthy === services.length ? 'good' : 'warning'}>
               {healthy} / {services.length} 正常
             </Badge>
           )}
+        </summary>
+        <div className="panel ws-panel">
+          {services.length ? (
+            <>
+              <div className="ws-heading">
+                <span>服务</span>
+                <span>响应或更新</span>
+                <span>重启次数</span>
+                <span>状态</span>
+              </div>
+              {services.map((s) => (
+                <ServiceRow key={s.id} service={s} sync={sync} />
+              ))}
+            </>
+          ) : (
+            <p>{loading ? '正在获取容器状态…' : '未获取到服务列表，请重新检测。'}</p>
+          )}
         </div>
-        {services.length ? (
-          <>
-            <div className="ws-heading">
-              <span>服务</span>
-              <span>响应或更新</span>
-              <span>重启次数</span>
-              <span>状态</span>
-            </div>
-            {services.map((s) => (
-              <ServiceRow key={s.id} service={s} sync={sync} />
-            ))}
-          </>
-        ) : (
-          <p>{loading ? '正在获取容器状态…' : '未获取到服务列表，请重新检测。'}</p>
-        )}
-      </section>
-      <RuntimeCleanup />
+      </details>
+      <details className="ws-disclosure">
+        <summary>清理运行记录</summary>
+        <RuntimeCleanup />
+      </details>
     </div>
   )
 }

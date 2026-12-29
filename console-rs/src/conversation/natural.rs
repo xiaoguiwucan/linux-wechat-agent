@@ -59,6 +59,11 @@ fn task(message: &str) -> bool {
 }
 fn max_chars(cfg: &Value, input: &Value, d: &Value) -> (bool, usize) {
     let current = text(input, "text");
+    let casual = number(cfg, "casual_max_chars", 36).clamp(8, 200);
+    if short_salutation(cfg, input, d) {
+        let limit = casual.min(number(cfg, "greeting_max_chars", 16).clamp(4, 60));
+        return (false, limit as usize);
+    }
     let detailed = !text(d, "task_goal").is_empty()
         || d["help_request"] == true
         || task(current)
@@ -75,14 +80,43 @@ fn max_chars(cfg: &Value, input: &Value, d: &Value) -> (bool, usize) {
             number(cfg, "technical_max_chars", 180).clamp(30, 1000) as usize,
         )
     } else {
-        let limit = number(cfg, "casual_max_chars", 36).clamp(8, 200);
-        let limit = if short_salutation(cfg, input, d) {
-            limit.min(number(cfg, "greeting_max_chars", 16).clamp(4, 60))
-        } else {
-            limit
-        };
-        (false, limit as usize)
+        (false, casual as usize)
     }
+}
+
+fn extension_offer(body: &str) -> bool {
+    contains(
+        body,
+        &["给你", "帮你", "让你", "我来", "我能做什么", "我可以接"],
+    ) && contains(
+        &body.to_lowercase(),
+        &[
+            "开发",
+            "功能",
+            "接入",
+            "接口",
+            "api",
+            "对接",
+            "插件",
+            "扩展",
+            "工具",
+            "接个",
+            "加个模块",
+        ],
+    ) && !contains(
+        body,
+        &[
+            "详细",
+            "完整",
+            "分步骤",
+            "具体步骤",
+            "代码",
+            "教程",
+            "列出来",
+            "逐条",
+            "示例",
+        ],
+    )
 }
 
 pub(super) fn instruction(cfg: &Value, input: &Value, d: &Value) -> String {
@@ -90,7 +124,11 @@ pub(super) fn instruction(cfg: &Value, input: &Value, d: &Value) -> String {
         return String::new();
     }
     let (detailed, limit) = max_chars(cfg, input, d);
-    let mut line = if detailed {
+    let offer = extension_offer(text(input, "text"));
+    let mut line = if offer {
+        let brief = limit.min(60);
+        format!("这次新问的是对方愿意动手补功能。像和一起做项目的群友商量，只回一两句，总共最多 {brief} 字。第一句直接提议接什么数据或功能，顺带说清需要什么输入，结果怎么传给回复流程。把缺的环节自然带出来就够了。不要复述上次的拒绝，不讨论未问的平台配置或授权，不许诺告诉你接口就能调用。")
+    } else if detailed {
         format!("本次是具体问题，最多 {limit} 字。先给结论，再挑最有用的一步说明，沿用对方说的条件，别重述整道题。")
     } else {
         format!("这是日常聊天，最多 {limit} 字。尽量一句说完，接住对方的语气和情绪。招呼可以随口应一声。被问到近况只说真实的聊天当下，别杜撰线下生活，别主动介绍功能。")
@@ -101,9 +139,16 @@ pub(super) fn instruction(cfg: &Value, input: &Value, d: &Value) -> String {
     if small_talk(cfg, input, d) {
         line.push_str("对方在随口寒暄，只说当下有没有空，简短自然。省略对方言、拟人动作、工作职责、等人聊天的表演性描写。");
     } else if short_salutation(cfg, input, d) {
-        line.push_str("对方只是在打招呼，简短应声就好，避免刻意热情。");
-    } else if detailed {
-        line.push_str("像熟悉这件事的同事，给出能立刻用的做法。涉及数字、分组和轮换时先核算，保持人数和次数准确，不重复罗列已知条件。");
+        line.push_str("对方只是在打招呼，简短应声就好，不追问来意。");
+    } else {
+        if detailed && !offer {
+            line.push_str("给出能立刻用的做法。涉及数字、分组和轮换时先核算，保持人数和次数准确，不重复罗列已知条件。");
+        }
+        if d["followup"] == true || d["session_state"] == "engaged" {
+            line.push_str(
+                "先回应对方这次新问的部分。上轮讲过的限制不用重讲，对方没表现出困扰时别擅自安慰。",
+            );
+        }
     }
     if enabled(cfg, "style_memory", true) {
         line.push_str(&style_notes(cfg, input));
@@ -159,9 +204,9 @@ fn short_salutation(cfg: &Value, input: &Value, d: &Value) -> bool {
     if !text(d, "task_goal").is_empty() || d["help_request"] == true {
         return false;
     }
-    let line = language::addressed_text(cfg, input);
+    let line = language::writer_text(cfg, input, d);
     matches!(
-        line.as_str(),
+        line.as_ref(),
         "[群友刚点名叫你]" | "在干嘛呢" | "在干嘛呢？" | "忙啥呢" | "干嘛呢"
     ) || language::greeting(&line)
         || language::social_question(&line)
@@ -240,7 +285,7 @@ fn style_notes(cfg: &Value, input: &Value) -> String {
     line
 }
 
-fn refine_greeting(mut body: String, cfg: &Value, input: &Value) -> String {
+fn refine_greeting(mut body: String, cfg: &Value, input: &Value, d: &Value) -> String {
     let waiting = enabled(cfg, "avoid_service_tone", true)
         && contains(
             &body,
@@ -269,7 +314,7 @@ fn refine_greeting(mut body: String, cfg: &Value, input: &Value) -> String {
         repeated && replies(cfg, input).any(|s| normalize(s) == normalize(candidate))
     };
     if waiting || used(&body) {
-        let line = language::addressed_text(cfg, input);
+        let line = language::writer_text(cfg, input, d);
         let pool: &[&str] = if contains(&line, &["干嘛", "忙", "干啥", "做什么", "干什么", "有空"])
         {
             &["没忙啥", "这会儿有空", "不忙", "刚好有空", "在呢"]
@@ -286,11 +331,7 @@ fn refine_greeting(mut body: String, cfg: &Value, input: &Value) -> String {
 }
 
 fn small_talk(cfg: &Value, input: &Value, d: &Value) -> bool {
-    if d["self_mention"] == true {
-        language::social_question(&language::addressed_text(cfg, input))
-    } else {
-        language::social_question(text(input, "text"))
-    }
+    language::social_question(&language::writer_text(cfg, input, d))
 }
 
 // Strip standalone descriptions of the assistant's job only from greetings
@@ -353,7 +394,7 @@ pub(super) fn fit(body: &str, cfg: &Value, input: &Value, d: &Value) -> String {
         body.to_owned()
     };
     let body = if short_salutation(cfg, input, d) {
-        refine_greeting(body, cfg, input)
+        refine_greeting(body, cfg, input, d)
     } else {
         body
     };

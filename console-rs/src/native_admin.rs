@@ -15,7 +15,7 @@ mod schedule;
 mod services;
 #[cfg(test)]
 mod tests;
-pub(crate) use configuration::{config, edit, patch, patch_at, public};
+pub(crate) use configuration::{atomic_save, config, edit, load_json, patch, patch_at, public};
 pub(crate) use schedule::desktop_cli;
 pub(crate) use services::{image_clipboard, popup};
 type R<T> = Result<T, String>;

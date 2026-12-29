@@ -45,7 +45,10 @@ const builtins = new Map<string, Metadata>([
     { name: '公众号文章', icon: Newspaper, summary: '提取分享卡片中的标题、公众号和链接。' },
   ],
   ['meme-sender', { name: '表情回复', icon: Smile, summary: '根据上下文和已设概率挑选表情图。' }],
-  ['web-search', { name: '联网搜索', icon: Globe, summary: '通过 Tavily 查找并总结最新的网络资讯。' }],
+  [
+    'web-search',
+    { name: '联网搜索', icon: Globe, summary: '在技能管理中手动调用 Tavily。群聊自动回复不会联网搜索。' },
+  ],
 ])
 const permissions = new Map([
   ['read_messages', '读消息'],

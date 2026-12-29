@@ -12,6 +12,83 @@
 }
 .talk-page .talk-section {
   grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+}
+.talk-allowed {
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 12px;
+}
+.talk-allowed summary {
+  color: var(--green);
+  cursor: pointer;
+  padding: 6px 0;
+}
+.talk-allowed small {
+  margin-left: 12px;
+}
+.talk-allowed label {
+  margin-block: 8px;
+}
+.talk-page .talk-dirty {
+  font-size: 12px;
+  color: #975824;
+  font-weight: 500;
+}
+.talk-page .talk-tabs {
+  padding-bottom: 10px;
+}
+.talk-page .talk-excluded {
+  max-height: 116px;
+  overflow-y: auto;
+  gap: 6px;
+}
+.talk-page .talk-excluded:empty {
+  display: none;
+}
+.talk-page .talk-grid label {
+  align-content: space-between;
+}
+.talk-page .talk-member-list {
+  grid-template-columns: repeat(auto-fill, minmax(min(180px, 100%), 1fr));
+}
+.talk-page .talk-top > div:first-child {
+  min-width: 0;
+}
+.talk-page .talk-top .inline {
+  gap: 8px;
+}
+.talk-page .talk-top .btn {
+  min-height: 36px;
+}
+.talk-page .talk-scores > div {
+  padding: 9px 0;
+}
+.talk-page .talk-top {
+  gap: 10px;
+}
+@media (max-width: 640px) {
+  .talk-page .talk-section {
+    gap: 12px;
+  }
+  .talk-page .talk-tabs {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 3px;
+  }
+  .talk-page .talk-tabs button {
+    justify-content: center;
+    padding: 7px 1px;
+    min-height: 36px;
+  }
+  .talk-page .talk-top .inline {
+    width: 100%;
+    justify-content: end;
+  }
+}
+@media (max-width: 375px) {
+  .talk-page .talk-tabs {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 .talk-page .talk-top select {
   max-width: 100%;
@@ -105,7 +182,7 @@
   border-color: var(--green);
 }
 .talk-grid label,
-.talk-section > label {
+.talk-allowed label {
   display: grid;
   gap: 7px;
   font-size: 13px;

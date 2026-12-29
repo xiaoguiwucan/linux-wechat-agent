@@ -132,7 +132,7 @@ export function Talk({ notify }: { notify: Notify }) {
     [query, setQuery] = useState(''),
     [names, setNames] = useState(''),
     [blocked, setBlocked] = useState(''),
-    [tab, setTab] = useState(0)
+    [tab, setTab] = useState('默认模式')
   const [meme, setMeme] = useState<Row>({})
   function hydrate(obj: Row) {
     const next = editable(obj)
@@ -178,8 +178,7 @@ export function Talk({ notify }: { notify: Notify }) {
     let active = true
     setMembers([])
     setQuery('')
-    setBlocked('')
-    if (tab === 1 && target.endsWith('@chatroom'))
+    if (tab === '群与成员' && target.endsWith('@chatroom'))
       api('/api/chat-members?chat=' + encodeURIComponent(target) + '&limit=1000')
         .then((x) => {
           if (active)
@@ -267,8 +266,8 @@ export function Talk({ notify }: { notify: Notify }) {
         <div className="panel talk-section">
           <div className="talk-top">
             <div>
-              <h3>默认接话模式</h3>
-              <p>没有单独设置的群沿用这套参数。群内规则优先，修改后按下一次新消息判定。</p>
+              <h3>全群默认值{dirty && <small className="talk-dirty">有未保存修改</small>}</h3>
+              <p>群内单独设置优先。保存策略会更新所有分区，从下一条消息生效。</p>
             </div>
             <div className="inline">
               <button
@@ -297,48 +296,49 @@ export function Talk({ notify }: { notify: Notify }) {
           {sender.enabled && (
             <p className="talk-warning">检测到其他发送进程。保存后将关闭它，避免重复接话。</p>
           )}
-          <div className="talk-modes">
-            {presets.map(([k, label, hint]) => (
-              <button
-                type="button"
-                key={k}
-                aria-pressed={mode === k}
-                onClick={() => patch('agent', { reply_mode: k })}
-              >
-                <span>
-                  {label}
-                  <b>{modes[k]?.threshold} 分</b>
-                </span>
-                <small>{hint}</small>
-              </button>
-            ))}
+          <div className="talk-tabs" role="group" aria-label="全局策略分区">
+            {(['默认模式', '运行与频率', '群与成员', '评分说明'] as const).map((v, i) => {
+              const Icon = [SlidersHorizontal, Clock3, UsersRound, ShieldCheck][i]
+              return (
+                <button type="button" key={v} aria-pressed={tab === v} onClick={() => setTab(v)}>
+                  <Icon size={16} />
+                  {v}
+                </button>
+              )
+            })}
           </div>
-          <div className="talk-grid">
-            {modeLimits.map((spec) => (
-              <Num
-                key={spec[0]}
-                spec={spec}
-                values={modes[mode]}
-                onChange={(k, v) => patch('talk_modes', { [mode]: { ...modes[mode], [k]: v } })}
-              />
-            ))}
-          </div>
-          <p>
-            以上间隔和次数用于主动接话，填 0 表示不限。明确 @
-            本人时优先回复，维护暂停、成员排除和防重复检查仍生效。
-          </p>
-        </div>
-        <div className="panel talk-section">
-          <div className="talk-tabs">
-            {['运行与频率', '群与成员', '评分说明'].map((v, i) => (
-              <button type="button" key={v} aria-pressed={tab === i} onClick={() => setTab(i)}>
-                {[<Clock3 size={16} />, <UsersRound size={16} />, <SlidersHorizontal size={16} />][i]}
-                {v}
-              </button>
-            ))}
-          </div>
-          {tab === 0 && (
+          {tab === '默认模式' && (
             <>
+              <div className="talk-modes">
+                {presets.map(([k, label, hint]) => (
+                  <button
+                    type="button"
+                    key={k}
+                    aria-pressed={mode === k}
+                    onClick={() => patch('agent', { reply_mode: k })}
+                  >
+                    <span>
+                      {label}
+                      <b>{modes[k]?.threshold} 分</b>
+                    </span>
+                    <small>{hint}</small>
+                  </button>
+                ))}
+              </div>
+              <div className="talk-grid">
+                {modeLimits.map((spec) => (
+                  <Num
+                    key={spec[0]}
+                    spec={spec}
+                    values={modes[mode]}
+                    onChange={(k, v) => patch('talk_modes', { [mode]: { ...modes[mode], [k]: v } })}
+                  />
+                ))}
+              </div>
+              <p>
+                间隔和次数仅限制主动接话，填 0 表示不限。明确 @
+                本人时优先回复，维护暂停、成员排除及防重复检查仍生效。
+              </p>
               <div className="talk-options">
                 {[
                   ['enabled', '启用助手'],
@@ -360,9 +360,13 @@ export function Talk({ notify }: { notify: Notify }) {
                 ))}
               </div>
               <p>
-                关闭普通消息后仍可回应点名。请前往 <a href="#automation">自动接话</a>{' '}
-                逐群选择关闭、仅生成草稿或自动发送。维护暂停对两类规则均生效。要停用所有规则，请在自动接话页选择「全部停止」。
+                关闭普通消息后仍可回应点名。维护暂停对两类规则均生效。去 <a href="#automation">自动接话</a>{' '}
+                选择逐群发送方式或全部停止。
               </p>
+            </>
+          )}
+          {tab === '运行与频率' && (
+            <>
               <h3>检查和投递</h3>
               <div className="talk-grid">
                 {timing.map((spec) => (
@@ -381,26 +385,35 @@ export function Talk({ notify }: { notify: Notify }) {
               </div>
             </>
           )}
-          {tab === 1 && (
+          {tab === '群与成员' && (
             <>
-              <label>
-                允许接话的群（每行一个完整群名或群 ID）
-                <textarea
-                  className="input"
-                  value={names}
-                  onChange={(e) => setNames(e.target.value)}
-                  placeholder="留空时不额外限制已启用的群"
-                  rows={3}
-                />
-              </label>
-              <p>这里的名单和下方已启用的分群配置合并生效。只有在「自动接话」中显式启用的群才会被监听。</p>
+              <details className="talk-allowed">
+                <summary>
+                  允许接话的群
+                  <small>{lines(names).length ? `已列出 ${lines(names).length} 个群` : '未额外限制'}</small>
+                </summary>
+                <label>
+                  每行一个完整群名或群 ID
+                  <textarea
+                    className="input"
+                    value={names}
+                    onChange={(e) => setNames(e.target.value)}
+                    placeholder="留空时不额外限制已启用的群"
+                    rows={3}
+                  />
+                </label>
+                <p>名单和已启用的分群配置合并生效。仅监听在「自动接话」中启用的群。</p>
+              </details>
               <div className="talk-top">
                 <h3>分群偏好与排除成员</h3>
                 <select
                   className="input"
                   aria-label="管理目标群"
                   value={target}
-                  onChange={(e) => setTarget(e.target.value)}
+                  onChange={(e) => {
+                    setTarget(e.target.value)
+                    setBlocked('')
+                  }}
                 >
                   {Object.entries(known).map(([id, label]) => (
                     <option value={id} key={id}>
@@ -475,8 +488,11 @@ export function Talk({ notify }: { notify: Notify }) {
                     这些是群的基础偏好。工作台中逐群覆盖的参数优先。表情技能由扩展管理，文字接话不会自行发送图片。
                   </p>
                   <h3>排除成员</h3>
-                  <p>排除优先于 @。有排除名单时若无法核对成员身份，本群会暂停回应该发言者。</p>
-                  <div className="talk-options">
+                  <p>
+                    排除优先于 @。有排除名单时若无法核对身份，将暂停回复该发言者。{' '}
+                    <a href={'#groups?chat=' + encodeURIComponent(known[target] || target)}>查看该群名单 →</a>
+                  </p>
+                  <div className="talk-options talk-excluded">
                     {selected.map((id: string) => (
                       <button
                         className="btn"
@@ -559,7 +575,7 @@ export function Talk({ notify }: { notify: Notify }) {
               )}
             </>
           )}
-          {tab === 2 && (
+          {tab === '评分说明' && (
             <>
               <h3>
                 <ShieldCheck size={17} /> 消息如何判定
@@ -577,7 +593,7 @@ export function Talk({ notify }: { notify: Notify }) {
                   </div>
                 ))}
               </div>
-              <a href="#automation">在目标群模拟判定 →</a>
+              <a href="#automation?view=simulate">在目标群模拟判定 →</a>
             </>
           )}
         </div>

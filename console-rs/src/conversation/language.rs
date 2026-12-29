@@ -3,7 +3,7 @@
 use super::{contains, enabled, text};
 use regex::Regex;
 use serde_json::Value;
-use std::{collections::HashSet, sync::LazyLock};
+use std::{borrow::Cow, collections::HashSet, sync::LazyLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Call {
@@ -411,6 +411,15 @@ pub(super) fn public_help(body: &str) -> bool {
     )
 }
 
+// A short, second-person question can follow an acknowledgement with no
+// overlap in subject words. This is only a cue to ask the semantic router.
+pub(super) fn capability_question(body: &str) -> bool {
+    static ASK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:(?:好吧|好的|好|行吧|行|嗯|明白了|知道了)[，,。！!]*)?那你(?:还|也|现在)?(?:能不能|会不会|可不可以|能|会|可以)[^@＠。，,？?!！；;：“”]{1,24}(?:吗|不|么|嘛|呢|[？?])[？?]*$").unwrap()
+    });
+    ASK.is_match(&body.split_whitespace().collect::<String>())
+}
+
 pub(super) fn social_question(body: &str) -> bool {
     static SOCIAL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -694,8 +703,39 @@ pub(super) fn relation(body: &str, previous: &str, answer: &str, check_topic: bo
     Relation::Unclear
 }
 
-// Only for messages already verified as direct by identify(). Never ask the
-// model to decide if an established group nickname is a different person.
+// Normalize only after routing. An alias never grants the priority of an
+// actual mention. Keep names in substantive questions and quoted text.
+pub(super) fn writer_text<'a>(cfg: &Value, input: &'a Value, d: &Value) -> Cow<'a, str> {
+    let body = text(input, "text");
+    if d["self_mention"] == true {
+        return addressed_text(cfg, input).into();
+    }
+    if d["addressee"] != "assistant" || d["lane"] != "passive" {
+        return body.into();
+    }
+    if body.contains(['@', '＠']) {
+        return addressed_text(cfg, input).into();
+    }
+    let lower = body.trim().to_lowercase();
+    let tail = names(cfg, "aliases")
+        .chain([text(cfg, "agent_name")])
+        .filter(|n| !n.is_empty())
+        .filter_map(|n| lower.strip_prefix(&n.to_lowercase()))
+        .min_by_key(|s| s.len());
+    if let Some(rest) = tail {
+        let greeting_text = rest.trim_start_matches(separator);
+        if greeting_text.is_empty() {
+            return "[群友刚点名叫你]".into();
+        }
+        if greeting(greeting_text) || social_question(greeting_text) {
+            return greeting_text.to_owned().into();
+        }
+    }
+    body.into()
+}
+
+// Only for messages already resolved by identify(). Never ask the model
+// to decide if an established group nickname is a different person.
 pub(super) fn addressed_text(cfg: &Value, input: &Value) -> String {
     let binding = text(input, "self_mention");
     let aliases = names(cfg, "owner_names")

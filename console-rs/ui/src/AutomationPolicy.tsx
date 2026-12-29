@@ -232,85 +232,88 @@ export function GroupPolicy({
           恢复继承
         </button>
       </div>
-      <small>留空沿用全局设置或默认值。修改只对当前群生效。</small>
-      <div className="au-fields">
-        <label>
-          活跃度
-          <select
-            className="input"
-            aria-label="活跃度"
-            value={value.mode ?? ''}
-            onChange={(e) => put({ mode: e.target.value as Overrides['mode'] })}
-          >
-            <option value="">继承</option>
-            {Object.entries(activity).map(([id, label]) => (
-              <option key={id} value={id}>
-                {label}
-              </option>
-            ))}
-          </select>
-        </label>
-        {numeric('threshold')}
-      </div>
-      <label className="au-instruction">
-        <span>
-          本群人格补充 <small>{Array.from(value.instruction || '').length} / 1200</small>
-        </span>
-        <textarea
-          aria-label="本群人格补充"
-          className="input"
-          rows={3}
-          placeholder="例如，回答交接问题时先说负责人，再说时间和进度。"
-          value={value.instruction ?? ''}
-          onChange={(e) => put({ instruction: e.target.value })}
-        />
-      </label>
-      <div className="au-advanced">
-        <div className="au-head">
-          <label htmlFor="au-semantic">
-            <Sparkles size={16} />
-            语义判断
+      <small>留空沿用默认或全局设置，保存后只对本群生效。</small>
+      <details id="au-criteria" name="au-intent" className="au-advanced">
+        <summary>
+          <Sparkles size={16} />
+          <span>评分与语义判断</span>
+          <small>
+            {value.mode ? activity[value.mode] : '默认活跃度'} ·{' '}
+            {value.threshold != null ? value.threshold + ' 分' : '默认门槛'}
+          </small>
+        </summary>
+        <div className="au-fields">
+          <label>
+            活跃度
+            <select
+              className="input"
+              aria-label="活跃度"
+              value={value.mode ?? ''}
+              onChange={(e) => put({ mode: e.target.value as Overrides['mode'] })}
+            >
+              <option value="">继承</option>
+              {Object.entries(activity).map(([id, label]) => (
+                <option key={id} value={id}>
+                  {label}
+                </option>
+              ))}
+            </select>
           </label>
-          {toggle('semantic', '语义判断')}
+          {numeric('threshold')}
         </div>
-        <small>
-          开启后，评分区间内的普通消息可交给当前模型判断。含蓄的追问还能在「会话衔接」里单独开启语义判断。
-        </small>
-        <div className="au-fields">
-          {numeric('semantic_low')}
-          {numeric('semantic_high')}
-          {numeric('semantic_confidence_pct')}
-        </div>
-        <small>默认要求模型至少有 75% 的把握。调高后会更少主动插话，明确 @ 本人不受影响。</small>
-      </div>
-      <div className="au-advanced">
-        <div className="au-fields">
-          <div>
-            <label className="au-check">
-              <input
-                type="checkbox"
-                checked={followup}
-                onChange={(e) => put({ followup_seconds: e.target.checked ? 180 : 0 })}
-              />
-              <MessagesSquare size={16} />
-              连续对话
+        <div className="au-advanced">
+          <div className="au-head">
+            <label htmlFor="au-semantic">
+              <Sparkles size={16} />
+              语义判断
             </label>
-            <small>同一成员在时限内追问时使用被动回复限额。填 0 关闭。</small>
+            {toggle('semantic', '语义判断')}
           </div>
-          {numeric('followup_seconds')}
+          <small>评分落在区间内时交给模型判断。含蓄追问可在「会话、合并与语气」里单独设置。</small>
+          <div className="au-fields">
+            {numeric('semantic_low')}
+            {numeric('semantic_high')}
+            {numeric('semantic_confidence_pct')}
+          </div>
+          <small>默认要求模型至少有 75% 的把握。调高后会更少主动插话，明确 @ 本人不受影响。</small>
         </div>
-        <div className="au-fields">
-          <label>对话对象判断{toggle('address_check', '对话对象判断')}</label>
-          <label>话题关联判断{toggle('topic_check', '话题关联判断')}</label>
-        </div>
-        <small>例如，群友转向老张提问时不插话，换了话题则重新判断。明确 @ 其他人仍会跳过。</small>
-      </div>
-      <SessionEditor value={value} put={put} />
-      <details className="au-advanced">
+      </details>
+      <details name="au-intent" className="au-advanced">
+        <summary>
+          <MessagesSquare size={16} />
+          <span>会话、合并与语气</span>
+          <small>连发合并 · 动态冷却 · 自然语气</small>
+        </summary>
+        <SessionEditor value={value} put={put} />
+      </details>
+      <details name="au-intent" className="au-advanced" id="au-followup">
         <summary>
           <Timer size={16} />
-          上下文与时间衰减
+          <span>连续对话与时间衰减</span>
+          <small>{value.followup_seconds ? value.followup_seconds + ' 秒' : '连续对话已关'}</small>
         </summary>
+        <div className="au-advanced">
+          <div className="au-fields">
+            <div>
+              <label className="au-check">
+                <input
+                  type="checkbox"
+                  checked={followup}
+                  onChange={(e) => put({ followup_seconds: e.target.checked ? 180 : 0 })}
+                />
+                <MessagesSquare size={16} />
+                连续对话
+              </label>
+              <small>同一成员在时限内追问时使用被动回复限额。填 0 关闭。</small>
+            </div>
+            {numeric('followup_seconds')}
+          </div>
+          <div className="au-fields">
+            <label>对话对象判断{toggle('address_check', '对话对象判断')}</label>
+            <label>话题关联判断{toggle('topic_check', '话题关联判断')}</label>
+          </div>
+          <small>例如，群友转向老张提问时不插话，换了话题则重新判断。明确 @ 其他人仍会跳过。</small>
+        </div>
         <div className="au-head au-setting">
           <label htmlFor="au-time_decay">根据消息间隔调整上下文</label>
           {toggle('time_decay', '时间衰减')}
@@ -329,10 +332,11 @@ export function GroupPolicy({
             </ol>
           )}
       </details>
-      <details className="au-advanced">
+      <details id="au-frequency" name="au-intent" className="au-advanced">
         <summary>
           <Clock3 size={16} />
-          回复频率与发送延时
+          <span>回复频率与发送延时</span>
+          <small>主动 / 被动 · 打字时间</small>
         </summary>
         <small>两种回复分别计数。间隔和次数填 0 表示不限。明确 @ 本人不受这两组限制。</small>
         <div className="au-action-line">
@@ -384,11 +388,31 @@ export function GroupPolicy({
           </div>
         </div>
       </details>
-      <details className="au-advanced" onToggle={(e) => setBindingOpen(e.currentTarget.open)}>
+      <details
+        name="au-intent"
+        className="au-advanced"
+        onToggle={(e) => setBindingOpen(e.currentTarget.open)}
+      >
         <summary>
           <ContactRound size={16} />
-          本群人格与说话风格
+          <span>本群人格与说话风格</span>
+          <small>
+            {value.persona_text ? '本群人格' : value.persona_id ? '已绑定人格卡' : '人格补充 · 措辞偏好'}
+          </small>
         </summary>
+        <label className="au-instruction">
+          <span>
+            本群人格补充 <small>{Array.from(value.instruction || '').length} / 1200</small>
+          </span>
+          <textarea
+            aria-label="本群人格补充"
+            className="input"
+            rows={3}
+            placeholder="例如，回答交接问题时先说负责人，再说时间和进度。"
+            value={value.instruction ?? ''}
+            onChange={(e) => put({ instruction: e.target.value })}
+          />
+        </label>
         {bindingOpen && <PersonaBinding key={chat} chat={chat} value={value} put={put} />}
         <label className="au-instruction">
           <span>
@@ -403,7 +427,7 @@ export function GroupPolicy({
             onChange={(e) => put({ persona_text: e.target.value })}
           />
         </label>
-        <small>填写后替代全局人格，上方的「本群人格补充」仍然有效。留空则沿用全局人格。</small>
+        <small>填写后替代全局人格。本群人格补充仍然有效。留空则沿用全局人格。</small>
         <div className="au-head au-setting">
           <label htmlFor="au-length">回复长度偏好</label>
           <select
@@ -429,10 +453,11 @@ export function GroupPolicy({
             ))}
         </div>
       </details>
-      <details className="au-advanced">
+      <details name="au-intent" className="au-advanced">
         <summary>
           <UsersRound size={16} />
-          成员熟悉程度
+          <span>成员熟悉程度</span>
+          <small>{Object.keys(value.member_familiarity ?? {}).length + ' 人单独设置'}</small>
         </summary>
         <small>只影响说话语气，不会改变允许接话的群与排除名单。数值越高，语气越熟络。</small>
         <Dial name="familiarity" value={value} put={put} />

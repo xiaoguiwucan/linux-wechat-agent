@@ -42,6 +42,7 @@ import { Settings } from './Settings'
 import { History as Registry } from './History'
 import { Automation } from './Automation'
 import { Tools } from './Tools'
+import { Groups } from './Groups'
 import { Inbox } from './Inbox'
 import { Talk } from './Talk'
 import { lazy, Suspense } from 'react'
@@ -54,10 +55,12 @@ const MemoryHub = lazy(() => import('./MemoryHub').then((m) => ({ default: m.Mem
 const SkillStudio = lazy(() => import('./SkillStudio').then((m) => ({ default: m.SkillStudio })))
 
 import './inbox.css'
+import './shell.css'
 
 const items = [
   { id: 'home', name: '工作概览', icon: LayoutDashboard, area: '工作空间' },
   { id: 'inbox', name: '消息中心', icon: MessagesSquare, area: '工作空间' },
+  { id: 'groups', name: '群组与成员', icon: Users, area: '工作空间' },
   { id: 'history', name: '消息归档', icon: History, area: '工作空间' },
   { id: 'automation', name: '自动接话', icon: Workflow, area: '智能助手' },
   { id: 'talk', name: '全局接话策略', icon: SlidersHorizontal, area: '智能助手' },
@@ -74,19 +77,34 @@ const items = [
   { id: 'logs', name: '运行日志', icon: ScrollText, area: '系统管理' },
   { id: 'settings', name: '系统设置', icon: Settings2, area: '系统管理' },
 ]
+const primary = [
+  { label: '日常', ids: ['home', 'inbox', 'groups', 'automation'] },
+  { label: '管理', ids: ['memory', 'tools', 'settings'] },
+]
 const groups = [
-  ['automation', 'talk', 'persona', 'test'],
+  ['inbox', 'history'],
+  ['automation', 'talk', 'persona', 'models', 'test'],
   ['memory', 'database', 'photos'],
   ['tools', 'skills'],
-  ['settings', 'notifications'],
+  ['settings', 'notifications', 'services', 'logs'],
 ]
-const parents: Record<string, string> = {
-  test: 'automation',
-  database: 'memory',
-  skills: 'tools',
-  notifications: 'settings',
+const parents = Object.fromEntries(groups.flatMap(([first, ...others]) => others.map((id) => [id, first])))
+const keywords: Record<string, string> = {
+  groups: '群聊 名单 群员 通讯录 成员 昵称',
+  automation: '回复 频率 规则 策略 接话设置',
+  test: '试聊 调试',
+  models: '大模型 API DeepSeek 密钥',
+  settings: '夜间 自动登录 守护 重启',
+  tools: '工具 搜索 联网 技能',
+  services: '诊断 健康 同步',
 }
-const route = () => items.find((i) => i.id === location.hash.slice(1)) ?? items[0]
+const quickItems = [
+  ...items,
+  { id: 'automation?view=settings', name: '群设置 · 接话规则与频率', icon: SlidersHorizontal },
+  { id: 'automation?view=simulate', name: '接话模拟', icon: Sparkles },
+  { id: 'automation?view=records', name: '记录与草稿', icon: History },
+]
+const route = () => items.find((i) => i.id === location.hash.slice(1).split('?')[0]) ?? items[0]
 const nav = (id: string) => {
   location.hash = id
 }
@@ -179,7 +197,31 @@ function Home({ live, data, onOpen, err }: HomeProps) {
       History,
     ],
   ] as const
-  const recent = d?.items?.slice(0, 4) || []
+  const recent = d?.items?.slice(0, 3) || []
+  const [guide, setGuide] = useState<boolean | null>(null)
+  const showGuide = guide ?? (data != null && !data?.active_rules)
+  const currentGroup = h && live?.group ? live.active : ''
+  const target = currentGroup ? '?chat=' + encodeURIComponent(currentGroup) : ''
+  const groupParam =
+    currentGroup && currentGroup === rule?.chat ? '&chat=' + encodeURIComponent(currentGroup) : ''
+  const steps = [
+    {
+      name: '登录微信',
+      hint: live?.logged_in ? '已登录' : '在微信桌面扫码',
+      done: live?.logged_in,
+      href: desktopLink,
+    },
+    { name: '选择群聊', hint: currentGroup || '在消息中心打开群聊', done: !!currentGroup, href: '#inbox' },
+    {
+      name: '连接模型',
+      hint: profile?.configured ? profile.model : '填写并测试 API',
+      done: profile?.configured,
+      href: '#models',
+    },
+    { name: '设置接话', hint: '核对群名，先试草稿', href: '#automation?view=settings' + groupParam },
+    { name: '模拟验证', hint: '不会发到群里', href: '#automation?view=simulate' + groupParam },
+  ]
+
   return (
     <div className="home">
       <section className="hero">
@@ -199,17 +241,49 @@ function Home({ live, data, onOpen, err }: HomeProps) {
             )}
           </h2>
           <p>{h ? '当前窗口可见 ' + live?.messages.length + ' 条消息' : '登录后可在消息中心查看微信会话'}</p>
-          <button className="btn primary" onClick={() => nav('inbox')}>
-            进入消息中心 <ArrowRight size={16} />
-          </button>
+          <div className="start-actions">
+            <a className="btn primary" href="#inbox">
+              进入消息中心 <ArrowRight size={15} />
+            </a>
+            {currentGroup && (
+              <a className="btn" href={'#groups' + target}>
+                群成员 <Users size={15} />
+              </a>
+            )}
+            <button
+              className="link"
+              aria-controls="guide"
+              aria-expanded={showGuide}
+              onClick={() => setGuide(!showGuide)}
+            >
+              <BookOpen size={15} /> 快速上手
+            </button>
+          </div>
         </div>
+      </section>
+      <section id="guide" className="panel guide" hidden={!showGuide} aria-label="快速上手">
+        <div className="guide-steps">
+          {steps.map(({ name, href, hint, done }, i) => (
+            <a href={href} key={name} target={i === 0 ? '_blank' : undefined} rel="noopener">
+              <span className={done ? 'ready' : ''}>{done ? <Check size={15} /> : i + 1}</span>
+              <div>
+                <b>{name}</b>
+                <small>{hint}</small>
+              </div>
+              <ChevronRight size={14} />
+            </a>
+          ))}
+        </div>
+        <p>
+          确认模拟结果后，在「自动接话」选择对应群，切到「自动发送」并保存。已启用的群会继续按原规则接话。
+        </p>
       </section>
       <div className="metrics">
         {[
           [MessagesSquare, '桌面会话', live?.sessions.length, 'inbox', 'jade'],
           [Radio, '监听收录', d?.received, 'history', 'blue'],
-          [FileText, '接话草稿', d?.drafts, 'history', 'purple'],
-          [Send, '已发送', d?.sent, 'logs', 'amber'],
+          [FileText, '接话草稿', d?.drafts, 'automation?view=records', 'purple'],
+          [Send, '已发送', d?.sent, 'automation?view=records', 'amber'],
         ].map(([I, title, n, id, tone]: any, i) => (
           <button className="metric panel" key={id + i} onClick={() => nav(id)}>
             <span className={'tile ' + tone}>
@@ -244,7 +318,7 @@ function Home({ live, data, onOpen, err }: HomeProps) {
             </div>
           </div>
           {live?.sessions
-            ?.slice(0, 6)
+            ?.slice(0, 5)
             .map((s, i) => <SessionRow key={s.name + i} row={s} hide={hide} onClick={() => onOpen(s)} />)}
           {!live?.sessions.length && (
             <div className="empty">
@@ -438,20 +512,21 @@ function App() {
             微信工作台<small>WeChat Agent</small>
           </div>
         </a>
-        <nav>
-          {['工作空间', '智能助手', '数据与扩展', '系统管理'].map((group) => (
+        <nav aria-label="主导航">
+          {primary.map(({ label: group, ids }) => (
             <div key={group} className="navgroup">
               <div className="nav-label">{group}</div>
-              {items
-                .filter((i) => i.area === group && !parents[i.id])
+              {ids
+                .map((id) => items.find((item) => item.id === id)!)
                 .map((i) => (
                   <a
                     key={i.id}
                     className={'navlink' + ((parents[id] || id) === i.id ? ' active' : '')}
-                    aria-current={id === i.id ? 'page' : undefined}
+                    aria-current={id === i.id ? 'page' : parents[id] === i.id ? 'location' : undefined}
                     href={'#' + i.id}
                     onClick={() => setDrawer(false)}
                     title={i.name}
+                    aria-label={i.name}
                   >
                     <i.icon size={18} />
                     <span>{i.name}</span>
@@ -468,7 +543,7 @@ function App() {
             </span>
             <div>
               <strong>本地服务</strong>
-              <small>Rust · v{data?.version || '0.10.0'}</small>
+              <small>Rust · v{data?.version || '0.11.0'}</small>
             </div>
             <i className={live ? 'dot' : 'dot quiet'} />
           </div>
@@ -527,6 +602,17 @@ function App() {
                 <h1>{page.name}</h1>
                 {id === 'home' && <span>{date}</span>}
               </div>
+              {groups
+                .filter((g) => g.includes(id))
+                .map((g) => (
+                  <nav aria-label="相关功能" className="workspace-tabs" key={g[0]}>
+                    {g.map((r) => (
+                      <a key={r} href={'#' + r} aria-current={id === r ? 'page' : undefined}>
+                        {items.find((i) => i.id === r)?.name}
+                      </a>
+                    ))}
+                  </nav>
+                ))}
               <a className="btn desktop-entry" target="_blank" rel="noopener" href={desktopLink}>
                 <Monitor size={16} />
                 微信桌面
@@ -534,17 +620,6 @@ function App() {
               </a>
             </div>
           )}
-          {groups
-            .filter((g) => g.includes(id))
-            .map((g) => (
-              <nav aria-label="相关功能" className="workspace-tabs" key={g[0]}>
-                {g.map((r) => (
-                  <a key={r} href={'#' + r} aria-current={id === r ? 'page' : undefined}>
-                    {items.find((i) => i.id === r)?.name}
-                  </a>
-                ))}
-              </nav>
-            ))}
           {err && (
             <div className="errorbar">
               <AlertCircle size={16} />
@@ -556,6 +631,7 @@ function App() {
           {id === 'inbox' && (
             <Inbox live={live} overview={data} open={open} busy={busy} refresh={refresh} notify={notify} />
           )}
+          {id === 'groups' && <Groups />}
           {id === 'models' && <Models onChange={refresh} />}
           {(id === 'settings' || id === 'services') && <Settings key={id} page={id} />}
           {(id === 'history' || id === 'logs') && <Registry key={id} page={id} />}
@@ -597,8 +673,10 @@ function App() {
             {live?.sessions
               .filter((s) => s.name.includes(q.trim()))
               .map((s, i) => <SessionRow key={i} row={s} hide onClick={() => open(s)} />)}
-            {items
-              .filter((i) => i.name.includes(q.trim()))
+            {quickItems
+              .filter((i) =>
+                (i.name + ' ' + (keywords[i.id] || '')).toLowerCase().includes(q.trim().toLowerCase()),
+              )
               .map((i) => (
                 <a className="palette-nav" href={'#' + i.id} key={i.id} onClick={() => setModal(false)}>
                   <i.icon size={17} />
