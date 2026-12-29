@@ -1,5 +1,5 @@
 //! Restricted Docker operations used by the diagnostics and desktop panels.
-//! Container identifiers and executable paths are fixed at compile time.
+//! Actions use fixed container names. A read-only probe also handles Compose gateway aliases.
 use super::schedule::Schedule;
 use super::{
     configuration::{load_json, patch},
@@ -240,7 +240,52 @@ pub(super) async fn controller(s: &App) -> R<Value> {
     )
 }
 
+fn compose_project(data: &Value) -> Option<&str> {
+    let project = data["Config"]["Labels"]["com.docker.compose.project"].as_str()?;
+    (!project.is_empty()
+        && project.len() <= 100
+        && project.as_bytes()[0].is_ascii_alphanumeric()
+        && project
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_".contains(&b)))
+    .then_some(project)
+}
+fn same_gateway(data: &Value, project: &str) -> bool {
+    compose_project(data) == Some(project)
+        && data["Config"]["Labels"]["com.docker.compose.service"] == "wechat-gateway"
+}
+async fn gateway_probe(client: &Client, project: &str) -> R<Option<Value>> {
+    let direct = describe(client, "wechat-gateway").await?;
+    if project.is_empty() || direct.as_ref().is_some_and(|d| same_gateway(d, project)) {
+        return Ok(direct);
+    }
+    for sep in ['-', '_'] {
+        let name = format!("{project}{sep}wechat-gateway{sep}1");
+        if let Some(gateway) = describe(client, &name)
+            .await?
+            .filter(|d| same_gateway(d, project))
+        {
+            return Ok(Some(gateway));
+        }
+    }
+    Ok(None)
+}
+#[cfg(test)]
+#[test]
+fn gateway_probe_scopes_generated_names_to_own_project() {
+    let mut d = json!({"Config":{"Labels":{"com.docker.compose.project":"test-agent","com.docker.compose.service":"wechat-gateway"}}});
+    assert!(same_gateway(&d, "test-agent"));
+    assert!(!same_gateway(&d, "other"));
+    d["Config"]["Labels"]["com.docker.compose.service"] = json!("other");
+    assert!(!same_gateway(&d, "test-agent"));
+    for name in ["", "-test", "a/b", "../", "a?b", "a#b"] {
+        d["Config"]["Labels"]["com.docker.compose.project"] = json!(name);
+        assert!(compose_project(&d).is_none());
+    }
+}
+
 pub(super) async fn suite() -> R<Value> {
+    let mut project = String::new();
     let c = docker()?;
     let mut list = vec![];
     for (id, name) in [
@@ -251,9 +296,16 @@ pub(super) async fn suite() -> R<Value> {
         ("wechat-gateway", "访问网关"),
     ] {
         let start = Instant::now();
-        let result = describe(&c, id).await;
+        let result = if id == "wechat-gateway" {
+            gateway_probe(&c, &project).await
+        } else {
+            describe(&c, id).await
+        };
         let available = result.is_ok();
         let data = result.ok().flatten().unwrap_or(Value::Null);
+        if id == "wechat-workspace" {
+            project = compose_project(&data).unwrap_or_default().to_string();
+        }
         let state = &data["State"];
         let running = state["Running"] == true;
         let healthy = running
