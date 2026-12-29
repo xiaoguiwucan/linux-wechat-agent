@@ -97,6 +97,7 @@ class WeChatTree:
 
     def point(self, node: dict) -> tuple[int, int]:
         """Map a visible control from AT-SPI root coordinates to screen pixels."""
+        node = node.get("_source_node", node)
         if not any(n is node for n, _ in self._nodes) or not _enabled(node):
             raise ValueError("微信控件已失效或不可用")
         x, y, w, h = _rect(node.get("bounds"))
@@ -128,14 +129,42 @@ class WeChatTree:
     @property
     def input(self) -> dict | None:
         # The Send button may be disabled while the composer is empty.
-        has_send = any(_role(n) in _BUTTONS and _name(n) in {"发送", "Send"} for n, _ in self._controls)
-        return _unique(
+        send = self.button(("发送", "Send")) or _unique(
+            n for n, _ in self._controls if _role(n) in _BUTTONS and _name(n) in {"发送", "Send"}
+        )
+        selected = self.selected_title()
+        node = _unique(
             n for n, parents in self._controls
             if _role(n) in _EDITORS and _enabled(n) and n.get("states", {}).get("editable")
             and not self._is_search(n, parents)
             and (_name(n) in _COMPOSER or any(_name(p) in _COMPOSER for p in parents)
-                 or (not _name(n) and has_send))
+                 or (send and (not _name(n) or _name(n) == selected)))
         )
+        # Qt exposes an empty document as null. Require independent evidence
+        # from the disabled Send button before treating null as an empty draft.
+        if node and node.get("text") is None and send and send["states"].get("enabled") is False:
+            return {**node, "text": "", "_source_node": node}
+        return node
+
+    def selected_title(self) -> str:
+        item = _unique(n for n in self._rows(_SESSIONS) if n.get("states", {}).get("selected"))
+        return next(_row_lines(item), "").strip() if item else ""
+
+    def qt_title(self) -> str:
+        """4.1.13 exposes a label 'Group(N)' with children 'Group' and '(N)'."""
+        titles = []
+        for n, parents in self._controls:
+            if _role(n) not in _LABELS or any(_role(p) in _LABELS for p in parents):
+                continue
+            children = [c for c in n.get("children", []) if _role(c) in _LABELS]
+            if len(children) != 2 or not re.fullmatch(r"[（(]\d+[）)]", _label(children[1])):
+                continue
+            name = _label(children[0])
+            if name and _label(n).replace(" ", "") == (name + _label(children[1])).replace(" ", ""):
+                titles.append(name)
+        if len(titles) > 1:
+            raise ValueError("微信群标题不唯一")
+        return titles[0] if titles else ""
 
     @property
     def login(self) -> bool:
@@ -176,6 +205,9 @@ class WeChatTree:
 
     def has_title(self, name: str) -> bool:
         target = name.strip()
+        selected = self.selected_title()
+        if selected and selected != target:
+            return False
         # Establish the authoritative title before comparing it to the request.
         # A heading in a profile pane must not override the conversation header.
         headers = {id(n) for n, _ in self._controls
@@ -187,7 +219,17 @@ class WeChatTree:
         else:
             titles = [_label(n) for n, parents in self._controls
                       if _role(n) == "heading" and not any(_name(p) for p in parents[1:])]
-        return bool(target and titles == [target])
+        if headers or titles:
+            return bool(target and titles == [target])
+        # The real client names its edit field after the active session.
+        # Require agreement between independent elements, never the preview.
+        editor = self.input
+        group = self.qt_title()
+        if not target or not editor or _name(editor) != target or selected != target:
+            return False
+        if group:
+            return group == target
+        return any(_role(n) in _LABELS and _label(n) == target for n, _ in self._controls)
 
     def mention(self, alias: str, display: str) -> dict | None:
         account = alias.strip().lstrip("@")

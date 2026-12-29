@@ -27,7 +27,7 @@ import zipfile
 from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
-from http.client import HTTPSConnection, HTTPConnection
+from http.client import HTTPException, HTTPSConnection, HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlparse
@@ -44,9 +44,9 @@ from message_parse import message_index_text
 from message_parse import split_group_sender
 from ai_memory_core import search_chunks
 if __package__:
-    from . import desktop_control
+    from . import desktop_control, desktop_policy
 else:
-    import desktop_control
+    import desktop_control, desktop_policy
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 BUILTIN_SKILLS_DIR = Path(__file__).resolve().parent / "builtin_skills"
@@ -166,7 +166,7 @@ DEFAULT_CONFIG = {
     },
     "chat_reply_settings": {},
     "login_guard": {
-        "enabled": True,
+        "enabled": False,
         "check_interval_seconds": 60,
         "stale_sync_minutes": 5,
         "auto_click_relogin": True,
@@ -295,6 +295,7 @@ SEMANTIC_LOCK = threading.Lock()
 AUTO_REPLY_STATE_LOCK = threading.RLock()
 IMAGE_AUTO_STATE_LOCK = threading.RLock()
 LOGIN_GUARD_LOCK = threading.RLock()
+DESKTOP_SETTINGS_LOCK = threading.RLock()
 SYSTEM_LOG_LOCK = threading.RLock()
 WECHAT_SEND_LOCK = threading.Lock()
 AUTO_REPLY_CYCLE_LOCK = threading.Lock()
@@ -872,7 +873,7 @@ def sanitize_config(payload: dict, current: dict) -> dict:
         if not notify_token and raw.get("notify_token_configured"):
             notify_token = str(current_guard.get("notify_token") or "").strip()
         result["login_guard"] = {
-            "enabled": bool(raw.get("enabled", current_guard.get("enabled", True))),
+            "enabled": bool(raw.get("enabled", current_guard.get("enabled", False))),
             "check_interval_seconds": clamp_int(
                 raw.get("check_interval_seconds"),
                 current_guard.get("check_interval_seconds", 60),
@@ -941,6 +942,11 @@ def sanitize_config(payload: dict, current: dict) -> dict:
 
 
 def save_config(payload: dict) -> dict:
+    with DESKTOP_SETTINGS_LOCK:
+        return _save_config(payload)
+
+
+def _save_config(payload: dict) -> dict:
     current = read_config()
     save_source = str((payload or {}).get("_save_source") or "").strip()
     was_active = bool(auto_reply_activation_state(current).get("active"))
@@ -952,7 +958,10 @@ def save_config(payload: dict) -> dict:
             agent["enabled"] = True
             agent["auto_reply_enabled"] = True
             sanitized["agent"] = agent
+    guard_was_enabled = current["login_guard"]["enabled"]
     merged = normalize_config(merge_dicts(current, sanitized))
+    if merged["login_guard"]["enabled"] and not guard_was_enabled:
+        ensure_guard_available()
     write_json(CONFIG_FILE, merged)
     is_active = bool(auto_reply_activation_state(merged).get("active"))
     if save_source == "auto_reply" and is_active and not was_active:
@@ -3206,8 +3215,58 @@ def run_x11_controller(args: list[str], timeout: int = 20) -> dict:
     }
 
 
+def desktop_helper(script: str, args: list[str]) -> dict:
+    """Run an allowlisted helper in the GUI user's session, without a shell."""
+    uid = os.getenv("WECHAT_DESKTOP_UID", "1000")
+    if script not in {"desktop_policy", "wechat_popup"} or not re.fullmatch(r"[1-9][0-9]{0,8}", uid):
+        raise ValueError("微信桌面用户或辅助程序配置无效")
+    failure = {"ok": False, "error": "无法读取微信桌面，请检查容器、桌面用户及控制器挂载"}
+    try:
+        status, data = docker_api_request(
+            "POST", f"/containers/{quote(WECHAT_CONTAINER, safe='')}/exec",
+            {"AttachStdout": True, "AttachStderr": True, "Tty": False, "User": uid,
+             "Cmd": ["/usr/bin/python3", "-I", "-B", f"/opt/wechat-controller/{script}.py", *args]}, timeout=5,
+        )
+        if status != 201 or not isinstance(data, dict) or not data.get("Id"):
+            return failure
+        output = docker_exec_start(data["Id"], timeout=8)
+        result = json.loads(output.strip().splitlines()[-1])
+        if isinstance(result, dict) and type(result.get("ok")) is bool:
+            return result
+    except (OSError, ValueError, IndexError, RuntimeError, HTTPException):
+        pass
+    return failure
+
+
+def lookup_wechat_popup(query: dict) -> dict:
+    return desktop_helper("wechat_popup", [b64_arg(json.dumps(query, ensure_ascii=False))])
+
+
+def desktop_settings() -> dict:
+    with DESKTOP_SETTINGS_LOCK:
+        return desktop_helper("desktop_policy", ["status"])
+
+
+def save_desktop_settings(settings: dict) -> dict:
+    with DESKTOP_SETTINGS_LOCK:
+        checked = desktop_policy.validate(settings)
+        if (checked["auto_login"] or checked["nightly_restart"]) and read_config()["login_guard"]["enabled"]:
+            raise ValueError("请先关闭并保存 Agent 登录守护")
+        return desktop_helper("desktop_policy", ["apply", b64_arg(json.dumps(checked))])
+
+
+def ensure_guard_available() -> None:
+    policy = desktop_settings()
+    if not policy.get("ok"):
+        raise ValueError("无法核对微信桌面设置，已暂停登录守护")
+    settings = desktop_policy.validate(policy["settings"])
+    if settings["auto_login"] or settings["nightly_restart"] or policy.get("running"):
+        raise ValueError("请先关闭并保存 Selkies 自动登录和夜间重启")
+
+
 def run_wechat_controller(args: list[str], timeout: int = 20, **context) -> dict:
-    return desktop_control.dispatch(args, run_x11_controller, timeout=timeout, **context)
+    return desktop_control.dispatch(args, run_x11_controller, timeout=timeout,
+                                    popup_lookup=lookup_wechat_popup, **context)
 
 
 def opened_context(verified: dict, target: str) -> dict:
@@ -3680,6 +3739,14 @@ def paste_reply_to_wechat(
     can_blue_mention = bool(
         mention_alias and mention_info.get("mention_alias_source") in {"alias", "latin_name"}
     )
+    display = clean_contact_text(mention_info.get("group_nickname") or mention_info.get("display"))
+    if mention_required and not can_blue_mention and display:
+        # Only the semantic controller can verify a native mention by nickname alone.
+        mode = os.getenv("WECHAT_CONTROL_BACKEND", "auto")
+        if mode == "pelorus" or (mode == "auto" and os.getenv("PELORUS_BASE_URL")):
+            mention_alias = display
+            can_blue_mention = True
+            mention_info.update(mention_alias=display, mention_alias_source="display", can_blue_mention=True)
     if mention_required and not can_blue_mention:
         return wechat_send_failure(
             "微信蓝色@准备失败，已按要求不发送",
@@ -3748,6 +3815,11 @@ def paste_reply_to_wechat(
                 "0",
             ]
         context = opened_context(verified, target_name)
+        if mention_info.get("mention_alias_source") == "display" and context["backend"] != "pelorus":
+            return wechat_send_failure(
+                "微信蓝色@准备失败，已按要求不发送", "仅 Pelorus 可按群昵称核对原生提及",
+                chat_username=chat_username, chat_display_name=target_name, details={"stage": "mention_prepare"},
+            )
         result = run_wechat_controller(controller_args, timeout=35, **context)
         paste_attempts.append({"attempt": attempt + 1, "paste": result})
         if not result.get("ok") and result.get("backend") == "pelorus":
@@ -3856,7 +3928,9 @@ def paste_reply_to_wechat(
             chat_display_name=target_name,
             details=details,
         )
-    context.update(expected=reply_text, mention=(result.get("controller", {}).get("mention") or {}).get("display", ""))
+    selected_mention = result.get("controller", {}).get("mention") or {}
+    context.update(expected=reply_text, mention=selected_mention.get("display", ""),
+                   rich_mention=bool(selected_mention.get("rich")))
     if not input_verify or not input_verify.get("ok") or needs_forced_reopen:
         clear_result = run_wechat_controller(["clear"], timeout=15, **context)
         details = {
@@ -5236,7 +5310,7 @@ def iso_age_seconds(value: str) -> float | None:
 def login_guard_default_state() -> dict:
     return {
         "ok": True,
-        "enabled": True,
+        "enabled": False,
         "phase": "unknown",
         "last_checked_at": "",
         "last_online_at": "",
@@ -5273,7 +5347,7 @@ def public_login_guard_state(config: dict | None = None) -> dict:
     config = config or read_config()
     guard = config.get("login_guard", {})
     state = login_guard_state()
-    state["enabled"] = bool(guard.get("enabled", True))
+    state["enabled"] = bool(guard.get("enabled", False))
     state["notify_repeat_minutes"] = clamp_int(guard.get("notify_repeat_minutes"), 10, 1, 1440)
     state["check_interval_seconds"] = clamp_int(guard.get("check_interval_seconds"), 60, 15, 3600)
     state["notify_configured"] = bool(str(guard.get("notify_webhook_url") or "").strip())
@@ -5402,9 +5476,13 @@ def should_repeat_login_notice(config: dict, state: dict, force_notify: bool = F
 
 
 def login_guard_once(config: dict | None = None, force_action: bool = False, force_notify: bool = False) -> dict:
-    config = config or read_config()
+    with DESKTOP_SETTINGS_LOCK:
+        return _login_guard_once(config or read_config(), force_action, force_notify)
+
+
+def _login_guard_once(config: dict, force_action: bool, force_notify: bool) -> dict:
     guard = config.get("login_guard", {})
-    if not guard.get("enabled", True) and not force_action:
+    if not guard.get("enabled", False):
         state = write_login_guard_state(
             {"ok": True, "enabled": False, "phase": "disabled", "last_checked_at": now_iso(), "last_error": ""}
         )
@@ -5432,6 +5510,13 @@ def login_guard_once(config: dict | None = None, force_action: bool = False, for
         write_login_guard_state({"ok": False, "phase": "unknown", "last_checked_at": checked_at,
                                  "last_error": controller.get("error"), "details": details})
         return {"ok": False, "skipped": True, "reason": "controller_unavailable",
+                "state": public_login_guard_state(config)}
+    try:
+        ensure_guard_available()
+    except ValueError as exc:
+        write_login_guard_state({"ok": False, "phase": "paused", "last_checked_at": checked_at,
+                                 "last_error": str(exc)})
+        return {"ok": False, "skipped": True, "reason": "desktop_policy", "error": str(exc),
                 "state": public_login_guard_state(config)}
     login_window = controller["controller"].get("login_window", False)
     if probe.get("ok") and not login_window and not force_action:
@@ -5540,12 +5625,17 @@ def login_guard_loop() -> None:
             guard = config.get("login_guard", {})
             sleep_seconds = clamp_int(guard.get("check_interval_seconds"), 60, 15, 3600)
             state = login_guard_state()
+            if not guard.get("enabled", False):
+                if state.get("phase") != "disabled":
+                    login_guard_once()
+                time.sleep(10)
+                continue
             last_epoch = float(state.get("last_loop_epoch") or 0)
             if last_epoch and last_epoch + sleep_seconds > time.time():
                 time.sleep(5)
                 continue
             write_login_guard_state({"last_loop_epoch": time.time()})
-            login_guard_once(config)
+            login_guard_once()
         except Exception as exc:
             write_login_guard_state(
                 {"ok": False, "phase": "error", "last_checked_at": now_iso(), "last_error": str(exc)}
@@ -16717,6 +16807,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if parsed.path == "/api/controller/status":
                 json_response(self, controller_status())
+            elif parsed.path == "/api/desktop-settings":
+                result = desktop_settings()
+                json_response(self, result, 200 if result.get("ok") else 503)
             elif parsed.path == "/api/status":
                 json_response(self, api_status(str(query.get("chat", [""])[0] or "").strip()))
             elif parsed.path == "/api/status-lite":
@@ -16828,12 +16921,19 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             config = read_config()
-            if parsed.path == "/api/config":
-                json_response(self, {"ok": True, "config": save_config(payload)})
+            if parsed.path in {"/api/config", "/api/desktop-settings"}:
+                try:
+                    if parsed.path == "/api/config":
+                        result = {"ok": True, "config": save_config(payload)}
+                    else:
+                        result = save_desktop_settings(payload)
+                except ValueError as exc:
+                    result = {"ok": False, "error": str(exc)}
+                json_response(self, result, 200 if result.get("ok") else 400)
             elif parsed.path == "/api/test-llm":
                 if payload.get("config"):
-                    config = normalize_config(merge_dicts(config, sanitize_config(payload["config"], config)))
-                    write_json(CONFIG_FILE, config)
+                    save_config(payload["config"])
+                    config = read_config()
                 profile = active_profile(config)
                 result = request_llm(profile, payload.get("prompt") or "", build_agent_system_prompt(config))
                 write_json(STATUS_FILE, result)
@@ -16968,7 +17068,7 @@ class Handler(BaseHTTPRequestHandler):
                 result = auto_reply_once(config)
                 json_response(self, result, 200 if result.get("ok") else 502)
             elif parsed.path == "/api/login-guard/run-once":
-                result = login_guard_once(config, force_action=bool(payload.get("force_action")), force_notify=bool(payload.get("force_notify")))
+                result = login_guard_once(force_action=bool(payload.get("force_action")), force_notify=bool(payload.get("force_notify")))
                 json_response(self, result, 200 if result.get("ok") else 502)
             elif parsed.path == "/api/clawbot/start":
                 result = clawbot_start()

@@ -50,6 +50,7 @@ h4 { color: var(--muted); font-size: 13px; margin: 0 0 10px; }
   position: sticky;
   top: 0;
   height: 100vh;
+  overflow-y: auto;
   padding: 22px;
   border-right: 1px solid var(--line);
   background: rgba(255, 255, 255, .025);
@@ -3840,8 +3841,9 @@ mark {
 .login-guard-status.ok { border-color: rgba(155,244,210,.25); background: rgba(155,244,210,.07); }
 .login-guard-status.warn { border-color: rgba(255,211,123,.26); background: rgba(255,211,123,.06); }
 .login-guard-status.bad { border-color: rgba(255,125,125,.32); background: rgba(255,125,125,.075); }
-.controller-status { flex-wrap: wrap; }
-.controller-status > div { flex: 1 1 200px; overflow-wrap: anywhere; }
+.controller-panel { grid-column: 1 / -1; min-width: 0; }
+.controller-status { flex-wrap: wrap; margin: 0; }
+.controller-status > div[role="status"] { flex: 1 1 200px; overflow-wrap: anywhere; }
 .controller-status button { flex-shrink: 0; }
 .login-guard-status strong,
 .login-guard-status span { display: block; }
@@ -4149,12 +4151,48 @@ textarea { resize: vertical; }
   align-items: end;
 }
 .login-guard-grid .span-2 { grid-column: span 2; }
+[data-page="settings"] .panel-head { flex-wrap: wrap; }
+[data-page="settings"] .panel-head > div:first-child { flex: 1 1 320px; }
+[data-page="settings"] fieldset { margin: 0; border: 0; min-width: 0; padding: 0; }
+[data-page="settings"] input { accent-color: var(--accent); }
+[data-page="settings"] :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+[data-page="settings"] :is(input, button):disabled { cursor: not-allowed; opacity: .55; }
+.desktop-panel { min-width: 0; }
+#desktopFields, .desktop-times {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.desktop-option {
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  gap: 10px;
+  padding: 14px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+}
+.desktop-option .switch-label { font-weight: 700; cursor: pointer; }
+.desktop-option .switch-label:has(:checked) {
+  background: rgba(155,244,210,.08);
+  border-color: rgba(155,244,210,.25);
+  color: var(--accent);
+}
+.desktop-option p, .settings-hint { font-size: 13px; color: var(--muted-2); }
+.settings-hint { margin-top: 12px; overflow-wrap: anywhere; }
+.settings-hint.warn { color: var(--warn); }
+@media (max-width: 1000px) {
+  #desktopFields { grid-template-columns: 1fr; }
+}
+@media (max-width: 440px) {
+  .desktop-times { grid-template-columns: 1fr; }
+}
 .clawbot-status {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 10px;
 }
 .clawbot-status div {
+  min-width: 0;
   min-height: 70px;
   border-radius: 12px;
   padding: 10px;
@@ -4165,6 +4203,7 @@ textarea { resize: vertical; }
 .clawbot-status strong { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .clawbot-status span { color: var(--muted); font-size: 12px; font-weight: 850; }
 .clawbot-status strong { margin-top: 5px; font-size: 15px; }
+#clawbotUrlHint { white-space: normal; overflow-wrap: anywhere; }
 .clawbot-status strong.ok { color: var(--accent); }
 .clawbot-status strong.warn { color: var(--warn); }
 .clawbot-bots {

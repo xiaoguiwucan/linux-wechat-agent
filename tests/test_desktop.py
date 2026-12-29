@@ -63,8 +63,8 @@ class Screen:
 
     def type_text(self, text, replace=False):
         self.events.append(("type", text))
-        if self.focused == "search" and replace:
-            self.query = text
+        if self.focused == "search":
+            self.query = text if replace else self.query + text
         else:
             self.draft += text
 

@@ -30,6 +30,7 @@
           <button type="button" data-view="photos">照片库 <span id="navPhotoCount">--</span></button>
           <button type="button" data-view="logs">日志 <span id="navLogCount">--</span></button>
           <button type="button" data-view="test">测试 <span></span></button>
+          <button type="button" data-view="settings">设置 <span></span></button>
         </nav>
 
         <div></div>
@@ -70,7 +71,7 @@
           <article class="card stat"><label>消息索引</label><strong id="memoryBadge">--</strong><small id="syncHint">5 秒增量同步</small></article>
           <article class="card stat"><label>模型</label><strong id="modelHealth">--</strong><small id="modelHint">等待检测</small></article>
           <article class="card stat"><label>服务</label><strong id="runMode">--</strong><small id="talkHint">等待检测</small></article>
-          <article id="loginGuardCard" class="card stat"><label>登录守护</label><strong id="loginGuardPhase">--</strong><small id="loginGuardHint">等待检测</small></article>
+          <article id="loginGuardCard" class="card stat"><label>Agent 登录守护</label><strong id="loginGuardPhase">--</strong><small id="loginGuardHint">等待检测</small></article>
         </section>
 
         <section class="page active" data-page="overview">
@@ -213,62 +214,17 @@
                 </div>
               </aside>
 
-              <article class="card panel login-guard-panel">
-                <div class="panel-head">
-                  <div>
-                    <h3>微信登录守护</h3>
-                    <p>掉线时自动点击“我知道了”和“登录”，然后通过 Clawbot 提醒你在手机微信确认。</p>
-                  </div>
-                  <div class="button-row">
-                    <button id="loginGuardRunBtn" class="btn" type="button">检查一次</button>
-                    <button id="saveLoginGuardBtn" class="btn primary" type="button">保存守护</button>
-                  </div>
-                </div>
+              <article class="card panel controller-panel">
                 <div id="controllerStatus" class="login-guard-status controller-status">
                   <div role="status" aria-live="polite">
                     <strong id="controllerTitle">微信桌面控制</strong>
                     <span id="controllerDetail">仅查看窗口和控件状态，不会点击登录或发送消息。</span>
                   </div>
-                  <button id="controllerCheckBtn" class="btn tiny" type="button">检测控制器</button>
-                </div>
-                <div class="login-guard-grid">
-                  <label class="switch-label"><input id="loginGuardEnabled" type="checkbox" /><span>启用登录守护</span></label>
-                  <label class="switch-label"><input id="loginGuardAutoClick" type="checkbox" /><span>掉线自动点登录</span></label>
-                  <label class="switch-label"><input id="loginGuardNotifyEnabled" type="checkbox" /><span>启用 Clawbot 通知</span></label>
-                  <label class="switch-label"><input id="loginGuardRecoveryNotify" type="checkbox" /><span>恢复后通知一次</span></label>
-                  <label><span>检测间隔 秒</span><input id="loginGuardCheckInterval" type="number" min="15" max="3600" step="5" /></label>
-                  <label><span>同步停滞判定 分钟</span><input id="loginGuardStaleMinutes" type="number" min="1" max="1440" step="1" /></label>
-                  <label><span>未处理重复提醒 分钟</span><input id="loginGuardRepeatMinutes" type="number" min="1" max="1440" step="1" /></label>
-                  <label><span>通知通道</span><select id="loginGuardChannel"><option value="clawbot_http">Clawbot HTTP</option><option value="generic_webhook">通用 Webhook</option></select></label>
-                  <label class="span-2"><span>Clawbot URL</span><input id="loginGuardWebhookUrl" autocomplete="off" placeholder="http://NAS:26322/bots/{bot_id}/messages" /></label>
-                  <label><span>目标 / bot_id 备注</span><input id="loginGuardNotifyTarget" autocomplete="off" placeholder="可留空" /></label>
-                  <label><span>API Token</span><input id="loginGuardNotifyToken" type="password" autocomplete="off" placeholder="留空则保持已保存 token" /></label>
-                  <label class="span-2 textarea-label"><span>通知文案</span><textarea id="loginGuardTemplate" rows="3"></textarea></label>
-                </div>
-              </article>
-
-              <article class="card panel clawbot-panel">
-                <div class="panel-head">
-                  <div>
-                    <h3>Clawbot 通知登录</h3>
-                    <p>在 8078 内启动 Clawbot、扫码登录，并自动回填到登录守护通知配置。</p>
-                  </div>
                   <div class="button-row">
-                    <button id="clawbotStartBtn" class="btn" type="button">启动服务</button>
-                    <button id="clawbotLoginBtn" class="btn primary" type="button">开始扫码</button>
-                    <button id="clawbotApplyBtn" class="btn" type="button">应用到守护</button>
-                    <button id="clawbotRefreshBtn" class="btn" type="button">刷新</button>
+                    <button id="controllerCheckBtn" class="btn tiny" type="button">检测控制器</button>
+                    <button data-view-jump="settings" class="btn tiny" type="button">登录与重启设置</button>
                   </div>
                 </div>
-                <div class="clawbot-status">
-                  <div><span>容器</span><strong id="clawbotContainerState">--</strong></div>
-                  <div><span>登录账号</span><strong id="clawbotBotCount">--</strong></div>
-                  <div><span>端口</span><strong id="clawbotPort">--</strong></div>
-                  <div><span>通知地址</span><strong id="clawbotUrlHint">--</strong></div>
-                </div>
-                <div id="clawbotBots" class="clawbot-bots"></div>
-                <pre id="clawbotQr" class="clawbot-qr">点击“开始扫码”后，这里会显示微信二维码。</pre>
-                <div id="clawbotHint" class="clawbot-hint">扫码授权后，请用该微信给“微信ClawBot”发一条消息激活 API。</div>
               </article>
 
               <article class="card panel logs-panel">
@@ -297,6 +253,91 @@
               </article>
             </section>
           </section>
+        </section>
+
+        <section class="page" data-page="settings">
+          <div class="service-status-layout">
+            <article class="card panel desktop-panel">
+              <div class="panel-head">
+                <div>
+                  <h3>微信桌面 · Selkies</h3>
+                  <p>保存后更新夜间计划，自动登录从下次定时启动微信或容器启动时生效。保存不会立即重启或登录。</p>
+                </div>
+                <div class="button-row">
+                  <span id="desktopRunning" class="pill">读取中</span>
+                  <button id="saveDesktopBtn" class="btn primary" type="button" disabled>保存桌面设置</button>
+                </div>
+              </div>
+              <fieldset id="desktopFields" aria-label="微信桌面设置" disabled>
+                <div class="desktop-option">
+                  <label class="switch-label"><input id="desktopAutoLogin" type="checkbox" /><span>启动时自动登录</span></label>
+                  <p>仅在微信启动时尝试登录已记住的账号。若微信要求扫码或手机确认，仍需手动完成。</p>
+                  <label><span>启动后等待（1–60 秒）</span><input id="desktopDelay" type="number" min="1" max="60" step="1" required /></label>
+                </div>
+                <div class="desktop-option">
+                  <label class="switch-label"><input id="desktopNightlyRestart" type="checkbox" /><span>夜间自动重启微信</span></label>
+                  <p>每天按 <strong id="desktopTimezone">Asia/Shanghai</strong> 时间停止并重新启动微信。停机间隔为 2 分钟至 12 小时，可跨午夜。期间微信离线，飞牛和容器保持运行。</p>
+                  <div class="desktop-times">
+                    <label><span>停止时间</span><input id="desktopStop" type="time" required /></label>
+                    <label><span>启动时间</span><input id="desktopStart" type="time" required /></label>
+                  </div>
+                </div>
+              </fieldset>
+              <p id="desktopHint" class="settings-hint" role="status">正在读取微信桌面设置…</p>
+            </article>
+
+            <article class="card panel login-guard-panel">
+              <div class="panel-head">
+                <div>
+                  <h3>Agent 登录守护（旧版）</h3>
+                  <p>持续检查消息同步情况。同步停滞时会检查微信窗口，可自动点击登录，并通过 Clawbot 或 Webhook 提醒你在手机上确认。</p>
+                </div>
+                <div class="button-row">
+                  <button id="loginGuardRunBtn" disabled class="btn" type="button">检查一次</button>
+                  <button id="saveLoginGuardBtn" disabled class="btn primary" type="button">保存守护</button>
+                </div>
+              </div>
+              <fieldset class="login-guard-grid" id="loginGuardFields" aria-label="Agent 登录守护" disabled>
+                <label class="switch-label"><input id="loginGuardEnabled" type="checkbox" /><span>启用登录守护</span></label>
+                <label class="switch-label"><input id="loginGuardAutoClick" type="checkbox" /><span>掉线自动点登录</span></label>
+                <label class="switch-label"><input id="loginGuardNotifyEnabled" type="checkbox" /><span>启用 Clawbot 通知</span></label>
+                <label class="switch-label"><input id="loginGuardRecoveryNotify" type="checkbox" /><span>恢复后通知一次</span></label>
+                <label><span>检测间隔 秒</span><input id="loginGuardCheckInterval" type="number" min="15" max="3600" step="5" /></label>
+                <label><span>同步停滞判定 分钟</span><input id="loginGuardStaleMinutes" type="number" min="1" max="1440" step="1" /></label>
+                <label><span>未处理重复提醒 分钟</span><input id="loginGuardRepeatMinutes" type="number" min="1" max="1440" step="1" /></label>
+                <label><span>通知通道</span><select id="loginGuardChannel"><option value="clawbot_http">Clawbot HTTP</option><option value="generic_webhook">通用 Webhook</option></select></label>
+                <label class="span-2"><span>Clawbot URL</span><input id="loginGuardWebhookUrl" autocomplete="off" placeholder="http://NAS:26322/bots/{bot_id}/messages" /></label>
+                <label><span>目标 / bot_id 备注</span><input id="loginGuardNotifyTarget" autocomplete="off" placeholder="可留空" /></label>
+                <label><span>API Token</span><input id="loginGuardNotifyToken" type="password" autocomplete="off" placeholder="留空则保持已保存 token" /></label>
+                <label class="span-2 textarea-label"><span>通知文案</span><textarea id="loginGuardTemplate" rows="3"></textarea></label>
+              </fieldset>
+              <p id="loginGuardSaveHint" class="settings-hint" role="status"></p>
+            </article>
+
+            <article class="card panel clawbot-panel">
+              <div class="panel-head">
+                <div>
+                  <h3>Clawbot 通知登录</h3>
+                  <p>在 8078 内启动 Clawbot、扫码登录，并自动回填到登录守护通知配置。</p>
+                </div>
+                <div class="button-row">
+                  <button id="clawbotStartBtn" class="btn" type="button">启动服务</button>
+                  <button id="clawbotLoginBtn" class="btn primary" type="button">开始扫码</button>
+                  <button id="clawbotApplyBtn" class="btn" type="button">应用到守护</button>
+                  <button id="clawbotRefreshBtn" class="btn" type="button">刷新</button>
+                </div>
+              </div>
+              <div class="clawbot-status">
+                <div><span>容器</span><strong id="clawbotContainerState">--</strong></div>
+                <div><span>登录账号</span><strong id="clawbotBotCount">--</strong></div>
+                <div><span>端口</span><strong id="clawbotPort">--</strong></div>
+                <div><span>通知地址</span><strong id="clawbotUrlHint">--</strong></div>
+              </div>
+              <div id="clawbotBots" class="clawbot-bots"></div>
+              <pre id="clawbotQr" class="clawbot-qr">点击“开始扫码”后，这里会显示微信二维码。</pre>
+              <div id="clawbotHint" class="clawbot-hint">扫码授权后，请用该微信给“微信ClawBot”发一条消息激活 API。</div>
+            </article>
+          </div>
         </section>
 
         <section class="page" data-page="models">

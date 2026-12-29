@@ -36,8 +36,9 @@ def field_text(node):
 class Desktop:
     """One command. Never reuse an element from a previous window or UI state."""
 
-    def __init__(self, client, snapshot, target="", expected_id=None):
+    def __init__(self, client, snapshot, target="", expected_id=None, popup_lookup=None):
         self.client = client
+        self.popup_lookup = popup_lookup
         self.window = main_window(snapshot)
         self.id = self.window["id"]
         self.target = target
@@ -76,6 +77,50 @@ class Desktop:
         self.client.click(*point)
         return point
 
+    def utility(self):
+        """Select only the current WeChat window's own transient popup."""
+        if not self.popup_lookup or not self.window.get("pid"):
+            return None
+        matches = [u for u in self.client.desktop()["windows"] if u.get("type") == "utility"
+                   and u.get("mapped") and u.get("parent") == self.id
+                   and u.get("pid") == self.window["pid"] and u.get("app_id") == self.window["app_id"]]
+        if len(matches) > 1:
+            raise ValueError("微信弹窗不唯一")
+        return matches[0] if matches else None
+
+    def click_candidate(self, kind, name, alias="", *, query):
+        """Prefer a semantic row. Some Qt popups return a copy of the main tree."""
+        for _ in range(8):
+            tree = self.current(require_target=kind == "mention")
+            node = tree.search if kind == "search" else tree.input
+            if not node or not node["states"].get("focused") or field_text(node) != query:
+                raise ValueError("候选查找期间输入内容或焦点发生变化")
+            row = (tree.chat(name, search_results=True) if kind == "search"
+                   else tree.mention(alias, name))
+            if row:
+                self.click(tree, row)
+                return
+            popup = self.utility()
+            if popup:
+                result = self.popup_lookup(dict(kind=kind, name=name, alias=alias,
+                                                rect=popup["rect"], pid=self.window["pid"]))
+                if result.get("ok") and result.get("count") == 1:
+                    px, py = result["x"], result["y"]
+                    x, y, width, height = popup["rect"]
+                    if not x <= px < x + width or not y <= py < y + height:
+                        raise ValueError("候选项不在弹窗内")
+                    latest = self.current(require_target=kind == "mention")
+                    editor = latest.search if kind == "search" else latest.input
+                    if (not editor or not editor["states"].get("focused") or field_text(editor) != query
+                            or self.utility() != popup):
+                        raise ValueError("微信候选窗口已改变")
+                    self.client.click(px, py)
+                    return
+                if result.get("code") not in {"not_found", "popup", "stale"}:
+                    raise ValueError(result.get("error") or "无法确认微信候选项")
+            time.sleep(0.15)
+        raise ValueError("未确认唯一且可见的本地候选项，已停止操作")
+
     def wait_for(self, predicate, timeout=2.0):
         deadline = time.monotonic() + timeout
         while True:
@@ -87,11 +132,17 @@ class Desktop:
                 raise ValueError("等待微信控件或会话确认超时，已停止操作")
             time.sleep(0.15)
 
-    def open_chat(self, name, delay):
-        if not name:
+    def open_chat(self, name, delay, *, force_search=False):
+        if not name or len(name.splitlines()) != 1:
             raise ValueError("缺少目标会话")
         tree = self.current()
-        row = tree.chat(name)
+        row = None if force_search else tree.chat(name)
+        if (tree.search and tree.search.get("text")) or self.utility():
+            raise ValueError("微信已有搜索内容或候选窗口，已保留现场")
+        if row and row["states"].get("selected") and tree.has_title(name) and tree.input:
+            # Fresh controls agree. No cached selection, click or switching delay.
+            return dict(chat_name=name, search_query="", method="current_chat", title_verified=True,
+                        switch_delay_seconds=0, width=self.info["width"], height=self.info["height"])
         mode = "session_list"
         if not row and not tree.search:
             self.click(tree, tree.button(("微信", "聊天", "Chats")))
@@ -99,17 +150,21 @@ class Desktop:
             row = tree.chat(name)
         if not row:
             mode = "search"
-            self.click(tree, tree.search)
+            field = tree.search
+            if not field or field.get("text"):
+                raise ValueError("搜索框不可用或已有搜索内容")
+            if field.get("bounds"):
+                self.click(tree, field)
+            else:
+                self.check_focus()
+                self.client.key("ctrl+f")
             focused = self.current().search
-            if not focused or not focused["states"].get("focused"):
+            if not focused or not focused["states"].get("focused") or focused.get("text"):
                 raise ValueError("搜索框没有获得焦点")
-            self.client.type_text(name, replace=True)
-            def result(t):
-                if field_text(t.search) != name:
-                    return None
-                return t.chat(name, search_results=True)
-            tree, row = self.wait_for(result)
-        self.click(tree, row)
+            self.client.type_text(name)
+            self.click_candidate("search", name, query=name)
+        else:
+            self.click(tree, row)
         time.sleep(max(0, delay))
         self.wait_for(lambda t: t.has_title(name) and t.input)
         return dict(chat_name=name, search_query=name, method=mode, title_verified=True,
@@ -127,10 +182,10 @@ class Desktop:
             raise ValueError("微信消息输入框已失焦")
         return node
 
-    def verify(self, expected, mention=""):
+    def verify(self, expected, mention="", rich_mention=False):
         text = field_text(self.composer())
         if mention:
-            prefix = "@" + mention
+            prefix = "\ufffc" if rich_mention else "@" + mention
             valid = (text.startswith(prefix) and text[len(prefix):len(prefix)+1].isspace()
                      and text[len(prefix):].lstrip() == expected)
         else:
@@ -146,27 +201,36 @@ class Desktop:
         display = b64_decode(args.mention_display_b64).strip() if mention else ""
         if mention:
             body = strip_plain_mention_prefix(body, display)
-        if not body or (mention and not (display and alias)):
+        if not body or "\ufffc" in body or (mention and not (display and alias)):
             raise ValueError("缺少正文或提及对象")
-        if field_text(self.composer(focus=True)):
+        if mention and any(part.casefold().lstrip("@") in {"所有人", "全体成员", "all", "everyone"}
+                           or len(part.splitlines()) != 1 for part in (alias, display)):
+            raise ValueError("拒绝全体或不明确的提及对象")
+        editor = self.composer(focus=True)
+        if field_text(editor):
             raise ValueError("输入框已有草稿，已保留原内容")
+        rich = False
         if mention:
-            self.client.type_text("@" + alias)
-            tree, row = self.wait_for(lambda t: t.mention(alias, display) if t.has_title(self.target) else None)
-            self.click(tree, row)
-            if field_text(self.composer()).strip() != "@" + display:
+            qt = editor.get("name") == self.target
+            query = "@" + (display if qt else alias)
+            self.client.type_text(query)
+            self.click_candidate("mention", display, alias, query=query)
+            inserted = field_text(self.composer()).strip()
+            rich = inserted == "\ufffc"
+            if not rich and (qt or inserted != "@" + display or alias == display):
                 raise ValueError("无法确认选中的群成员，已停止操作")
         self.client.type_text((" " if mention else "") + body)
-        verify = self.verify(body, display)
+        verify = self.verify(body, display, rich)
         if args.send:
-            self.submit(args.send_delay, body, display)
-        return dict(sent=args.send, input_verify=verify, mention={"display": display} if mention else {})
+            self.submit(args.send_delay, body, display, rich)
+        return dict(sent=args.send, input_verify=verify,
+                    mention={"display": display, "rich": rich} if mention else {})
 
-    def submit(self, delay, expected, mention):
+    def submit(self, delay, expected, mention, rich_mention=False):
         if not expected:
             raise ValueError("缺少待核验的草稿")
         time.sleep(max(0, delay))
-        self.verify(expected, mention)
+        self.verify(expected, mention, rich_mention)
         self.press_send_once()
         return dict(sent=True, send_delay_seconds=delay, input_cleared=True)
 
@@ -179,7 +243,7 @@ class Desktop:
         except (ValueError, PelorusError, KeyError, TypeError, IndexError) as exc:
             raise PelorusError("提交结果未知，请人工核对会话，勿重复发送", uncertain=True) from exc
 
-    def execute(self, args, legacy, expected="", mention=""):
+    def execute(self, args, legacy, expected="", mention="", rich_mention=False):
         action = args.action
         if action == "status":
             tree = self.tree()
@@ -205,13 +269,13 @@ class Desktop:
         if action in ("paste", "mention-paste"):
             return self.paste(args)
         if action == "submit":
-            return self.submit(args.send_delay, expected, mention)
+            return self.submit(args.send_delay, expected, mention, rich_mention)
         if action == "clear":
             if not expected:
                 raise ValueError("缺少待清理的草稿，保留现有内容")
-            self.verify(expected, mention)
+            self.verify(expected, mention, rich_mention)
             self.client.key("ctrl+a")
-            self.verify(expected, mention)
+            self.verify(expected, mention, rich_mention)
             self.client.key("BackSpace")
             return {"cleared": not field_text(self.composer())}
         if action == "image":
@@ -234,7 +298,8 @@ class Desktop:
         raise ValueError("不支持的控制操作")
 
 
-def dispatch(argv, legacy, *, timeout=20, target="", expected_id=None, expected="", mention="", backend=None):
+def dispatch(argv, legacy, *, timeout=20, target="", expected_id=None, expected="", mention="",
+             backend=None, popup_lookup=None, rich_mention=False):
     start = time.monotonic()
     mode = backend or os.getenv("WECHAT_CONTROL_BACKEND", "auto")
     active = "x11" if mode == "x11" else "pelorus"
@@ -263,8 +328,8 @@ def dispatch(argv, legacy, *, timeout=20, target="", expected_id=None, expected=
             if reason:
                 result.setdefault("controller", {})["fallback_reason"] = reason
         else:
-            desktop = Desktop(client, snapshot, target, expected_id)
-            payload = desktop.execute(parse_action(argv), legacy, expected, mention)
+            desktop = Desktop(client, snapshot, target, expected_id, popup_lookup)
+            payload = desktop.execute(parse_action(argv), legacy, expected, mention, rich_mention)
             result = {"ok": True, "controller": {"ok": True, "window": desktop.info, **payload}}
     except (ValueError, RuntimeError, OSError, KeyError, TypeError, IndexError) as exc:
         message = str(exc) if isinstance(exc, (ValueError, PelorusError)) else "控制接口异常，已停止操作"

@@ -9,6 +9,7 @@ services:
     image: ${WECHAT_SELKIES_IMAGE:-ghcr.io/nickrunning/wechat-selkies:1.0.6-minimal}
     platform: ${WECHAT_SELKIES_PLATFORM:-}
     container_name: wechat-selkies
+    entrypoint: ["/usr/bin/python3", "-I", "-B", "/opt/wechat-controller/desktop_policy.py", "launch"]
     restart: unless-stopped
     shm_size: "${SHM_SIZE:-1gb}"
     ports:
@@ -113,6 +114,7 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
       - WECHAT_CONTROL_BACKEND=${WECHAT_CONTROL_BACKEND:-auto}
+      - WECHAT_DESKTOP_UID=${PUID:-1000}
       - PELORUS_BASE_URL=http://wechat-selkies:3000
       - PELORUS_USER=${CUSTOM_USER:-abc}
       - PELORUS_PASSWORD=${PASSWORD:?Set a nonempty web password in .env}

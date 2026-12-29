@@ -32,6 +32,9 @@ const state = {
   talkSettingsDirty: false,
   selectedChatReplyChat: "",
   loginGuardDirty: false,
+  desktopSettings: null,
+  desktopDirty: false,
+  settingsBusy: false,
   excludedMembers: { chat: "", members: [], loading: false, query: "" },
   memoryUi: {
     tab: "people",
@@ -75,6 +78,7 @@ const pageMeta = {
   photos: ["照片数据库", "按群展示图片记忆、视觉解析结果、标签和失败重试。"],
   logs: ["系统日志", "按分类、等级、关键词实时查看运行日志和失败详情。"],
   test: ["模型测试", "向当前活跃模型发送一次短测试。"],
+  settings: ["设置", "Selkies 桌面功能与 Agent 登录守护互斥。切换前，请先关闭正在使用的功能并保存。"],
 };
 
 const layerNames = {
@@ -511,6 +515,7 @@ function switchView(view) {
   $("pageSubtitle").textContent = subtitle;
   if (state.view === "chat" && !state.chats.length) loadChats();
   if (state.view === "services") loadSuiteStatus();
+  if (state.view === "settings") loadSettings();
   if (state.view === "persona") loadStylePersonas().catch((error) => console.warn(error));
   if (state.view === "skills") loadSkills().catch((error) => console.warn(error));
   if (state.view === "database") loadDatabaseOverview().catch((error) => console.warn(error));
@@ -1235,7 +1240,7 @@ function renderLoginGuardStatus() {
 function fillLoginGuardForm() {
   const guard = state.config?.login_guard || {};
   if (!$("loginGuardEnabled") || state.loginGuardDirty) return;
-  $("loginGuardEnabled").checked = guard.enabled !== false;
+  $("loginGuardEnabled").checked = guard.enabled === true;
   $("loginGuardAutoClick").checked = guard.auto_click_relogin !== false;
   $("loginGuardNotifyEnabled").checked = guard.notify_enabled !== false;
   $("loginGuardRecoveryNotify").checked = guard.recovery_notify_enabled !== false;
@@ -1252,11 +1257,9 @@ function fillLoginGuardForm() {
   $("loginGuardTemplate").value = guard.notify_template || "";
 }
 
-function syncLoginGuardFromForm() {
-  if (!$("loginGuardEnabled") || !state.config) return;
-  const previous = state.config.login_guard || {};
-  state.config.login_guard = {
-    ...previous,
+function readLoginGuardForm() {
+  const guard = {
+    ...state.config.login_guard,
     enabled: $("loginGuardEnabled").checked,
     auto_click_relogin: $("loginGuardAutoClick").checked,
     notify_enabled: $("loginGuardNotifyEnabled").checked,
@@ -1270,12 +1273,153 @@ function syncLoginGuardFromForm() {
     notify_template: $("loginGuardTemplate").value.trim(),
   };
   const token = $("loginGuardNotifyToken").value.trim();
-  if (token) state.config.login_guard.notify_token = token;
+  if (token) guard.notify_token = token;
+  return guard;
 }
 
 function markLoginGuardDirty() {
   state.loginGuardDirty = true;
-  syncLoginGuardFromForm();
+  renderSettings();
+}
+
+function readDesktopForm() {
+  return {
+    auto_login: $("desktopAutoLogin").checked,
+    nightly_restart: $("desktopNightlyRestart").checked,
+    stop_time: $("desktopStop").value,
+    start_time: $("desktopStart").value,
+    delay_seconds: Number($("desktopDelay").value),
+  };
+}
+
+function desktopEnabled(settings) {
+  return settings.auto_login || settings.nightly_restart;
+}
+
+function restartMinutes(settings) {
+  const toMinutes = (time) => {
+    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) return NaN;
+    const [hours, minutes] = time.split(":").map(Number);
+    return hours * 60 + minutes;
+  };
+  return (toMinutes(settings.start_time) - toMinutes(settings.stop_time) + 1440) % 1440;
+}
+
+function desktopWarning(settings) {
+  if (desktopEnabled(settings) && state.config?.login_guard?.enabled !== false) {
+    return "请先关闭下方的 Agent 登录守护并保存，再开启桌面功能。";
+  }
+  if (!Number.isInteger(settings.delay_seconds) || settings.delay_seconds < 1 || settings.delay_seconds > 60) {
+    return "启动后等待时间须为 1 至 60 秒的整数。";
+  }
+  const minutes = restartMinutes(settings);
+  if (!(minutes >= 2 && minutes <= 720)) return "从停止到启动的间隔须为 2 分钟至 12 小时，可跨午夜。";
+  return "";
+}
+
+function settingsHint(id, message, warning = false) {
+  $(id).textContent = message;
+  $(id).classList.toggle("warn", warning);
+}
+
+function renderSettings() {
+  const desktop = state.desktopSettings;
+  const guard = state.config?.login_guard;
+  const draft = readDesktopForm();
+  const warning = desktopWarning(draft);
+  const blocked = !desktop || desktopEnabled(desktop);
+  const guardHint = !desktop ? "暂时无法确认桌面设置，请刷新后再启用守护。"
+    : blocked ? "请先关闭上方的自动登录和夜间重启并保存，再启用守护。"
+    : "“检查一次”会按已保存的守护设置执行，可能点击登录或发送通知。";
+  $("desktopFields").disabled = state.settingsBusy || !desktop;
+  $("loginGuardFields").disabled = state.settingsBusy || !guard;
+  $("saveDesktopBtn").disabled = state.settingsBusy || !desktop || !guard || Boolean(warning);
+  $("saveLoginGuardBtn").disabled = state.settingsBusy || !guard || (blocked && $("loginGuardEnabled").checked);
+  $("loginGuardRunBtn").disabled = state.settingsBusy || blocked || state.loginGuardDirty || !guard?.enabled;
+  $("loginGuardEnabled").disabled = blocked && !$("loginGuardEnabled").checked;
+  for (const id of ["desktopAutoLogin", "desktopNightlyRestart"]) {
+    $(id).disabled = guard?.enabled !== false && !$(id).checked;
+  }
+  if (desktop) {
+    const schedule = draft.nightly_restart ? "每天计划停机 " + restartMinutes(draft) + " 分钟。" : "夜间重启已关闭。";
+    const hint = guard?.enabled ? "请先关闭下方的 Agent 登录守护并保存，再开启桌面功能。" : schedule;
+    settingsHint("desktopHint", warning || (state.desktopDirty ? "尚未保存。" : "") + hint, Boolean(warning));
+  }
+  settingsHint("loginGuardSaveHint", (state.loginGuardDirty ? "尚未保存。" : "") + guardHint, blocked && $("loginGuardEnabled").checked);
+}
+
+function applyDesktopSettings(payload, saved = false) {
+  const settings = payload.settings;
+  if (!payload.ok || typeof settings?.auto_login !== "boolean" || typeof settings?.nightly_restart !== "boolean") {
+    throw new Error(payload.error || "未获取到完整的桌面设置");
+  }
+  state.desktopSettings = settings;
+  $("desktopTimezone").textContent = payload.timezone || "Asia/Shanghai";
+  $("desktopRunning").textContent = payload.running ? "夜间计划运行中"
+    : settings.nightly_restart ? "夜间计划未运行" : "夜间计划已关闭";
+  $("desktopRunning").className = payload.running !== settings.nightly_restart ? "pill warn"
+    : payload.running ? "pill ok" : "pill";
+  if (saved) state.desktopDirty = false;
+  if (state.desktopDirty) return;
+  $("desktopAutoLogin").checked = settings.auto_login;
+  $("desktopNightlyRestart").checked = settings.nightly_restart;
+  $("desktopStop").value = settings.stop_time;
+  $("desktopStart").value = settings.start_time;
+  $("desktopDelay").value = settings.delay_seconds;
+}
+
+async function loadSettings() {
+  if (document.hidden || state.view !== "settings" || state.settingsBusy) return;
+  state.settingsBusy = true;
+  fillLoginGuardForm();
+  renderSettings();
+  refreshClawbotStatus().catch((error) => { $("clawbotHint").textContent = error.message; });
+  try {
+    applyDesktopSettings(await readOnce("/api/desktop-settings"));
+  } catch (error) {
+    state.desktopSettings = null;
+    $("desktopRunning").textContent = "读取失败";
+    $("desktopRunning").className = "pill warn";
+    settingsHint("desktopHint", "读取桌面设置失败，请刷新重试。" + error.message, true);
+  } finally {
+    state.settingsBusy = false;
+    renderSettings();
+  }
+}
+
+async function saveSettings(section) {
+  const desktop = section === "desktop";
+  renderSettings();
+  if ($(desktop ? "saveDesktopBtn" : "saveLoginGuardBtn").disabled) return;
+  const body = desktop ? readDesktopForm() : { _save_source: "login_guard", login_guard: readLoginGuardForm() };
+  const hintId = desktop ? "desktopHint" : "loginGuardSaveHint";
+  state.settingsBusy = true;
+  renderSettings();
+  settingsHint(hintId, "保存中…");
+  let failure;
+  try {
+    const payload = await fetchJson(desktop ? "/api/desktop-settings" : "/api/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (payload.ok === false) throw new Error(payload.error || "保存失败");
+    if (desktop) {
+      applyDesktopSettings(payload, true);
+    } else {
+      if (!payload.config?.login_guard) throw new Error("未获取到保存后的守护设置");
+      state.config.login_guard = payload.config.login_guard;
+      state.loginGuardDirty = false;
+      fillLoginGuardForm();
+    }
+  } catch (error) {
+    failure = error;
+  } finally {
+    state.settingsBusy = false;
+    renderSettings();
+    if (failure) settingsHint(hintId, "保存失败。" + failure.message, true);
+    else settingsHint(hintId, "已保存。" + $(hintId).textContent);
+  }
 }
 
 function renderClawbotStatus() {
@@ -1313,12 +1457,17 @@ function renderClawbotStatus() {
 }
 
 async function refreshClawbotStatus() {
+  if (document.hidden || state.view !== "settings") return;
   const payload = await readOnce("/api/clawbot/status");
   state.clawbot = payload.clawbot || state.clawbot;
   renderClawbotStatus();
 }
 
 async function clawbotAction(action, button) {
+  if (action === "apply" && (state.loginGuardDirty || state.settingsBusy)) {
+    settingsHint("loginGuardSaveHint", "请先保存守护设置，再应用 Clawbot。", true);
+    return;
+  }
   const original = button?.textContent || "";
   if (button) {
     button.disabled = true;
@@ -1332,16 +1481,16 @@ async function clawbotAction(action, button) {
       body: JSON.stringify({}),
     });
     if (payload.clawbot) state.clawbot = payload.clawbot;
-    if (payload.config) {
-      state.config = payload.config;
-      state.loginGuardDirty = false;
+    if (payload.config?.login_guard) {
+      state.config.login_guard = payload.config.login_guard;
       fillLoginGuardForm();
+      renderSettings();
     }
     await refreshClawbotStatus();
     if (action === "login") {
       let remaining = 12;
       const timer = setInterval(() => {
-        if (state.view === "services") poll(refreshClawbotStatus);
+        if (state.view === "settings") poll(refreshClawbotStatus);
         remaining -= 1;
         if (remaining <= 0) clearInterval(timer);
       }, 2500);
@@ -1746,7 +1895,6 @@ function configSaveSource(button) {
   if (id === "saveChatReplyBtn") return "chat_reply";
   if (id === "saveModelsBtn") return "models";
   if (id === "saveMemoryBtn") return "memory";
-  if (id === "saveLoginGuardBtn") return "login_guard";
   return "";
 }
 
@@ -3966,6 +4114,7 @@ async function load() {
   fillReplySenderForm();
   fillChatReplyForm();
   fillLoginGuardForm();
+  if (state.view === "settings") renderSettings();
   renderLayers();
   renderLastTest(payload.last_test || {});
   updateTop();
@@ -3990,6 +4139,10 @@ async function refreshStatus() {
   renderSemanticRuns();
   if (view !== state.view) return;
   if (view === "services") await loadSuiteStatus();
+  else if (view === "settings" && !state.settingsBusy && !state.loginGuardDirty && $("loginGuardEnabled").checked !== state.config.login_guard?.enabled) {
+    fillLoginGuardForm();
+    renderSettings();
+  }
   else if (view === "chat") await loadChats(true);
   else if (view === "skills") await loadSkills();
   else if (view === "database") await loadDatabaseOverview();
@@ -4004,6 +4157,7 @@ async function refreshFullStatus() {
   renderSemanticDetails();
   renderSemanticRuns();
   if (state.view === "services") await loadSuiteStatus();
+  if (state.view === "settings") await loadSettings();
   if (state.view === "chat") await loadChats(true);
   if (state.view === "skills") await loadSkills();
 }
@@ -4866,18 +5020,13 @@ async function recognizeImageMessage(messageUid) {
 }
 
 async function loadSuiteStatus() {
-  const [payload, clawbotPayload] = await Promise.all([
-    readOnce("/api/suite-status"),
-    readOnce("/api/clawbot/status").catch(() => null),
-  ]);
+  const payload = await readOnce("/api/suite-status");
   state.suite = payload;
-  if (clawbotPayload?.clawbot) state.clawbot = clawbotPayload.clawbot;
   $("suiteGeneratedAt").textContent = payload.generated_at || "--";
   $("navServiceCount").textContent = fmtNumber((payload.services || []).length);
   renderServices(payload.services || []);
   renderOverviewServices();
   updateServiceStat();
-  renderClawbotStatus();
 }
 
 function renderServices(services) {
@@ -5025,18 +5174,15 @@ async function checkControllerStatus() {
 
 async function runLoginGuardOnce() {
   const button = $("loginGuardRunBtn");
-  if (!button) return;
-  syncLoginGuardFromForm();
+  if (!button || state.settingsBusy) return;
+  renderSettings();
+  if (button.disabled) return;
   const original = button.textContent;
-  button.disabled = true;
+  state.settingsBusy = true;
+  renderSettings();
   button.textContent = "检查中";
+  let result;
   try {
-    await fetchJson("/api/config", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(collectConfig("login_guard")),
-    });
-    state.loginGuardDirty = false;
     const payload = await fetchJson("/api/login-guard/run-once", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -5045,11 +5191,13 @@ async function runLoginGuardOnce() {
     state.loginGuard = payload.state || payload.login_guard || state.loginGuard;
     renderLoginGuardStatus();
     fillLoginGuardForm();
+    result = "本次检查显示" + loginGuardPhaseInfo(state.loginGuard?.phase, state.loginGuard).text;
   } catch (error) {
-    if ($("loginGuardPanelHint")) $("loginGuardPanelHint").textContent = `检查失败：${error.message}`;
-    alert(error.message);
+    result = "检查失败。" + error.message;
   } finally {
-    button.disabled = false;
+    state.settingsBusy = false;
+    renderSettings();
+    settingsHint("loginGuardSaveHint", result + "。" + $("loginGuardSaveHint").textContent);
     button.textContent = original;
   }
 }
@@ -5095,7 +5243,6 @@ async function saveAll(button, label = "保存") {
     renderTalkModes();
     fillReplySenderForm();
     fillChatReplyForm();
-    state.loginGuardDirty = false;
     fillLoginGuardForm();
     renderLoginGuardStatus();
     updateTop();
@@ -5117,10 +5264,11 @@ function collectConfig(source = "") {
   syncTalkFromForm();
   syncReplySenderFromForm();
   if (["talk", "auto_reply", "chat_reply"].includes(source)) syncChatReplyFromForm();
-  syncLoginGuardFromForm();
   syncLayersFromForm();
   if (source === "auto_reply") applyAutoReplySaveIntent();
-  return source ? { ...state.config, _save_source: source } : state.config;
+  // Guard credentials and switches are saved only by the dedicated settings form.
+  const { login_guard, ...config } = state.config;
+  return source ? { ...config, _save_source: source } : config;
 }
 
 function addProfile() {
@@ -5596,7 +5744,12 @@ function bindEvents() {
     $(id)?.addEventListener("input", updateChatReplyEffective);
     $(id)?.addEventListener("change", updateChatReplyEffective);
   });
-  $("saveLoginGuardBtn")?.addEventListener("click", () => saveAll($("saveLoginGuardBtn"), "保存守护"));
+  $("desktopFields")?.addEventListener("input", () => {
+    state.desktopDirty = true;
+    renderSettings();
+  });
+  $("saveDesktopBtn")?.addEventListener("click", () => saveSettings("desktop"));
+  $("saveLoginGuardBtn")?.addEventListener("click", () => saveSettings("guard"));
   $("controllerCheckBtn")?.addEventListener("click", checkControllerStatus);
   $("loginGuardRunBtn")?.addEventListener("click", runLoginGuardOnce);
   $("clawbotStartBtn")?.addEventListener("click", (event) => clawbotAction("start", event.currentTarget));
@@ -5715,6 +5868,7 @@ function startPolling() {
     if (document.hidden) return;
     poll(refreshStatus);
     if (state.view === "logs") poll(loadSystemLogs);
+    if (state.view === "settings") poll(loadSettings);
   });
 }
 
