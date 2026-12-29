@@ -1,6 +1,8 @@
 //! Direct Pelorus control. Treat the UI as untrusted, changing input. No
 //! desktop write is replayed, even if the HTTP outcome is unknown.
 
+mod actions;
+pub(crate) use actions::popup_cli;
 #[cfg(test)]
 mod tests;
 mod tree;
@@ -331,4 +333,60 @@ fn validate_name(name: &str) -> Result<(), String> {
         return Err("请提供完整的单行会话名称".into());
     }
     Ok(())
+}
+
+impl Desktop {
+    pub(crate) async fn paste_image(
+        &self,
+        chat: &str,
+        revision: &str,
+        send: bool,
+    ) -> Result<Value, String> {
+        let _lock = self.lock.write().await;
+        let client = self.endpoint()?;
+        let mut frame = client.frame(None).await?;
+        let check = |frame: &Frame| -> Result<(), String> {
+            frame.require_group(chat)?;
+            if crate::workspace::revision(&frame.summary()) != revision {
+                return Err("群消息已变化，请重新核对".into());
+            }
+            Ok(())
+        };
+        check(&frame)?;
+        frame.require_empty()?;
+        let pin = frame.window.clone();
+        if !frame.editor_focused() {
+            client
+                .tool(&pin, "click", json!({"at":frame.editor_point()?}))
+                .await?;
+            frame = client.frame(Some(&pin)).await?;
+            check(&frame)?;
+            frame.require_empty()?;
+        }
+        if !frame.editor_focused() {
+            return Err("输入框未获得焦点".into());
+        }
+        client.tool(&pin, "key", json!({"keys":"ctrl+v"})).await?;
+        sleep(Duration::from_millis(350)).await;
+        let draft = client.frame(Some(&pin)).await?;
+        check(&draft)?;
+        draft.require_draft("\u{fffc}")?;
+        if !send {
+            return Ok(json!({"ok":true,"pasted":true,"sent":false}));
+        }
+        client.tool(&pin, "key", json!({"keys":"Return"})).await?;
+        for ms in [120, 250, 450, 900] {
+            sleep(Duration::from_millis(ms)).await;
+            let after = client.frame(Some(&pin)).await?;
+            after.require_group(chat)?;
+            if after.require_empty().is_ok()
+                && ["[图片]", "[Image]", "[动画表情]", "[表情]", "[Sticker]"]
+                    .iter()
+                    .any(|tag| after.has_new_echo(&draft, tag))
+            {
+                return Ok(json!({"ok":true,"pasted":true,"sent":true,"confirmed":true}));
+            }
+        }
+        Err(UNCERTAIN.into())
+    }
 }

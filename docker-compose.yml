@@ -1,15 +1,36 @@
-# The three Python services share a single image built by wechat-memory-sync.
-# The browser-facing Rust workspace is built separately.
 x-agent-image: &agent-image
-  image: ${WECHAT_AGENT_IMAGE:-linux-wechat-agent:0.7.0}
+  image: ${WECHAT_AGENT_IMAGE:-linux-wechat-agent:0.8.0}
   pull_policy: never
 
+x-workspace-image: &workspace-image
+  image: ${WECHAT_WORKSPACE_IMAGE:-linux-wechat-workspace:0.8.0}
+  pull_policy: ${WECHAT_WORKSPACE_PULL_POLICY:-build}
+  build:
+    context: .
+    dockerfile: console-rs/Dockerfile
+    args:
+      NODE_IMAGE: ${WORKSPACE_NODE_IMAGE:-node:24-bookworm-slim}
+      RUST_IMAGE: ${WORKSPACE_RUST_IMAGE:-rust:1-bookworm}
+      RUNTIME_IMAGE: ${WORKSPACE_RUNTIME_IMAGE:-debian:bookworm-slim}
+      NPM_REGISTRY: ${WORKSPACE_NPM_REGISTRY:-https://registry.npmjs.org}
+      CARGO_REGISTRY: ${WORKSPACE_CARGO_REGISTRY:-}
+      VITE_WECHAT_URL: ${VITE_WECHAT_URL:-}
+
 services:
+  wechat-controller-install:
+    <<: *workspace-image
+    command: ["install-controller"]
+    volumes:
+      - ./runtime/controller:/target
+
   wechat-selkies:
     image: ${WECHAT_SELKIES_IMAGE:-ghcr.io/nickrunning/wechat-selkies:1.0.6-minimal}
     platform: ${WECHAT_SELKIES_PLATFORM:-}
     container_name: wechat-selkies
-    entrypoint: ["/usr/bin/python3", "-I", "-B", "/opt/wechat-controller/desktop_policy.py", "launch"]
+    depends_on:
+      wechat-controller-install:
+        condition: service_completed_successfully
+    entrypoint: ["/opt/wechat-controller/wechat-console", "desktop-policy", "launch"]
     restart: unless-stopped
     shm_size: "${SHM_SIZE:-1gb}"
     ports:
@@ -17,7 +38,7 @@ services:
       - "${HTTPS_BIND:-127.0.0.1}:${HTTPS_PORT:-3001}:3001"
     volumes:
       - ./config:/config
-      - ./agent_console:/opt/wechat-controller:ro
+      - ./runtime/controller:/opt/wechat-controller:ro
       - ./runtime/wechat-decrypt:/runtime/wechat-decrypt
     environment:
       - PUID=${PUID:-1000}
@@ -74,84 +95,30 @@ services:
       - /app/runtime/wechat-decrypt/config.json
 
   wechat-ai-memory:
-    <<: *agent-image
+    <<: *workspace-image
     container_name: wechat-ai-memory
     restart: unless-stopped
-    depends_on:
-      - wechat-memory-sync
     ports:
       - "${AI_MEMORY_BIND:-127.0.0.1}:${AI_MEMORY_PORT:-8090}:8090"
     volumes:
-      - ./runtime:/app/runtime
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    command:
-      - python
-      - ai/app.py
-      - --host
-      - 0.0.0.0
-      - --port
-      - "8090"
-      - --index-interval
-      - "${AI_MEMORY_INTERVAL:-5}"
-      - --source-memory-db
-      - /app/runtime/memory/wechat_memory.sqlite
-      - --ai-db
-      - /app/runtime/ai-memory/ai_memory.sqlite
-      - --status-file
-      - /app/runtime/ai-memory/ai_status.json
-
-  wechat-agent-console:
-    <<: *agent-image
-    container_name: wechat-agent-console
-    restart: unless-stopped
-    depends_on:
-      - wechat-ai-memory
-    # Internal compatibility API. Only the Rust service publishes a console port.
-    expose:
-      - "8078"
-    volumes:
-      - ./runtime:/app/runtime
-      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./runtime:/runtime:ro
+      - ./runtime/ai-memory:/runtime/ai-memory
     environment:
-      - WECHAT_CONTROL_BACKEND=${WECHAT_CONTROL_BACKEND:-auto}
-      - WECHAT_DESKTOP_UID=${PUID:-1000}
-      - PELORUS_BASE_URL=http://wechat-selkies:3000
-      - PELORUS_USER=${CUSTOM_USER:-abc}
-      - PELORUS_PASSWORD=${PASSWORD:?Set a nonempty web password in .env}
-      - WECHAT_SOURCE_DB_DIR=/app/config/xwechat_files/${WECHAT_ACCOUNT_DIR_NAME:-PLEASE_SET_WECHAT_ACCOUNT_DIR}/db_storage
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    command:
-      - python
-      - agent_console/app.py
-      - --host
-      - 0.0.0.0
-      - --port
-      - "8078"
+      - AI_MEMORY_INTERVAL=${AI_MEMORY_INTERVAL:-5}
+      - BIND=0.0.0.0:8090
+      - RUNTIME_DIR=/runtime
+      - TZ=${TZ:-Asia/Shanghai}
+    command: ["indexer"]
 
   wechat-workspace:
-    image: ${WECHAT_WORKSPACE_IMAGE:-linux-wechat-workspace:0.7.0}
-    pull_policy: ${WECHAT_WORKSPACE_PULL_POLICY:-build}
-    build:
-      context: .
-      dockerfile: console-rs/Dockerfile
-      args:
-        NODE_IMAGE: ${WORKSPACE_NODE_IMAGE:-node:24-bookworm-slim}
-        RUST_IMAGE: ${WORKSPACE_RUST_IMAGE:-rust:1-bookworm}
-        RUNTIME_IMAGE: ${WORKSPACE_RUNTIME_IMAGE:-debian:bookworm-slim}
-        NPM_REGISTRY: ${WORKSPACE_NPM_REGISTRY:-https://registry.npmjs.org}
-        CARGO_REGISTRY: ${WORKSPACE_CARGO_REGISTRY:-}
-        VITE_WECHAT_URL: ${VITE_WECHAT_URL:-}
+    <<: *workspace-image
     container_name: wechat-workspace
     restart: unless-stopped
     depends_on:
-      - wechat-agent-console
       - wechat-selkies
     ports:
       - "${AGENT_CONSOLE_BIND:-127.0.0.1}:${AGENT_CONSOLE_PORT:-8078}:8079"
-    # The compatibility service writes config.json as root with mode 0600.
-    # This service only needs read access and its own writable SQLite directory.
+    # The privileged management API requires an authenticated gateway.
     user: "0:0"
     read_only: true
     cap_drop:
@@ -163,9 +130,16 @@ services:
     volumes:
       - ./runtime:/runtime:ro
       - ./runtime/workspace:/data
+      - ./runtime/agent-console:/runtime/agent-console
+      - ./runtime/ai-memory:/runtime/ai-memory
+      - ./runtime/memory:/runtime/memory
+      - ./runtime/clawbot:/runtime/clawbot
+      - ./runtime/wechat-decrypt/outgoing-reports:/runtime/wechat-decrypt/outgoing-reports
+      - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
       - BIND=0.0.0.0:8079
-      - LEGACY_URL=http://wechat-agent-console:8078
+      - WECHAT_ACCOUNT_USERNAME=${WECHAT_ACCOUNT_USERNAME:-}
+      - WECHAT_DESKTOP_UID=${PUID:-1000}
       - PUBLIC_DIR=/app/public
       - RUNTIME_DIR=/runtime
       - WORKSPACE_DATA=/data

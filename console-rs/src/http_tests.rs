@@ -1,8 +1,8 @@
 //! Exercise the real router with isolated storage. The desktop cannot issue
-//! commands and model profiles are synthetic. Only the compatibility test
-//! uses a socket, bound to a disposable loopback server.
+//! commands and model profiles are synthetic.
 
 use super::*;
+use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue};
 use std::fs;
 use tempfile::{tempdir, TempDir};
@@ -21,10 +21,6 @@ struct Fixture {
 
 impl Fixture {
     fn offline() -> Self {
-        Self::new(String::new())
-    }
-
-    fn new(legacy: String) -> Self {
         let tmp = tempdir().unwrap();
         let public = tmp.path().join("public");
         fs::create_dir_all(public.join("assets")).unwrap();
@@ -43,13 +39,6 @@ impl Fixture {
         });
         fs::write(&config, data.to_string()).unwrap();
         let shared = Arc::new(App {
-            legacy,
-            http: reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(2))
-                .build()
-                .unwrap(),
             store: store::Store::init(tmp.path().join("workspace")).unwrap(),
             archive: archive::Archive::new(tmp.path().join("archive")),
             models: models::Models::offline(config),
@@ -304,55 +293,23 @@ async fn workspace_rule_excludes_legacy_sender_and_manual_polling() {
 }
 
 #[tokio::test]
-async fn compatibility_headers_are_isolated_in_both_directions() {
-    let upstream = Router::new()
-        .route(
-            "/",
-            get(|| async { axum::response::Html("<body>classic</body>") }),
-        )
-        .route(
-            "/api/mock",
-            get(|h: HeaderMap| async move {
-                let private = h.contains_key(header::COOKIE)
-                    || h.contains_key(header::AUTHORIZATION)
-                    || h.contains_key("x-api-key")
-                    || h[header::HOST] == HOST;
-                Response::builder()
-                    .status(200)
-                    .header(header::SET_COOKIE, UPSTREAM_SECRET)
-                    .header(header::WWW_AUTHENTICATE, UPSTREAM_SECRET)
-                    .header("x-internal-detail", UPSTREAM_SECRET)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(json!({"private":private}).to_string()))
-                    .unwrap()
-            }),
-        )
-        .route(
-            "/api/redirect",
-            get(|| async {
-                Response::builder()
-                    .status(307)
-                    .header(header::LOCATION, "/api/mock")
-                    .body(Body::empty())
-                    .unwrap()
-            }),
-        );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let f = Fixture::new(format!("http://{}", listener.local_addr().unwrap()));
-    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
-    let mut req = get_request("/api/mock");
-    for key in ["authorization", "cookie", "x-api-key"] {
-        req.headers_mut()
-            .insert(key, HeaderValue::from_static(CLIENT_SECRET));
+async fn no_legacy_proxy_or_classic_assets_remain() {
+    let f = Fixture::offline();
+    for path in [
+        "/classic",
+        "/classic/",
+        "/styles.css",
+        "/app.js",
+        "/api/redirect",
+        "/api/mock",
+    ] {
+        let mut req = get_request(path);
+        for key in ["authorization", "cookie", "x-api-key"] {
+            req.headers_mut()
+                .insert(key, HeaderValue::from_static(CLIENT_SECRET));
+        }
+        let (h, _) = f.call(req, StatusCode::NOT_FOUND).await;
+        assert!(!h.contains_key(header::LOCATION));
+        assert!(!h.contains_key(header::SET_COOKIE));
     }
-    let body = f.json(req, StatusCode::OK).await;
-    assert_eq!(body, json!({"private":false}));
-    let (h, _) = f
-        .call(get_request("/api/redirect"), StatusCode::TEMPORARY_REDIRECT)
-        .await;
-    assert!(!h.contains_key(header::LOCATION));
-    for path in ["/classic", "/classic/", "/styles.css", "/app.js"] {
-        f.call(get_request(path), StatusCode::NOT_FOUND).await;
-    }
-    server.abort();
 }

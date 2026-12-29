@@ -468,7 +468,7 @@ function App() {
             </span>
             <div>
               <strong>本地服务</strong>
-              <small>Rust · v{data?.version || '0.7.0'}</small>
+              <small>Rust · v{data?.version || '0.8.0'}</small>
             </div>
             <i className={live ? 'dot' : 'dot quiet'} />
           </div>

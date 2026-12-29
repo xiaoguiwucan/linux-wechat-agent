@@ -7,6 +7,9 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::{json, Value};
 
+#[path = "actions/controls.rs"]
+mod action_controls;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Rect {
     x: i64,

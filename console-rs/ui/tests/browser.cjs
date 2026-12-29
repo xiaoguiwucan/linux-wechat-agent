@@ -288,6 +288,35 @@ async function browserTest() {
           return fail(route, 'Unexpected policy target')
         return json({ ...policy, ...managed.get(url.searchParams.get('chat'))?.policy })
       }
+      if (key === 'GET /api/style-personas') {
+        const chatId = url.searchParams.get('chat')
+        if (chatId !== 'b@chatroom') return fail(route, 'Unexpected group persona query')
+        return json({
+          chat_username: chatId,
+          top10: [
+            { person_key: 'candidate', display_name: '风格甲', has_card: true },
+            { person_key: 'none', display_name: '未训练', has_card: false },
+          ],
+        })
+      }
+      if (key === 'GET /v1/decisions') {
+        if (url.searchParams.get('chat') !== other) return fail(route, 'Unexpected decision target')
+        return json({
+          items: [
+            {
+              chat: other,
+              decision: 'silent',
+              source: 'ignore',
+              lane: 'active',
+              addressee: 'other',
+              topic: 'new',
+              time: '2026-06-15T02:00:00Z',
+              reason: '已转向其他成员',
+            },
+            { chat: primary, decision: 'reply', reason: '外群记录' },
+          ],
+        })
+      }
       if (key === 'POST /v1/simulate') {
         const input = req.postDataJSON()
         simulations.push(input)
@@ -300,7 +329,15 @@ async function browserTest() {
           mode_label: '活跃',
           source: 'semantic',
           confidence: 0.91,
+          lane: 'passive',
+          topic: 'same',
+          addressee: 'assistant',
+          context_stage: 'recent',
+          context_age: 42,
           followup: true,
+          ...(input.preview
+            ? { preview_reply: '可以，用宏时先把表格另存一份。', send_delay_seconds: 1.8 }
+            : {}),
           reason: '接续同一位群成员的追问',
           hits: [],
         })
@@ -741,6 +778,7 @@ async function browserTest() {
     await field('语义判断上限').fill('15')
     assert.ok(await save.isDisabled())
     await field('语义判断上限').fill('65')
+    await field('最低语义置信度（%）').fill('86')
     await field('连续对话').check()
     assert.equal(await field('连续对话时长（秒）').inputValue(), '120')
     await field('连续对话时长（秒）').fill('3601')
@@ -762,6 +800,7 @@ async function browserTest() {
       semantic: true,
       semantic_low: 25,
       semantic_high: 65,
+      semantic_confidence_pct: 86,
       followup_seconds: 180,
       min_interval_seconds: 0,
       hourly_limit: 20,
@@ -807,6 +846,145 @@ async function browserTest() {
     await save.click()
     await details.getByText('180 秒').waitFor({ state: 'hidden' })
     assert.deepEqual(rules[9].rule.policy, { ...personal, followup_seconds: 0, semantic: false })
+    await field('连续对话').check()
+    await field('对话对象判断').selectOption('true')
+    await field('话题关联判断').selectOption('false')
+    await page.getByText('上下文与时间衰减', { exact: true }).click()
+    await field('时间衰减').selectOption('true')
+    await field('强关联截止（秒）').fill('120')
+    assert.ok(await save.isDisabled())
+    await field('强关联截止（秒）').fill('42')
+    await field('近期话题截止（秒）').fill('90')
+    await field('弱关联截止（秒）').fill('300')
+    await field('重置话题（秒）').fill('901')
+    assert.ok(await page.locator('.au-decay').isVisible())
+    await page.getByText('回复频率与发送延时', { exact: true }).click()
+    await button('填入建议限额').click()
+    assert.equal(await field('最小回复间隔（秒）').inputValue(), '60')
+    assert.equal(await field('被动回复间隔（秒）').inputValue(), '0')
+    await field('被动每小时上限').fill('1001')
+    assert.ok(await save.isDisabled())
+    await field('被动每小时上限').fill('99')
+    await field('被动连续回复上限').fill('5')
+    await field('按字数调整发送延时').selectOption('true')
+    await field('每字输入时间（毫秒）').fill('90')
+    await page.getByText('本群人格与说话风格', { exact: true }).click()
+    await field('绑定本群人格卡').selectOption('candidate')
+    assert.equal(await field('绑定本群人格卡').locator('option').count(), 2)
+    await field('本群完整人格').fill('熟悉大家的记录员')
+    await field('回复长度偏好').selectOption('short')
+    await field('主动反问概率').fill('101')
+    assert.ok(await save.isDisabled())
+    await field('主动反问概率').fill('0')
+    await field('表情符号概率').fill('25')
+    await field('幽默程度').fill('35')
+    await field('口语化程度').fill('92')
+    await field('延续话题概率').fill('12')
+    await field('简短回复概率').fill('72')
+    await page.getByText('成员熟悉程度', { exact: true }).click()
+    await field('默认熟悉程度').fill('48')
+    await field('成员昵称').fill('小张')
+    await field('熟悉程度（%）').fill('100')
+    await button('添加').click()
+    await field('成员昵称').fill('小张')
+    assert.ok(await button('添加').isDisabled())
+    await field('成员昵称').fill('小林')
+    await field('熟悉程度（%）').fill('0')
+    await button('添加').click()
+    await field('小张的熟悉程度').fill('')
+    assert.ok(await save.isDisabled())
+    await field('小张的熟悉程度').fill('75')
+    await field('自定义上轮对话').check()
+    await field('模拟发言人').fill('小张')
+    await field('模拟消息').fill('那能用宏吗？')
+    await field('上轮消息').fill('两列怎么合并？')
+    await field('助手上次回复').fill('用公式')
+    await field('距上次回复（秒）').fill('86401')
+    assert.ok(await button('模拟判定').isDisabled())
+    await field('距上次回复（秒）').fill('86400')
+    assert.ok(await button('模拟判定').isEnabled())
+    await field('距上次回复（秒）').fill('42')
+    await button('模拟判定').click()
+    const sampleResult = page.locator('.au-result')
+    await sampleResult.getByText('被动回复').waitFor()
+    assert.match(await sampleResult.innerText(), /问助手/)
+    assert.match(await sampleResult.innerText(), /延续话题/)
+    assert.match(await sampleResult.innerText(), /距上轮 42 秒/)
+    assert.deepEqual(simulations[1].recent, [
+      { sender: '小张', text: '两列怎么合并？', age_seconds: 42, is_self_message: false },
+      { sender: '', text: '用公式', age_seconds: 42, is_self_message: true },
+    ])
+    assert.equal(simulations[1].semantic, false)
+    assert.equal(simulations[1].use_recent, undefined)
+    assert.equal(simulations[1].preview, undefined)
+    const prePreview = [sends.length, rules.length]
+    await field('建议回复时调用当前模型预览措辞').check()
+    await button('模拟判定').click()
+    const preview = sampleResult.locator('.au-preview')
+    await preview.getByText('可以，用宏时先把表格另存一份。').waitFor()
+    assert.match(await preview.innerText(), /未发送.*预计等待 1.8 秒/)
+    assert.deepEqual(simulations[2], { ...simulations[1], preview: true })
+    assert.deepEqual([sends.length, rules.length], prePreview)
+    await field('建议回复时调用当前模型预览措辞').uncheck()
+    await preview.waitFor({ state: 'hidden' })
+    await page.getByText('本群判定记录', { exact: true }).click()
+    await page.locator('.au-history').getByText('问其他成员').waitFor()
+    assert.doesNotMatch(await page.locator('.au-history').innerText(), /外群记录/)
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+    const originalViewport = page.viewportSize()
+    for (const width of [320, 390, 768, 1024, 1180, 1456]) {
+      await page.setViewportSize({ width, height: 900 })
+      assert.ok(
+        await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+        'Expanded group settings overflow at ' + width,
+      )
+    }
+    await page.setViewportSize(originalViewport)
+    assert.equal(rules.length, 10)
+    await save.click()
+    await details.getByText('熟悉大家的记录员').waitFor()
+    const advancedPolicy = {
+      ...personal,
+      semantic: false,
+      followup_seconds: 120,
+      address_check: true,
+      topic_check: false,
+      time_decay: true,
+      decay_strong_seconds: 42,
+      decay_recent_seconds: 90,
+      decay_weak_seconds: 300,
+      decay_reset_seconds: 901,
+      min_interval_seconds: 60,
+      hourly_limit: 10,
+      streak_limit: 2,
+      passive_min_interval_seconds: 0,
+      passive_hourly_limit: 99,
+      passive_streak_limit: 5,
+      dynamic_delay: true,
+      typing_ms_per_char: 90,
+      persona_id: 'candidate',
+      persona_text: '熟悉大家的记录员',
+      reply_length: 'short',
+      ask_back_pct: 0,
+      emoji_pct: 25,
+      humor_pct: 35,
+      casual_pct: 92,
+      continue_pct: 12,
+      brief_pct: 72,
+      familiarity: 48,
+      member_familiarity: { 小张: 75, 小林: 0 },
+    }
+    assert.deepEqual(rules[10].rule.policy, advancedPolicy)
+    assert.deepEqual(simulations[1].policy, advancedPolicy)
+    await page.reload()
+    await details.getByText('熟悉大家的记录员').waitFor()
+    assert.equal(await field('话题关联判断').inputValue(), 'false')
+    await page.getByText('成员熟悉程度', { exact: true }).click()
+    assert.equal(await field('小林的熟悉程度').inputValue(), '0')
+    await button('移除成员 小林').click()
+    assert.equal(await field('小林的熟悉程度').count(), 0)
+    await button('取消编辑').click()
+    console.log('PASS  本群人格、个别成员熟悉度、时间衰减、双重频控、模拟问答和判定历史。')
     await button('管理 ' + primary).click()
     await state.getByText(new RegExp(primary)).waitFor()
     assert.equal(await field('活跃度').inputValue(), '')

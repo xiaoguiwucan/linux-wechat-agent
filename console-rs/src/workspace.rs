@@ -63,7 +63,9 @@ pub async fn deliver(s: Arc<App>, input: Value, mode: &'static str) -> R<Value> 
             }
         }
     }
-    s.store.reserve(id.into(), name.into(), body, mode).await?;
+    s.store
+        .reserve_lane(id.into(), name.into(), body, mode, text(&input, "lane"))
+        .await?;
     let result = s
         .desktop
         .send_checked(name, body, text(&input, "revision"))
@@ -90,24 +92,7 @@ pub async fn open(s: &App, input: &Value) -> R<Value> {
     match s.desktop.open(name).await {
         Ok(v) => Ok(annotated(v)),
         Err(e) if e == crate::desktop::NOT_VISIBLE => {
-            let result = s
-                .http
-                .post(format!("{}/api/desktop/open", s.legacy))
-                .json(&json!({"chat":name}))
-                .send()
-                .await
-                .map_err(|_| "无法连接微信搜索服务")?;
-            let data = result
-                .json::<Value>()
-                .await
-                .map_err(|_| "当前桌面适配器未提供搜索功能")?;
-            if data["ok"] != true {
-                return Err(data["error"]
-                    .as_str()
-                    .unwrap_or("没有唯一的本地群聊匹配项")
-                    .into());
-            }
-            let frame = s.desktop.snapshot().await?;
+            let frame = s.desktop.search_group(name).await?;
             require(&frame, name)?;
             Ok(annotated(frame))
         }
@@ -154,18 +139,6 @@ pub async fn configure(s: &App, value: Value) -> R<Value> {
         }
         if frame["editable"] != true || frame["draft"] == true {
             return Err("请先确认群聊且微信输入框为空".into());
-        }
-        let cfg = s
-            .http
-            .get(format!("{}/api/status-lite", s.legacy))
-            .send()
-            .await
-            .map_err(|_| "无法核对旧版自动发送状态")?
-            .json::<Value>()
-            .await
-            .map_err(|_| "无法核对旧版自动发送状态")?;
-        if cfg["config"]["reply_sender"]["enabled"] != false {
-            return Err("请先关闭旧版自动发送，防止重复回复".into());
         }
         policy::available(&policy::merged(s, &r.chat, &r.policy).await?)?;
         // An explicit, single-use correction for a missed mention. Never infer
@@ -503,22 +476,27 @@ pub(crate) async fn poll(s: &Arc<App>) -> R<()> {
         return Ok(());
     }
     let persona = rule.strategy == "persona";
-    let counts = s.store.auto_frequency(chat.clone()).await?;
-    if recheck.is_none() {
-        s.store
-            .note_from(chat.clone(), "received", body.into(), sender.into())
-            .await?;
-    }
+    let message = recheck
+        .is_none()
+        .then(|| (body.to_owned(), sender.to_owned()));
+    let counts = s.store.receive(chat.clone(), message).await?;
     let mut delay = 0.;
     let checked_config;
+    let mut lane = "active";
     let out = if persona {
         let result =
             policy::plan(s, &rule, newest, &recent, counts, recheck.is_some(), &rows).await?;
+        let decision = policy::decision(&result, &chat);
+        lane = match text(&decision, "lane") {
+            "direct" => "direct",
+            "passive" => "passive",
+            _ => "active",
+        };
+        s.store.log_decision(chat.clone(), decision.clone()).await?;
         let mut m = s.monitor.lock().await;
         if !m.unchanged(&rule.chat, epoch) {
             return Ok(());
         }
-        let decision = policy::decision(&result, &chat);
         m.decisions.insert(chat.clone(), decision.clone());
         m.last_decision = decision;
         m.next_poll = Some(policy::interval(&result));
@@ -535,7 +513,7 @@ pub(crate) async fn poll(s: &Arc<App>) -> R<()> {
         let Some(prompt) = question(body, &rule.trigger) else {
             return Ok(());
         };
-        let Some(settings) = policy::check_simple(s, &rule, sender, counts).await? else {
+        let Some(settings) = policy::check_simple(s, &rule, sender, counts.active).await? else {
             return Ok(());
         };
         checked_config = settings;
@@ -567,7 +545,7 @@ pub(crate) async fn poll(s: &Arc<App>) -> R<()> {
             return Ok(());
         }
         let input = json!({"request_id":hash(&format!("auto/{}/{}/{}",chat,revision(&frame),text(newest,"time"))),"chat":chat,
- "revision":revision(&frame),"rule":rule,"confirmed":true,"text":answer,"checked_config":checked_config});
+ "revision":revision(&frame),"rule":rule,"confirmed":true,"text":answer,"checked_config":checked_config,"lane":lane});
         let v = deliver(s.clone(), input, "auto").await?;
         if v["confirmed"] != true {
             return Err("自动投递未确认，请人工核对".into());

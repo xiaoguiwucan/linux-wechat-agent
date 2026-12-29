@@ -1,0 +1,318 @@
+{
+  "active_llm_profile_id": "default",
+  "llm_profiles": [
+    {
+      "id": "default",
+      "name": "DeepSeek",
+      "base_url": "https://api.deepseek.com/v1",
+      "model": "deepseek-chat",
+      "api_key": "",
+      "temperature": 0.4,
+      "context_window": 1000000,
+      "max_tokens": 512,
+      "timeout_seconds": 30,
+      "health_check_enabled": false,
+      "health_check_interval_seconds": 120
+    }
+  ],
+  "agent": {
+    "name": "微信Agent",
+    "aliases": [
+      "微信Agent",
+      "机器人",
+      "agent",
+      "AI"
+    ],
+    "enabled": true,
+    "reply_mode": "normal",
+    "auto_reply_enabled": false,
+    "style_rewrite_enabled": true,
+    "personality": "你是一个谨慎、友好、低打扰的微信群助手。回答前优先参考群聊上下文和长期记忆。不确定时明确说明不确定，不主动编造事实。",
+    "safety_policy": "不回答危险、隐私、账号、资金、违法和高风险操作请求。"
+  },
+  "style_clone": {
+    "enabled": false,
+    "rewrite_enabled": true,
+    "chat_username": "",
+    "chat_display_name": "",
+    "person_key": "",
+    "display_name": "",
+    "strength": 0.72,
+    "cache_hours": 12,
+    "max_reply_chars": 180
+  },
+  "style_personas": {
+    "enabled": false,
+    "rewrite_enabled": true,
+    "mode": "manual",
+    "selected_by_chat": {},
+    "auto_refresh_enabled": true,
+    "refresh_interval_hours": 12,
+    "min_text_messages": 80,
+    "strength": 0.9,
+    "max_reply_chars": 180,
+    "show_evidence": false
+  },
+  "reply_sender": {
+    "enabled": false,
+    "maintenance_paused": false,
+    "mode": "draft_only",
+    "allowed_chats": [],
+    "excluded_members_by_chat": {},
+    "send_to_active_chat_only": false,
+    "require_manual_approval": true,
+    "min_interval_seconds": 0,
+    "hourly_limit": 0,
+    "streak_limit": 0,
+    "poll_interval_seconds": 5,
+    "max_messages_per_cycle": 8,
+    "retry_failed_attempts": 2,
+    "switch_delay_min_seconds": 1.0,
+    "switch_delay_max_seconds": 2.2,
+    "send_delay_min_seconds": 1.2,
+    "send_delay_max_seconds": 4.8
+  },
+  "chat_reply_settings": {},
+  "login_guard": {
+    "enabled": false,
+    "check_interval_seconds": 60,
+    "stale_sync_minutes": 5,
+    "auto_click_relogin": true,
+    "notify_enabled": true,
+    "notify_repeat_minutes": 10,
+    "notify_channel": "clawbot_http",
+    "notify_webhook_url": "",
+    "notify_token": "",
+    "notify_target": "",
+    "notify_template": "微信 Agent 掉线，已自动点击登录，请在手机微信确认登录。",
+    "recovery_notify_enabled": true
+  },
+  "talk_modes": {
+    "quiet": {
+      "label": "安静",
+      "threshold": 65,
+      "min_interval_seconds": 0,
+      "hourly_limit": 0,
+      "streak_limit": 0
+    },
+    "normal": {
+      "label": "正常",
+      "threshold": 38,
+      "min_interval_seconds": 0,
+      "hourly_limit": 0,
+      "streak_limit": 0
+    },
+    "active": {
+      "label": "活跃",
+      "threshold": 24,
+      "min_interval_seconds": 0,
+      "hourly_limit": 0,
+      "streak_limit": 0
+    },
+    "wild": {
+      "label": "发疯",
+      "threshold": 12,
+      "min_interval_seconds": 0,
+      "hourly_limit": 0,
+      "streak_limit": 0
+    }
+  },
+  "talk_scoring": {
+    "free_task_ttl_seconds": 120,
+    "positive": [
+      {
+        "name": "显式 @ 机器人",
+        "score": 100,
+        "effect": "force"
+      },
+      {
+        "name": "提到机器人昵称但没有 @",
+        "score": 45
+      },
+      {
+        "name": "明显向群里求助/提问",
+        "score": 30
+      },
+      {
+        "name": "破冰/求回应/叫大家说话",
+        "score": 32
+      },
+      {
+        "name": "问题短时间没人回答",
+        "score": 25
+      },
+      {
+        "name": "涉及总结、查记录、写文档、识图、视频、表情包、文件生成",
+        "score": 25
+      },
+      {
+        "name": "需要群记忆/群发记忆/聊天记录才能接上的话题",
+        "score": 20
+      },
+      {
+        "name": "群里有人说 AI/机器人/小风怎么看",
+        "score": 35
+      },
+      {
+        "name": "梗、吐槽、玩笑可接",
+        "score_by_mode": {
+          "quiet": 5,
+          "normal": 10,
+          "active": 18,
+          "wild": 28
+        }
+      },
+      {
+        "name": "群冷场且上文有明显可接话点",
+        "score": 10
+      },
+      {
+        "name": "图片已解析完成，可基于真实图片内容接话",
+        "score": 40
+      },
+      {
+        "name": "图片内容与最近群聊/引用/说明文字相关",
+        "score": 20
+      }
+    ],
+    "negative": [
+      {
+        "name": "机器人自己发的消息",
+        "effect": "ignore"
+      },
+      {
+        "name": "群未开启自动回复",
+        "effect": "ignore"
+      },
+      {
+        "name": "明显两个人连续私聊但无求助",
+        "score": -8
+      },
+      {
+        "name": "群里刷屏但无明确问题",
+        "score": -10
+      },
+      {
+        "name": "纯表情/低信息短句",
+        "score": -10
+      },
+      {
+        "name": "上一条机器人回复无人接",
+        "score": -8
+      },
+      {
+        "name": "争吵、隐私、资金、账号、本机文件、危险命令",
+        "effect": "silent"
+      },
+      {
+        "name": "安全黑名单单 @",
+        "effect": "silent"
+      },
+      {
+        "name": "安全黑名单 @ 机器人",
+        "effect": "safety_refuse"
+      },
+      {
+        "name": "图片三次查询后仍未解析完成",
+        "effect": "do_not_reply"
+      },
+      {
+        "name": "图片解析内容涉及隐私/账号/本机/危险话题",
+        "effect": "silent"
+      },
+      {
+        "name": "图片接话轻重复核建议沉默",
+        "effect": "do_not_reply"
+      }
+    ]
+  },
+  "memory_layers": {
+    "message_vector": {
+      "enabled": true,
+      "status": "active",
+      "description": "消息级向量/全文检索"
+    },
+    "long_term_facts": {
+      "enabled": true,
+      "status": "active",
+      "description": "长期事实总结"
+    },
+    "people_profiles": {
+      "enabled": true,
+      "status": "active",
+      "description": "人物偏好和称呼"
+    },
+    "group_summaries": {
+      "enabled": true,
+      "status": "active",
+      "description": "群聊长期摘要"
+    },
+    "knowledge_graph": {
+      "enabled": true,
+      "status": "basic",
+      "description": "本地轻量实体关系图谱"
+    },
+    "fact_review": {
+      "enabled": true,
+      "status": "active",
+      "description": "长期事实自动入库，可在页面修正或删除"
+    }
+  },
+  "semantic_extract": {
+    "enabled": true,
+    "interval_seconds": 10,
+    "min_new_messages": 5,
+    "limit": 5,
+    "batch_size": 1,
+    "chat_username": ""
+  },
+  "skills": {
+    "enabled": true,
+    "blue_mention_enabled": false,
+    "meme_sender": {
+      "enabled": true,
+      "auto_enabled": true,
+      "probability": 0.0,
+      "default_keyword": "笑死",
+      "api_url": "https://api.suol.cc/v1/meme.php",
+      "page": 1,
+      "num": 40
+    },
+    "official_account_reader": {
+      "enabled": true,
+      "auto_enabled": true,
+      "cache_hours": 168,
+      "fetch_title_enabled": true
+    },
+    "web_search": {
+      "enabled": true,
+      "auto_enabled": false,
+      "tavily_enabled": true,
+      "tavily_api_key": "",
+      "tavily_search_depth": "advanced",
+      "tavily_search_max_results": 5,
+      "tavily_timeout_seconds": 25,
+      "fallback_to_llm": false
+    },
+    "image_understanding": {
+      "enabled": true,
+      "auto_enabled": true,
+      "auto_analyze_image_messages": false,
+      "auto_analyze_chats": [],
+      "auto_analyze_interval_seconds": 30,
+      "auto_analyze_batch_size": 2,
+      "auto_retry_failed_hours": 12,
+      "use_active_profile": false,
+      "profile_id": "",
+      "base_url": "http://host.docker.internal:8080/v1",
+      "model": "qwen3vl-2b-q4km",
+      "api_key": "",
+      "allow_empty_api_key": true,
+      "temperature": 0.2,
+      "max_tokens": 256,
+      "timeout_seconds": 20,
+      "cache_hours": 720,
+      "prompt": "根据图片提取可辨认的文字、数字与关键内容，不确定时说明。最后给出 3 到 6 个短标签。"
+    }
+  }
+}

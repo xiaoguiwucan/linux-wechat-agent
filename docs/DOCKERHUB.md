@@ -1,11 +1,11 @@
 # DockerHub 发布说明
 
-v0.7.0 的 Docker Compose 使用两份项目镜像，默认从源码构建。发布预构建版本时请为同一份代码打上匹配的版本标签。
+v0.8.0 的 Docker Compose 使用两份项目镜像，默认从源码构建。发布预构建版本时请为同一份代码打上匹配的版本标签。
 
 | 镜像 | 构建文件 | 服务 |
 | --- | --- | --- |
-| `linux-wechat-agent` | 根目录 `Dockerfile` | `wechat-memory-sync`、`wechat-ai-memory`、`wechat-agent-console` |
-| `linux-wechat-workspace` | `console-rs/Dockerfile` | `wechat-workspace`，提供 Rust API 和 React 管理页 |
+| `linux-wechat-agent` | 根目录 `Dockerfile` | `wechat-memory-sync` |
+| `linux-wechat-workspace` | `console-rs/Dockerfile` | `wechat-workspace`、`wechat-ai-memory`、`wechat-controller-install` |
 
 镜像中不包含以下私有资料。
 
@@ -28,7 +28,7 @@ docker login
 
 ## 构建并推送
 
-先确认 `VERSION` 和 `CHANGELOG.md` 有一致的版本，如 `0.7.0`。以下命令从仓库根目录执行，会将本地源码构建的镜像推送至指定仓库。
+先确认 `VERSION` 和 `CHANGELOG.md` 有一致的版本，如 `0.8.0`。以下命令从仓库根目录执行，会将本地源码构建的镜像推送至指定仓库。
 
 ```bash
 NAMESPACE='<用户名>'
@@ -36,7 +36,7 @@ VERSION="$(tr -d '[:space:]' < VERSION)"
 ./scripts/publish-dockerhub.sh "docker.io/$NAMESPACE/linux-wechat-agent" "$VERSION"
 ```
 
-脚本会检查更新日志，默认推送 Python 共用镜像的版本标签与 `latest`，平台为 `linux/amd64,linux/arm64`。它只处理这份镜像。工作台镜像需另外发布。
+脚本会检查更新日志，默认推送 历史同步镜像的版本标签与 `latest`，平台为 `linux/amd64,linux/arm64`。它只处理这份镜像。工作台镜像需另外发布。
 
 ```bash
 docker buildx build --platform linux/amd64,linux/arm64 \
@@ -54,9 +54,9 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 以下配置适用于已经发布两份镜像的仓库。将 `<用户名>` 换成受信任的发布者，并按实际发布版本修改标签。
 
 ```env
-WECHAT_AGENT_IMAGE=docker.io/<用户名>/linux-wechat-agent:0.7.0
+WECHAT_AGENT_IMAGE=docker.io/<用户名>/linux-wechat-agent:0.8.0
 WECHAT_AGENT_PULL_POLICY=missing
-WECHAT_WORKSPACE_IMAGE=docker.io/<用户名>/linux-wechat-workspace:0.7.0
+WECHAT_WORKSPACE_IMAGE=docker.io/<用户名>/linux-wechat-workspace:0.8.0
 WECHAT_WORKSPACE_PULL_POLICY=missing
 ```
 

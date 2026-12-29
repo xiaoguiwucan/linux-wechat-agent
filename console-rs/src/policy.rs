@@ -1,27 +1,10 @@
-//! The legacy planner scores text and produces a candidate. It never owns
-//! the desktop. Only the Rust delivery transaction may submit a message.
-use crate::{workspace::text, App};
+//! Native group policy and dispatch. No desktop effects occur in this module.
+use crate::{conversation, scope, workspace::text, App};
 use serde_json::{json, Value};
-use std::time::Duration;
 type R<T> = Result<T, String>;
 
-async fn request(s: &App, input: Value) -> R<Value> {
-    let read_only = !input["text"].is_string() || input["evaluate_only"] == true;
-    let v = s
-        .http
-        .post(format!("{}/internal/workspace/plan", s.legacy))
-        .timeout(Duration::from_secs(if read_only { 10 } else { 180 }))
-        .json(&input)
-        .send()
-        .await
-        .map_err(|_| "无法连接人格与评分服务")?
-        .json::<Value>()
-        .await
-        .map_err(|_| "无法读取接话判定")?;
-    if v["ok"] != true {
-        return Err("人格策略暂时无法执行，已停止本次回复，请检查策略服务和模型".into());
-    }
-    Ok(v)
+fn config(s: &App) -> R<Value> {
+    s.models.settings()
 }
 pub async fn settings(s: &App, chat: &str) -> R<Value> {
     let policy = s
@@ -33,14 +16,7 @@ pub async fn settings(s: &App, chat: &str) -> R<Value> {
     merged(s, chat, &policy).await
 }
 pub async fn merged(s: &App, chat: &str, policy: &Value) -> R<Value> {
-    if chat.chars().any(char::is_control) || chat.chars().count() > 128 {
-        return Err("群名不正确".into());
-    }
-    let mut input = json!({"chat":chat});
-    if !policy.is_null() {
-        input["policy"] = policy.clone();
-    }
-    request(s, input).await
+    scope::merged(chat, policy, &config(s)?)
 }
 pub fn available(cfg: &Value) -> R<()> {
     if cfg["sender_enabled"] == true {
@@ -63,9 +39,12 @@ pub async fn check_simple(
     sender: &str,
     counts: (i64, i64, i64),
 ) -> R<Option<Value>> {
-    let mut cfg=request(s,json!({"chat":rule.chat,"policy":rule.policy,"check_sender":sender,"self_mention":rule.self_name})).await?;
+    let c = config(s)?;
+    let cfg = scope::merged(&rule.chat, &rule.policy, &c)?;
     available(&cfg)?;
-    let allowed = cfg.as_object_mut().and_then(|o| o.remove("sender_allowed")) == Some(json!(true));
+    let mut scoped = cfg.clone();
+    scope::enrich(&mut scoped, &c, &rule.chat, sender, &rule.self_name, "")?;
+    let allowed = scoped["sender_allowed"] == true;
     if !allowed || restricted(&cfg, counts).is_some() {
         return Ok(None);
     }
@@ -91,8 +70,15 @@ fn restricted(cfg: &Value, (elapsed, hourly, streak): (i64, i64, i64)) -> Option
     }
 }
 
-fn priority(v: &Value, recheck: bool, limit: Option<&str>) -> bool {
-    v["self_mention"] == true || (!recheck && limit == Some(GAP) && v["followup"] == true)
+fn restricted_lane(cfg: &Value, lane: &str, counts: (i64, i64, i64)) -> Option<&'static str> {
+    match lane {
+        "direct" => None,
+        "passive" => restricted(
+            &json!({"min_interval_seconds":cfg["passive_min_interval_seconds"],"hourly_limit":cfg["passive_hourly_limit"],"streak_limit":cfg["passive_streak_limit"]}),
+            counts,
+        ),
+        _ => restricted(cfg, counts),
+    }
 }
 
 fn history_for(chat: &str, recent: &Value) -> Vec<Value> {
@@ -102,7 +88,7 @@ fn history_for(chat: &str, recent: &Value) -> Vec<Value> {
         .take(16)
         .filter_map(|item|{
             let age=now-chrono::DateTime::parse_from_rfc3339(text(item,"time")).ok()?.timestamp();
-            if !(0..=3600).contains(&age){return None;}
+            if !(0..=86400).contains(&age){return None;}
             Some(json!({"text":text(item,"text").chars().take(1000).collect::<String>(),
                 "sender":text(item,"sender"),"is_self_message":item["kind"]=="sent","age_seconds":age}))
         }).collect();
@@ -119,24 +105,38 @@ fn live_policy(rule: &crate::store::Rule, recent: &Value, transcript: &[Value]) 
     }
     // Compare the original sent body, not the truncated model context. Records
     // are newest first and "sent" is only inserted after a confirmed delivery.
-    let latest = recent["items"]
+    let mut turns = recent["items"]
         .as_array()
         .into_iter()
         .flatten()
-        .find(|row| row["chat"] == rule.chat && matches!(text(row, "kind"), "sent" | "received"));
-    let adjacent = match (latest, transcript) {
-        (Some(sent), [.., previous, _]) => {
-            let sender = text(previous, "sender");
-            sent["kind"] == "sent"
-                && previous["kind"] == "text"
-                && !text(sent, "text").is_empty()
-                && previous["text"] == sent["text"]
-                && (previous["own"].is_null() || previous["own"] == true)
-                && (matches!(sender, "" | "我" | "自己" | "Me" | "You")
-                    || sender.eq_ignore_ascii_case(&rule.self_name))
-        }
-        _ => false,
+        .filter(|row| row["chat"] == rule.chat && matches!(text(row, "kind"), "sent" | "received"));
+    let latest = turns.next();
+    // Qt often labels only the latest row. A repeated copy of our answer
+    // must not hide an intervening message from another group member.
+    let same_question = match transcript {
+        [.., question, _, _] => turns.next().is_some_and(|r| {
+            r["kind"] == "received"
+                && question["kind"] == "text"
+                && question["own"] != true
+                && question["text"] == r["text"]
+                && (text(question, "sender").is_empty() || question["sender"] == r["sender"])
+        }),
+        _ => true,
     };
+    let adjacent = same_question
+        && match (latest, transcript) {
+            (Some(sent), [.., previous, _]) => {
+                let sender = text(previous, "sender");
+                sent["kind"] == "sent"
+                    && previous["kind"] == "text"
+                    && !text(sent, "text").is_empty()
+                    && previous["text"] == sent["text"]
+                    && (previous["own"].is_null() || previous["own"] == true)
+                    && (matches!(sender, "" | "我" | "自己" | "Me" | "You")
+                        || sender.eq_ignore_ascii_case(&rule.self_name))
+            }
+            _ => false,
+        };
     if !adjacent {
         // Apply to both the frequency probe and generation, without changing
         // the stored configuration used to recheck delivery.
@@ -150,7 +150,7 @@ pub async fn plan(
     rule: &crate::store::Rule,
     newest: &Value,
     recent: &Value,
-    counts: (i64, i64, i64),
+    counts: crate::store::ReplyCounts,
     recheck: bool,
     transcript: &[Value],
 ) -> R<Value> {
@@ -165,34 +165,98 @@ pub async fn plan(
     } else {
         text(newest, "self_mention")
     };
-    let history = history_for(chat, recent);
     let policy = live_policy(rule, recent, transcript);
+    let mut history = history_for(chat, recent);
+    // Do not let the semantic model reconnect a visibly interrupted turn.
+    if policy["followup_seconds"] != rule.policy["followup_seconds"]
+        && history
+            .last()
+            .is_some_and(|last| last["is_self_message"] == true)
+    {
+        history.clear();
+    }
     let input = json!({"chat":chat,"text":body,"sender":sender,"recent":history,"self_mention":binding,"policy":policy});
-    let limit = restricted(&cfg, counts);
-    let check_mention = recheck || limit.is_some();
-    if check_mention {
-        let mut probe = input.clone();
-        probe["evaluate_only"] = json!(true);
-        let evaluated = request(s, probe).await?;
-        if !priority(&evaluated, recheck, limit) || evaluated["decision"] != "reply" {
-            let reason = limit.unwrap_or("仅允许复核明确提及本人的消息");
-            return Ok(
-                json!({"decision":"silent","reason":reason,"threshold":cfg["threshold"],
-                "mode_label":cfg["mode_label"],"hits":[],"poll_interval_seconds":interval(&cfg)}),
-            );
+    let mut scoped = cfg.clone();
+    scope::enrich(&mut scoped, &config(s)?, chat, sender, binding, body)?;
+    if policy.get("followup_seconds").is_some() {
+        scoped["followup_seconds"] = policy["followup_seconds"].clone();
+    }
+    let mut output = conversation::classify(&s.models, &scoped, &input).await;
+    if recheck && output["self_mention"] != true {
+        output["decision"] = json!("silent");
+        output["reason"] = json!("仅允许复核明确提及本人的消息");
+    }
+    if output["decision"] == "reply" {
+        let lane = text(&output, "lane");
+        let counts = if lane == "passive" {
+            counts.passive
+        } else {
+            counts.active
+        };
+        if let Some(reason) = restricted_lane(&cfg, lane, counts) {
+            output["decision"] = json!("silent");
+            output["reason"] = json!(reason);
+            output["limited"] = json!(true);
+        } else {
+            match conversation::generate(&s.models, &scoped, &input, &output).await {
+                Ok(v) => {
+                    output["reply"] = v["reply"].clone();
+                    output["send_delay_seconds"] = v["send_delay_seconds"].clone();
+                }
+                Err(reason) => {
+                    output["decision"] = json!("silent");
+                    output["reason"] = json!(format!("生成失败，已停止投递。{reason}"));
+                }
+            }
         }
     }
-    let mut result = request(s, input).await?;
-    if check_mention && !priority(&result, recheck, limit) {
-        return Err("无法再次核实接话条件，已取消本次回复".into());
-    }
-    if !matches!(text(&result, "decision"), "reply" | "ignore" | "silent") {
-        return Err("接话判定不完整，已停止本次回复".into());
-    }
-    result["checked_config"] = cfg;
-    Ok(result)
+    output["checked_config"] = cfg;
+    Ok(output)
 }
-
+pub async fn lab(
+    s: &App,
+    chat: &str,
+    sender: &str,
+    body: &str,
+    generate: bool,
+    mode: &str,
+    recent: &Value,
+) -> R<Value> {
+    let r = s.store.for_chat(chat).await?.unwrap_or_default();
+    let mut p = r.policy.clone();
+    if matches!(mode, "quiet" | "normal" | "active" | "wild") {
+        if !p.is_object() {
+            p = json!({})
+        }
+        p["mode"] = json!(mode);
+        let c = config(s)?;
+        if let Some(threshold) = c["talk_modes"][mode]["threshold"].as_u64() {
+            p["threshold"] = json!(threshold);
+        }
+    }
+    let mut cfg = merged(s, chat, &p).await?;
+    let name = if sender.is_empty() {
+        "模拟成员"
+    } else {
+        sender
+    };
+    scope::enrich(&mut cfg, &config(s)?, chat, name, &r.self_name, body)?;
+    let rows = s.store.recent(chat.to_owned(), String::new(), 32).await?;
+    let history = recent
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .cloned()
+        .unwrap_or_else(|| history_for(chat, &rows));
+    let input = json!({"chat":chat,"sender":name,"self_mention":r.self_name,"text":body,"recent":history,"evaluate_only":!generate});
+    let mut output = conversation::classify(&s.models, &cfg, &input).await;
+    if generate && output["decision"] != "ignore" {
+        let mut preview = output.clone();
+        preview["decision"] = json!("reply");
+        let v = conversation::generate(&s.models, &cfg, &input, &preview).await?;
+        output["reply"] = v["reply"].clone();
+    }
+    Ok(output)
+}
 pub async fn simulate(s: &App, v: &Value) -> R<Value> {
     let chat = text(v, "chat");
     let body = text(v, "text").trim();
@@ -219,17 +283,28 @@ pub async fn simulate(s: &App, v: &Value) -> R<Value> {
         recent = history_for(chat, &rows);
     } else if let Some(lines) = v["recent"].as_array() {
         for line in lines.iter().rev().take(6).rev() {
-            recent.push(json!({"sender":text(line,"sender"),"text":text(line,"text").chars().take(500).collect::<String>(),"age_seconds":line["age_seconds"].as_u64().unwrap_or(0).min(3600),"is_self_message":line["is_self_message"]==true}));
+            recent.push(json!({"sender":text(line,"sender"),"text":text(line,"text").chars().take(500).collect::<String>(),"age_seconds":line["age_seconds"].as_u64().unwrap_or(0).min(86400),"is_self_message":line["is_self_message"]==true}));
         }
     }
-    let result=request(s,json!({"chat":chat,"sender":sender,"text":body,"recent":recent,"self_mention":binding,"policy":policy,"evaluate_only":v["semantic"]!=true,"classify_only":true})).await?;
-    Ok(decision(&result, chat))
+    let mut cfg = merged(s, chat, policy).await?;
+    scope::enrich(&mut cfg, &config(s)?, chat, sender, binding, body)?;
+    let preview = v["preview"] == true;
+    let mut input = json!({"chat":chat,"sender":sender,"text":body,"recent":recent,"self_mention":binding,"evaluate_only":v["semantic"]!=true,"classify_only":!preview});
+    let judged = conversation::classify(&s.models, &cfg, &input).await;
+    input["evaluate_only"] = json!(false);
+    let mut result = decision(&judged, chat);
+    if preview && judged["decision"] == "reply" {
+        let reply = conversation::generate(&s.models, &cfg, &input, &judged).await?;
+        result["preview_reply"] = reply["reply"].clone();
+        result["send_delay_seconds"] = reply["send_delay_seconds"].clone();
+    }
+    Ok(result)
 }
 
 pub fn decision(v: &Value, chat: &str) -> Value {
     json!({"time":chrono::Utc::now().to_rfc3339(),"chat":chat,"score":v["score"],
         "threshold":v["threshold"],"mode_label":v["mode_label"],"decision":v["decision"],
-        "source":v["source"],"confidence":v["confidence"],"followup":v["followup"],"reason":v["reason"],"hits":v["hits"],"self_mention":v["self_mention"]==true})
+        "lane":v["lane"],"limited":v["limited"],"context_stage":v["context_stage"],"context_age":v["context_age"],"topic":v["topic"],"addressee":v["addressee"],"source":v["source"],"confidence":v["confidence"],"followup":v["followup"],"reason":v["reason"],"hits":v["hits"],"self_mention":v["self_mention"]==true})
 }
 #[cfg(test)]
 mod tests {
@@ -262,6 +337,17 @@ mod tests {
             let changed = [reply.clone(), interruption, question.clone()];
             assert_eq!(live_policy(&rule, &recent, &changed), disabled);
         }
+        let original = json!({"kind":"text","text":"怎么做","sender":"甲"});
+        let full = [original, reply.clone(), question.clone()];
+        assert_eq!(live_policy(&rule, &recent, &full), rule.policy);
+        for prior in [
+            json!({"kind":"text","text":"乙的另一个问题"}),
+            json!({"kind":"text","text":"怎么做","sender":"乙"}),
+            json!({"kind":"text","text":"第一步","sender":""}),
+        ] {
+            let hidden = [prior, reply.clone(), question.clone()];
+            assert_eq!(live_policy(&rule, &recent, &hidden), disabled);
+        }
         let mut changed = recent.clone();
         changed["items"][1]["chat"] = json!("其他群");
         assert_eq!(live_policy(&rule, &changed, &rows), disabled);
@@ -290,17 +376,59 @@ mod tests {
         assert_eq!(live_policy(&rule, &recent, &rows)["followup_seconds"], 0);
     }
 
-    #[test]
-    fn followup_only_skips_short_delay() {
-        let cfg = json!({"min_interval_seconds":45,"hourly_limit":12,"streak_limit":2});
-        let followup = json!({"followup":true});
-        assert!(priority(&followup, false, restricted(&cfg, (2, 1, 1))));
-        assert!(!priority(&followup, true, restricted(&cfg, (2, 1, 1))));
-        for counts in [(2, 12, 1), (2, 1, 2)] {
-            let limit = restricted(&cfg, counts);
-            assert!(!priority(&followup, false, limit));
-            assert!(priority(&json!({"self_mention":true}), false, limit));
+    #[tokio::test]
+    async fn capture_both_streaks_before_recording_the_next_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::init(dir.path().into()).unwrap();
+        let cfg = json!({"streak_limit":1,"passive_streak_limit":2});
+        let chat = "读书会";
+        for (i, lane) in ["passive", "active", "direct", "passive", "direct"]
+            .iter()
+            .enumerate()
+        {
+            let id = format!("事件{i}");
+            let counts = store
+                .receive(chat.into(), Some((format!("追问{i}"), "甲".into())))
+                .await
+                .unwrap();
+            let selected = if *lane == "passive" {
+                counts.passive
+            } else {
+                counts.active
+            };
+            assert_eq!(restricted_lane(&cfg, lane, selected), None);
+            store.note(chat.into(), "draft", id.clone()).await.unwrap();
+            store
+                .reserve_lane(id.clone(), chat.into(), &id, "auto", lane)
+                .await
+                .unwrap();
+            store.finish(id.clone(), "confirmed", id).await.unwrap();
         }
+        let counts = store
+            .receive(chat.into(), Some(("继续".into(), "甲".into())))
+            .await
+            .unwrap();
+        assert_eq!((counts.active.1, counts.active.2), (1, 1));
+        assert_eq!((counts.passive.1, counts.passive.2), (2, 2));
+        assert!(restricted_lane(&cfg, "active", counts.active).is_some());
+        assert!(restricted_lane(&cfg, "passive", counts.passive).is_some());
+        assert_eq!(restricted_lane(&cfg, "direct", counts.passive), None);
+        // No answer to this inbound row: the next turn starts a fresh streak.
+        let next = store
+            .receive(chat.into(), Some(("新问题".into(), "乙".into())))
+            .await
+            .unwrap();
+        assert_eq!((next.active.2, next.passive.2), (0, 0));
+        assert_eq!((next.active.1, next.passive.1), (1, 2));
+    }
+
+    #[test]
+    fn independent_lanes_never_limit_direct_mentions() {
+        let cfg = json!({"hourly_limit":1,"streak_limit":1,"min_interval_seconds":60,"passive_hourly_limit":8,"passive_streak_limit":5,"passive_min_interval_seconds":0});
+        assert!(restricted_lane(&cfg, "active", (2, 1, 1)).is_some());
+        assert!(restricted_lane(&cfg, "passive", (2, 1, 1)).is_none());
+        assert!(restricted_lane(&cfg, "passive", (2, 8, 1)).is_some());
+        assert!(restricted_lane(&cfg, "direct", (0, 9999, 9999)).is_none());
     }
     #[test]
     fn enforce_nonzero_limits_and_pause() {

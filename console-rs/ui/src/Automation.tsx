@@ -22,7 +22,7 @@ import {
 } from 'lucide-react'
 import { api, timeLabel } from './api'
 import type { Live, Notify } from './api'
-import { activity, GroupPolicy, overrideError, overrides, type Overrides } from './AutomationPolicy'
+import { activity, lengths, GroupPolicy, overrideError, overrides, type Overrides } from './AutomationPolicy'
 import './automation.css'
 
 type Rule = {
@@ -35,7 +35,7 @@ type Rule = {
   instruction: string
   cooldown: number
 }
-type Policy = {
+type Policy = Omit<Overrides, 'mode'> & {
   mode: string
   mode_label: string
   threshold: number
@@ -73,6 +73,13 @@ type Decision = Pick<Policy, 'threshold' | 'mode_label'> & {
   source?: string
   confidence?: number
   followup?: boolean
+  lane?: 'active' | 'passive' | 'direct'
+  topic?: string
+  addressee?: string
+  context_age?: number | null
+  preview_reply?: string
+  send_delay_seconds?: number
+  context_stage?: string
 }
 type Monitor = { status?: string; checked?: string; last_decision?: Decision }
 type RuleList = { rules: Rule[]; monitors: Record<string, Monitor> }
@@ -164,11 +171,15 @@ function usePolicy(chat: string, overview: unknown) {
 function policyBlock(policy: Policy) {
   if (policy.sender_enabled) return '请先在「接话策略」中关闭其他自动发送器。'
   if (!policy.agent_enabled) return 'Agent 分析已关闭，请在「人格设置」中开启。'
-  if (policy.paused !== false) return '接话已暂停，请先在「接话策略」中核对维修暂停状态。'
+  if (policy.paused !== false) return '接话已暂停，请先在「接话策略」中核对维护暂停状态。'
   if (!policy.allowed) return '此群不在允许范围内或缺少群标识，请在「接话策略」中核对目标群。'
   return ''
 }
 const acceptsOrdinary = (policy: Policy) => policy.auto_reply_enabled && policy.enabled !== false
+
+function limitLabel(n: number, unit: string) {
+  return n > 0 ? n + ' ' + unit : '不限'
+}
 
 function PolicyDetails({
   policy,
@@ -213,10 +224,12 @@ function PolicyDetails({
                 {customized || (policy.configured && !policy.use_global) ? '单群评分策略' : '沿用全局评分'}
               </small>
             </div>
-            <p>{policy.personality || '未填写人格提示词'}</p>
+            <p>{policy.persona_text || policy.personality || '未填写人格提示词'}</p>
             {policy.instruction && <p>本群补充 · {policy.instruction}</p>}
             <small>别名 · {policy.aliases?.join('、') || '未设置'}</small>
-            <small>性格改写 · {policy.style_enabled ? '已开启' : '已关闭'}</small>
+            {policy.persona_text && <small>正在使用本群完整人格</small>}
+            {policy.persona_id && <small>已指定本群人格卡</small>}
+            <small>风格改写 · {policy.style_enabled ? '已开启' : '已关闭'}</small>
           </div>
           <dl className="au-facts">
             <div>
@@ -237,7 +250,7 @@ function PolicyDetails({
               <dt>语义判断</dt>
               <dd>
                 {policy.semantic
-                  ? (policy.semantic_low ?? 20) + '–' + (policy.semantic_high ?? 64) + ' 分'
+                  ? (policy.semantic_low ?? 20) + '–' + (policy.semantic_high ?? 64) + ' 分 · ≥ ' + (policy.semantic_confidence_pct ?? 75) + '%'
                   : '关闭'}
               </dd>
             </div>
@@ -254,25 +267,55 @@ function PolicyDetails({
                 秒
               </dd>
             </div>
-            {policy.min_interval_seconds > 0 && (
-              <div>
-                <dt>最小回复间隔</dt>
-                <dd>{policy.min_interval_seconds} 秒</dd>
-              </div>
-            )}
-            {policy.hourly_limit > 0 && (
-              <div>
-                <dt>每小时上限</dt>
-                <dd>{policy.hourly_limit} 次</dd>
-              </div>
-            )}
-            {policy.streak_limit > 0 && (
-              <div>
-                <dt>连续回复上限</dt>
-                <dd>{policy.streak_limit} 次</dd>
-              </div>
-            )}
+            <div>
+              <dt>话题与对象判断</dt>
+              <dd>
+                {policy.topic_check === false ? '关闭' : '开启'} ·{' '}
+                {policy.address_check === false ? '关闭' : '开启'}
+              </dd>
+            </div>
+            <div>
+              <dt>时间衰减</dt>
+              <dd>{policy.time_decay === false ? '关闭' : '开启'}</dd>
+            </div>
+            <div>
+              <dt>回复长度</dt>
+              <dd>{lengths[policy.reply_length ?? 'balanced']}</dd>
+            </div>
+            <div>
+              <dt>按字数调整延时</dt>
+              <dd>
+                {policy.dynamic_delay === false ? '关闭' : (policy.typing_ms_per_char ?? 90) + ' 毫秒 / 字'}
+              </dd>
+            </div>
           </dl>
+          <div className="au-caps">
+            <table aria-label="本群回复频率">
+              <thead>
+                <tr>
+                  <th scope="col">回复方式</th>
+                  <th scope="col">间隔</th>
+                  <th scope="col">每小时</th>
+                  <th scope="col">连续</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row">主动接话</th>
+                  <td>{limitLabel(policy.min_interval_seconds, '秒')}</td>
+                  <td>{limitLabel(policy.hourly_limit, '次')}</td>
+                  <td>{limitLabel(policy.streak_limit, '次')}</td>
+                </tr>
+                <tr>
+                  <th scope="row">被动回复</th>
+                  <td>{limitLabel(policy.passive_min_interval_seconds ?? 0, '秒')}</td>
+                  <td>{limitLabel(policy.passive_hourly_limit ?? 0, '次')}</td>
+                  <td>{limitLabel(policy.passive_streak_limit ?? 12, '次')}</td>
+                </tr>
+              </tbody>
+            </table>
+            <small>明确 @ 本人时优先回复，不受以上两类限额限制。排除、暂停与发送复核仍生效。</small>
+          </div>
           {policyBlock(policy) && (
             <p className="au-warning" role="alert">
               <CircleAlert size={15} />
@@ -307,7 +350,30 @@ const reasons: Record<string, string> = {
   hourly_limit: '已达到每小时上限',
   streak_limit: '已达到连续回复上限',
 }
+const lanes = { direct: '@ 本人', passive: '被动回复', active: '主动接话' }
+const topics: Record<string, string> = { same: '延续话题', new: '切换话题', unclear: '话题待确认' }
+const addressees: Record<string, string> = {
+  assistant: '问助手',
+  group: '问全群',
+  other: '问其他成员',
+  unclear: '对象不明确',
+}
+const stages: Record<string, string> = {
+  strong: '强关联',
+  recent: '近期话题',
+  weak: '弱关联',
+  explicit: '仅明确关联',
+  reset: '新话题',
+}
 const sources: Record<string, string> = {
+  addressee: '对话对象判断',
+  topic: '话题判断',
+  addressed: '对话对象判断',
+  addressed_elsewhere: '转向其他人',
+  closure: '结束对话',
+  closing: '结束对话',
+  passive: '被动回复',
+  active: '主动接话',
   direct: '@ 本人',
   ignore: '跳过处理',
   mention: '明确点名',
@@ -323,6 +389,88 @@ const sources: Record<string, string> = {
   frequency: '频率限制',
   safety: '安全检查',
 }
+function DecisionTags({ decision }: { decision: Decision }) {
+  const confidence = decision.confidence
+  const tags = [
+    decision.lane && decision.source !== 'ignore' && lanes[decision.lane],
+    decision.source && (sources[decision.source] || decision.source),
+    typeof confidence === 'number' &&
+      (confidence > 0 || decision.source === 'semantic') &&
+      '置信度 ' + Math.round(confidence <= 1 ? confidence * 100 : confidence) + '%',
+    decision.followup && '连续对话',
+    decision.addressee && addressees[decision.addressee],
+    decision.topic && topics[decision.topic],
+    decision.context_stage && stages[decision.context_stage],
+    typeof decision.context_age === 'number' &&
+      decision.context_age >= 0 &&
+      '距上轮 ' + decision.context_age + ' 秒',
+  ]
+  return (
+    <div className="au-tags">
+      {[...new Set(tags.filter(Boolean))].map((tag) => (
+        <span key={String(tag)}>{tag}</span>
+      ))}
+    </div>
+  )
+}
+
+function History({ chat, checked }: { chat: string; checked?: string }) {
+  const [open, setOpen] = useState(false)
+  const [retry, setRetry] = useState(0)
+  const [items, setItems] = useState<Decision[]>()
+  const [error, setError] = useState('')
+  useEffect(() => {
+    if (!open || !chat) return
+    let active = true
+    api<{ items: Decision[] }>('/v1/decisions?chat=' + encodeURIComponent(chat))
+      .then((data) => {
+        if (!active) return
+        setItems(data.items.filter((row) => row.chat === chat))
+        setError('')
+      })
+      .catch(() => {
+        if (active) setError('判定记录暂时无法读取，请稍后重试。')
+      })
+    return () => {
+      active = false
+    }
+  }, [chat, checked, retry, open])
+  if (!chat) return null
+  return (
+    <details className="panel au-card au-history" onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary>本群判定记录</summary>
+      <small>最近 30 天内的 60 条判定，不含聊天正文。实际投递请查看「运行日志 → 投递记录」。</small>
+      {error ? (
+        <p className="au-warning" role="alert">
+          {error}
+          <button type="button" onClick={() => setRetry((n) => n + 1)}>
+            重试
+          </button>
+        </p>
+      ) : !items ? (
+        <p>正在读取…</p>
+      ) : items.length ? (
+        <ol>
+          {items.map((d, i) => (
+            <li key={d.time + i}>
+              <div className="au-head">
+                <strong data-reply={d.decision === 'reply'}>
+                  {d.decision === 'reply' ? '建议回复' : '跳过'}
+                </strong>
+                <small>{timeLabel(d.time)}</small>
+              </div>
+              <p>{reasons[d.reason] || d.reason || '未记录理由'}</p>
+              <DecisionTags decision={d} />
+            </li>
+          ))}
+        </ol>
+      ) : (
+        <p>还没有本群判定记录。</p>
+      )}
+    </details>
+  )
+}
+
 function LastDecision({
   decision,
   chat,
@@ -334,7 +482,6 @@ function LastDecision({
 }) {
   const relevant = !!decision && (simulation || (decision.chat === chat && !!chat))
   const reply = decision?.decision === 'reply'
-  const confidence = decision?.confidence
   return (
     <section className={simulation ? 'au-decision au-result' : 'panel au-card au-decision'}>
       <div className="au-head">
@@ -354,13 +501,17 @@ function LastDecision({
             </span>
           </div>
           <p>{reasons[decision.reason] || decision.reason || (reply ? '满足接话条件' : '未满足接话条件')}</p>
-          <div className="au-tags">
-            {decision.source && <span>{sources[decision.source] || decision.source}</span>}
-            {typeof confidence === 'number' && (confidence > 0 || decision.source === 'semantic') && (
-              <span>置信度 {Math.round(confidence <= 1 ? confidence * 100 : confidence)}%</span>
-            )}
-            {decision.followup && decision.source !== 'followup' && <span>连续对话</span>}
-          </div>
+          <DecisionTags decision={decision} />
+          {simulation && decision.preview_reply && (
+            <div className="au-preview" role="status">
+              <small>
+                回复预览 · 未发送{' '}
+                {typeof decision.send_delay_seconds === 'number' &&
+                  `· 预计等待 ${decision.send_delay_seconds.toFixed(1)} 秒`}
+              </small>
+              <p>{decision.preview_reply}</p>
+            </div>
+          )}
           {!!decision.hits?.length && (
             <ul>
               {decision.hits.map(({ name, score }, i) => (
@@ -386,7 +537,14 @@ function Simulator({ rule, blocked }: { rule: Rule; blocked: boolean }) {
   const [sender, setSender] = useState('群成员')
   const [text, setText] = useState('')
   const [semantic, setSemantic] = useState(false)
+  const [preview, setPreview] = useState(false)
   const [recent, setRecent] = useState(false)
+  const [custom, setCustom] = useState(false)
+  const [before, setBefore] = useState('怎么把 Excel 的两列内容合并？')
+  const [answer, setAnswer] = useState('可以用 & 把两个单元格的内容连接起来。')
+  const [beforeSender, setBeforeSender] = useState('')
+  const [age, setAge] = useState('20')
+  const seconds = Number(age)
   const [busy, setBusy] = useState(false)
   const [result, setResult] = useState<{ key: string; decision?: Decision; error?: string }>()
   const input = {
@@ -396,10 +554,35 @@ function Simulator({ rule, blocked }: { rule: Rule; blocked: boolean }) {
     policy: overrides(rule.policy),
     self_name: rule.self_name || '',
     semantic,
-    ...(recent ? { use_recent: true } : {}),
+    ...(preview ? { preview: true } : {}),
+    ...(recent
+      ? { use_recent: true }
+      : custom
+        ? {
+            recent: [
+              {
+                text: before.trim(),
+                sender: beforeSender.trim() || sender.trim(),
+                age_seconds: seconds,
+                is_self_message: false,
+              },
+              { text: answer.trim(), sender: '', age_seconds: seconds, is_self_message: true },
+            ],
+          }
+        : {}),
   }
   const key = JSON.stringify(input)
   const invalid =
+    (custom &&
+      (!age ||
+        !Number.isInteger(seconds) ||
+        seconds < 0 ||
+        seconds > 86400 ||
+        !before.trim() ||
+        !answer.trim() ||
+        Array.from(beforeSender.trim()).length > 128 ||
+        Array.from(before.trim()).length > 500 ||
+        Array.from(answer.trim()).length > 500)) ||
     !input.chat ||
     !input.sender ||
     !input.text ||
@@ -428,7 +611,7 @@ function Simulator({ rule, blocked }: { rule: Rule; blocked: boolean }) {
         </h3>
         <small>不会发到微信</small>
       </div>
-      <p>用正在编辑的群策略判断一条消息，模拟不会保存设置。</p>
+      <p>试用当前编辑的群策略，不会保存。可自定义上轮对话，比较追问、转向他人和切换话题。</p>
       <label>
         模拟发言人
         <input className="input" value={sender} onChange={(e) => setSender(e.target.value)} />
@@ -437,6 +620,7 @@ function Simulator({ rule, blocked }: { rule: Rule; blocked: boolean }) {
         模拟消息
         <textarea
           className="input"
+          aria-label="模拟消息"
           rows={3}
           placeholder="例如，今天谁负责交接？"
           value={text}
@@ -444,15 +628,89 @@ function Simulator({ rule, blocked }: { rule: Rule; blocked: boolean }) {
         />
       </label>
       <label className="au-check">
-        <input type="checkbox" checked={recent} onChange={(e) => setRecent(e.target.checked)} />
+        <input
+          type="checkbox"
+          checked={recent}
+          onChange={(e) => {
+            setRecent(e.target.checked)
+            if (e.target.checked) setCustom(false)
+          }}
+        />
         带入本群最近对话，模拟连续追问
       </label>
+      <label className="au-check">
+        <input
+          type="checkbox"
+          checked={custom}
+          onChange={(e) => {
+            setCustom(e.target.checked)
+            if (e.target.checked) setRecent(false)
+          }}
+        />
+        自定义上轮对话
+      </label>
+      {custom && (
+        <div className="au-context">
+          <label>
+            上轮发言人
+            <input
+              className="input"
+              placeholder="留空表示同一人"
+              value={beforeSender}
+              onChange={(e) => setBeforeSender(e.target.value)}
+            />
+          </label>
+          <label>
+            上轮消息
+            <textarea
+              className="input"
+              aria-label="上轮消息"
+              rows={2}
+              value={before}
+              onChange={(e) => setBefore(e.target.value)}
+            />
+          </label>
+          <label>
+            助手上次回复
+            <textarea
+              className="input"
+              aria-label="助手上次回复"
+              rows={2}
+              value={answer}
+              onChange={(e) => setAnswer(e.target.value)}
+            />
+          </label>
+          <label>
+            距上次回复（秒）
+            <input
+              className="input"
+              type="number"
+              min={0}
+              max={86400}
+              step={1}
+              value={age}
+              onChange={(e) => setAge(e.target.value)}
+            />
+          </label>
+          <small>
+            可输入「那用宏行吗？」或「老张，合同弄好了吗？」比较判定。上轮问答采用同一时间，每条最多 500
+            字，时间可设为 0 至 86400 秒。
+          </small>
+        </div>
+      )}
       <label className="au-check">
         <input type="checkbox" checked={semantic} onChange={(e) => setSemantic(e.target.checked)} />
         允许本次调用模型做语义判断
       </label>
       {semantic && <small>本群开启语义判断后，模拟消息和选用的上下文可能交给当前模型。</small>}
-      {input.text && invalid && input.chat && <small>输入不超过 128 字的发言人和 2000 字的单行消息。</small>}
+      <label className="au-check">
+        <input type="checkbox" checked={preview} onChange={(e) => setPreview(e.target.checked)} />
+        建议回复时调用当前模型预览措辞
+      </label>
+      {preview && <small>按本群人格、选用的对话和可用记忆生成示例。模拟不操作微信，也不消耗接话额度。</small>}
+      {input.text && invalid && input.chat && (
+        <small>请检查对话内容和时间。发言人最多 128 字，模拟消息最多 2000 字且不能换行。</small>
+      )}
       <button type="button" className="btn" disabled={busy || blocked || invalid} onClick={run}>
         {busy ? '判定中…' : '模拟判定'}
       </button>
@@ -969,7 +1227,12 @@ export function Automation({ live, overview, onChange, notify }: Props) {
                     本人的消息，单独提到昵称不算点名。群名片变更后请在这里更新。留空也可启用，普通提问按本群评分策略处理。
                   </small>
                 </div>
-                <GroupPolicy value={edit.policy} onChange={(policy) => patch({ policy })} />
+                <GroupPolicy
+                  key={edit.chat}
+                  chat={edit.chat}
+                  value={edit.policy}
+                  onChange={(policy) => patch({ policy })}
+                />
               </>
             ) : (
               <>
@@ -1087,6 +1350,7 @@ export function Automation({ live, overview, onChange, notify }: Props) {
             </>
           )}
           {persona && <LastDecision decision={monitor?.last_decision} chat={edit.chat} />}
+          {persona && <History key={edit.chat} chat={edit.chat} checked={monitor?.checked} />}
           <section className="panel au-card au-guide">
             <div className="au-head">
               <h3>
@@ -1111,7 +1375,7 @@ export function Automation({ live, overview, onChange, notify }: Props) {
               </li>
               <li>
                 {persona
-                  ? '符合条件的消息交给当前模型，按已设人格生成回复。工作台不额外设置冷却时间。'
+                  ? '主动接话和被动回复按本群各自限额执行。模型结合本群人格和关联上下文生成回复。'
                   : '匹配的内容会交给当前模型。冷却期结束后只处理新消息。要让 @ 本人优先回复，请选「人格与评分」。'}
               </li>
             </ul>

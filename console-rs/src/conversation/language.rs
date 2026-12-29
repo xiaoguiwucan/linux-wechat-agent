@@ -1,0 +1,523 @@
+//! Resolve explicit addressees before looking at vocabulary or model output.
+//! A configured nickname is evidence only in an actual @ token, never in prose.
+use super::{contains, enabled, text};
+use regex::Regex;
+use serde_json::Value;
+use std::{collections::HashSet, sync::LazyLock};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Call {
+    Direct,
+    AliasAt,
+    Alias,
+    Other,
+    None,
+}
+
+fn names<'a>(cfg: &'a Value, key: &str) -> impl Iterator<Item = &'a str> {
+    cfg[key]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
+fn separator(c: char) -> bool {
+    c.is_whitespace() || ",，:：。!！?？、;；".contains(c)
+}
+
+fn mention_matches(body: &str, name: &str) -> bool {
+    let Some(next) = body.strip_prefix(name) else {
+        return false;
+    };
+    next.is_empty()
+        || next
+            .chars()
+            .next()
+            .is_some_and(|c| separator(c) || ")）】]”".contains(c))
+        || next
+            .strip_prefix('.')
+            .is_some_and(|s| s.is_empty() || s.starts_with(char::is_whitespace))
+}
+
+pub(super) fn invalid_sender(cfg: &Value, sender: &str, binding: &str) -> bool {
+    let s = sender.to_lowercase();
+    matches!(s.as_str(), "我" | "自己" | "me" | "you" | "未知成员")
+        || s == binding.to_lowercase()
+        || s == text(cfg, "agent_name").to_lowercase()
+        || names(cfg, "owner_names")
+            .chain(names(cfg, "aliases"))
+            .any(|n| n.to_lowercase() == s)
+}
+
+pub(super) fn identify(
+    cfg: &Value,
+    body: &str,
+    binding: &str,
+    recent: &[Value],
+    sender: &str,
+) -> Call {
+    let lower = body.to_lowercase();
+    let aliases: Vec<String> = names(cfg, "aliases")
+        .chain([text(cfg, "agent_name")])
+        .filter(|n| !n.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let mut own = names(cfg, "owner_names")
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>();
+    if own.is_empty() && !binding.is_empty() {
+        own.push(binding.to_lowercase());
+    }
+    let other: Vec<_> = names(cfg, "other_names").map(str::to_lowercase).collect();
+    if lower.contains(['@', '＠']) {
+        let compact = lower
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .replace('＠', "@");
+        if contains(&compact, &["@所有人", "@全体", "@all", "@everyone"]) {
+            return Call::Other;
+        }
+        let mut result = Call::AliasAt;
+        for (pos, symbol) in lower.match_indices(['@', '＠']) {
+            if lower[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| !separator(c) && !"(（【[“".contains(c))
+            {
+                return Call::Other;
+            }
+            let tail = lower[pos + symbol.len()..].trim_start();
+            let Some(name) = own
+                .iter()
+                .chain(&aliases)
+                .chain(&other)
+                .filter(|n| mention_matches(tail, n))
+                .max_by_key(|n| n.len())
+            else {
+                return Call::Other;
+            };
+            if other.contains(name) {
+                return Call::Other;
+            }
+            if own.contains(name) {
+                result = Call::Direct;
+            }
+        }
+        return result;
+    }
+    if enabled(cfg, "address_check", true) {
+        let lhs = lower
+            .trim_start_matches(
+                ["请问", "麻烦", "请", "想问下", "帮忙问下"]
+                    .into_iter()
+                    .find(|prefix| lower.starts_with(prefix))
+                    .unwrap_or(""),
+            )
+            .trim_start();
+        let known = other
+            .iter()
+            .map(String::as_str)
+            .chain(recent.iter().rev().filter_map(|r| {
+                let n = text(r, "sender");
+                (!n.is_empty() && n != sender && r["is_self_message"] == false).then_some(n)
+            }))
+            .any(|n| vocative(lhs, &n.to_lowercase()));
+        // Common Chinese forms remain useful on installations without a synced
+        // address book. A name inside the subject of a sentence is not a call.
+        static ADDRESS: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+            r"^(?:[老小阿][\p{Han}]{1,2}|[\p{Han}]{1,3}(?:总|老师|师傅|医生|主管|经理|主任|哥|姐|同学|博士|工|叔|姨)|爸爸|妈妈|老婆|老公)(?:[，,：:\s、]|你|在吗|麻烦|能不能)"
+        ).unwrap()
+        });
+        if known || (ADDRESS.is_match(lhs) && !aliases.iter().chain(&own).any(|n| vocative(lhs, n)))
+        {
+            return Call::Other;
+        }
+    }
+    if aliases.iter().any(|name| {
+        if matches!(name.as_str(), "ai" | "agent") {
+            return mention_matches(&lower, name)
+                && contains(body, &["在吗", "帮", "回答", "怎么看", "出来", "说话"]);
+        }
+        vocative(&lower, name)
+    }) {
+        Call::Alias
+    } else {
+        Call::None
+    }
+}
+
+fn vocative(msg: &str, name: &str) -> bool {
+    !name.is_empty()
+        && (mention_matches(msg, name)
+            || msg.strip_prefix(name).is_some_and(|tail| {
+                [
+                    "在吗",
+                    "你",
+                    "麻烦",
+                    "能不能",
+                    "帮我",
+                    "请问",
+                    "出来",
+                    "回答",
+                    "呢",
+                    "好呀",
+                    "怎么看",
+                    "会不会",
+                    "怎么",
+                ]
+                .iter()
+                .any(|p| tail.starts_with(p))
+            }))
+}
+
+pub(super) fn greeting(body: &str) -> bool {
+    static GREETING: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"(?i)^(?:(?:大家|群里|这里|还有|都|人呢|有人在吗|有没人|有人吗|有人没|有人|在不在|在吗|在嘛|在么|在不|在的没|说句话|出来聊聊|你好|哈喽|早上好|早安|嗨|hi|hello|啊|呀|呢|噢|哇|啦|哈|没|吗|嘛|么|还在吗|你在吗|[，,！!。.?？~～\s]))+$"
+    ).unwrap()
+    });
+    contains(
+        &body.to_lowercase(),
+        &[
+            "在吗",
+            "在嘛",
+            "在么",
+            "在不",
+            "有人吗",
+            "有人没",
+            "人呢",
+            "说句话",
+            "出来聊聊",
+            "你好",
+            "哈喽",
+            "早上好",
+            "早安",
+            "嗨",
+            "hi",
+            "hello",
+        ],
+    ) && GREETING.is_match(body)
+}
+
+pub(super) fn ending(body: &str) -> bool {
+    static END: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"(?i)^(?:好的|好|好吧|好的呢|可以了|行|行了|嗯|哦|噢|知道了|没问题|收到|懂了|明白了|了解|辛苦了|有道理|谢谢|谢谢你|谢谢啦|感谢|多谢|谢了|不客气|笑死|哈|哈哈|ok|okay|thanks|晚安|拜拜|再见|回聊|先这样|不聊了|结束对话|不用回了|不用了|不用回复|别回了|不必了|算了|没事了|解决了|搞定了|[，,！!。~～\s啊呀啦]+|[😂👍🙏👌])+$"
+    ).unwrap()
+    });
+    END.is_match(body)
+        || [
+            "先别回复",
+            "不用回复",
+            "别回了",
+            "别再回复",
+            "不要回复",
+            "无需回复",
+            "先不聊了",
+        ]
+        .iter()
+        .any(|p| body.ends_with(p))
+}
+
+pub(super) fn unsupported(body: &str) -> bool {
+    matches!(
+        body,
+        "[图片]"
+            | "[文件]"
+            | "[视频]"
+            | "[语音]"
+            | "[动画表情]"
+            | "[表情]"
+            | "[Image]"
+            | "[Voice]"
+            | "[Video]"
+            | "[Sticker]"
+    ) || contains(
+        &body.to_lowercase(),
+        &[
+            "http://",
+            "https://",
+            "识图",
+            "群聊日报",
+            "群日报",
+            "总结今天的群聊",
+            "帮我发一张",
+            "帮我发文件",
+            "发个表情包",
+            "请转发",
+            "帮我转发",
+            "帮我提醒",
+            "帮我艾特",
+            "联网搜",
+            "联网查",
+            "搜一下",
+            "上网查",
+            "看这张图",
+        ],
+    )
+}
+
+pub(super) fn question(body: &str) -> bool {
+    contains(
+        body,
+        &[
+            "?",
+            "？",
+            "怎么",
+            "为什么",
+            "为啥",
+            "有没有",
+            "谁知道",
+            "帮我",
+            "求",
+            "咋",
+            "哪位",
+            "懂吗",
+            "会不会",
+            "能不能",
+        ],
+    )
+}
+pub(super) fn public(body: &str) -> bool {
+    contains(
+        body,
+        &[
+            "谁知道",
+            "谁能",
+            "请问大家",
+            "大家",
+            "大伙",
+            "各位",
+            "有人",
+            "群里",
+            "来个人",
+            "有懂的",
+            "你们",
+            "有没有人",
+            "求推荐",
+            "请教下",
+            "征集",
+            "哪位",
+        ],
+    )
+}
+
+fn subjects(msg: &str) -> HashSet<String> {
+    // Keep useful Han bigrams and whole Latin terms. Matching punctuation,
+    // common pronouns and question words do not count as topic overlap.
+    static TOKEN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\p{Han}{2,}|[a-zA-Z][a-zA-Z0-9_+#.]+").unwrap());
+    let mut tokens = HashSet::new();
+    for m in TOKEN.find_iter(msg) {
+        let word = m.as_str();
+        if word.is_ascii() {
+            tokens.insert(word.to_ascii_lowercase());
+            continue;
+        }
+        for pair in word.chars().collect::<Vec<_>>().windows(2) {
+            let token: String = pair.iter().collect();
+            if ![
+                "怎么", "什么", "这个", "那个", "今天", "明天", "哪里", "可以", "能不", "不能",
+                "没有", "不是", "还有", "请问", "大家", "知道", "我们", "你们", "帮我", "一下",
+                "问题", "有没", "多少", "的呢", "在吗", "么样", "有人", "觉得", "能做", "一个",
+                "还是", "然后", "就是", "是不", "为什", "么做", "你知", "能否", "你能", "能帮",
+                "下这", "想问", "问下", "再问", "那你", "以用", "么用", "想知", "道吗",
+            ]
+            .contains(&token.as_str())
+            {
+                tokens.insert(token);
+            }
+        }
+    }
+    tokens
+}
+pub(super) fn shares_topic(body: &str, earlier: &str) -> bool {
+    !subjects(body).is_disjoint(&subjects(earlier))
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(super) enum Relation {
+    Same,
+    New,
+    Unclear,
+}
+
+pub(super) fn relation(body: &str, previous: &str, answer: &str, check_topic: bool) -> Relation {
+    let query = question(body) || body.ends_with(['吗', '呢', '么', '嘛']);
+    let reference = [
+        "再",
+        "还",
+        "继续",
+        "接着",
+        "举个例子",
+        "举例",
+        "展开",
+        "具体",
+        "详细",
+        "说明一下",
+        "解释一下",
+        "说下去",
+        "换一个",
+        "换个",
+        "说清楚",
+        "多说",
+        "补充",
+        "然后",
+        "比如",
+        "接下来",
+        "下一步",
+        "什么意思",
+        "没看懂",
+        "我用的是",
+        "我的是",
+        "补充一下",
+        "是这样的",
+        "刚才",
+        "刚刚",
+        "前面那个",
+        "上面那个",
+        "按你说的",
+        "我是说",
+        "不对",
+        "我的意思",
+        "有个条件",
+        "加个条件",
+        "能举",
+        "给个例子",
+        "为什么",
+        "为啥",
+        "怎么办",
+    ]
+    .iter()
+    .any(|p| body.starts_with(p));
+    if !check_topic {
+        return if query || reference || body.starts_with('那') {
+            Relation::Same
+        } else {
+            Relation::Unclear
+        };
+    }
+    if public(body)
+        || contains(
+            body,
+            &[
+                "换个话题",
+                "说点别的",
+                "说个别的",
+                "另外问",
+                "再问个别的",
+                "不说这个",
+                "问个新问题",
+                "另外一个问题",
+                "另一个问题",
+                "说个题外话",
+                "题外话",
+                "顺便问",
+                "转个话题",
+                "换个问题",
+            ],
+        )
+    {
+        return Relation::New;
+    }
+    let overlap = shares_topic(body, &format!("{previous} {answer}"));
+    if overlap {
+        return Relation::Same;
+    }
+    // Generic prefixes are not topic evidence. Keep short elliptical
+    // continuations, but send a new, self-contained question through the
+    // active policy even if it begins with "还", "再" or "为什么".
+    let phrase = body.trim_end_matches(['。', '！', '!', '？', '?', '~', '～']);
+    let continuation = [
+        "再详细",
+        "再具体",
+        "再解释",
+        "再举",
+        "再说",
+        "再展开",
+        "再补充",
+        "再来一个",
+        "还能",
+        "还有别的办法",
+        "还有别的方法",
+        "还有别的方案",
+        "还有其他方法",
+        "还可以",
+        "那你刚才",
+        "那你说的",
+        "那你觉得呢",
+        "那你能做什么",
+        "为什么不行",
+        "为什么不能",
+        "为什么这样",
+        "为什么会这样",
+        "为什么要这样",
+        "为啥不行",
+        "为啥这样",
+        "为啥会这样",
+    ]
+    .iter()
+    .any(|p| phrase.starts_with(p));
+    let generic = [
+        "还",
+        "再",
+        "为什么",
+        "为啥",
+        "那你",
+        "会不会",
+        "怎么做",
+        "怎么弄",
+    ]
+    .iter()
+    .any(|p| phrase.starts_with(p));
+    if generic && !continuation && phrase.chars().count() > 5 {
+        return if query {
+            Relation::New
+        } else {
+            Relation::Unclear
+        };
+    }
+    if reference {
+        return Relation::Same;
+    }
+    // Explicit continuations that do not repeat the topic, e.g. switching
+    // from an Excel formula to a macro, often start with a short deictic.
+    let deictic = [
+        "那你",
+        "那能",
+        "那可以",
+        "那要",
+        "那还有",
+        "那如果",
+        "那这个",
+        "那怎么",
+        "怎么做",
+        "怎么弄",
+        "这样",
+        "这个",
+        "那个",
+        "它呢",
+        "那就",
+        "会不会",
+        "这样的话",
+        "能不能再",
+        "能不能用",
+    ]
+    .iter()
+    .any(|p| body.starts_with(p))
+        || (body.starts_with('那')
+            && body.ends_with(['呢', '？', '?'])
+            && body.chars().count() <= 8);
+    if deictic && (query || body.chars().count() <= 18) {
+        return Relation::Same;
+    }
+    if query && body.chars().count() > 8 {
+        return Relation::New;
+    }
+    Relation::Unclear
+}

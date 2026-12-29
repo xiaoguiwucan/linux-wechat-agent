@@ -1,0 +1,387 @@
+//! Read-only fallback for a Qt popup when Pelorus exposes its parent tree.
+//! This module runs only in a single-purpose CLI process in the GUI container.
+//! Dynamically load the installed desktop library so the server image has no
+//! extra system dependency. Only fixed introspection symbols are resolved.
+use super::{member_name, single_name, Candidate, Kind, Query};
+use serde_json::Value;
+use std::{
+    ffi::{c_char, c_int, c_uint, c_void, CStr},
+    ptr::null_mut,
+};
+
+type R<T> = Result<T, &'static str>;
+type Object = *mut c_void;
+type Error = *mut *mut c_void;
+const ACCESS: &str = "accessibility";
+
+#[link(name = "dl")]
+unsafe extern "C" {
+    fn dlopen(name: *const c_char, flags: c_int) -> Object;
+    fn dlsym(handle: Object, name: *const c_char) -> Object;
+}
+#[derive(PartialEq, Eq, Clone, Copy)]
+#[repr(C)]
+struct Rect {
+    x: c_int,
+    y: c_int,
+    w: c_int,
+    h: c_int,
+}
+
+impl Rect {
+    fn valid(self) -> bool {
+        self.w > 0 && self.h > 0 && self.w < 65536 && self.h < 65536
+    }
+    fn inside(self, parent: Self) -> bool {
+        self.valid()
+            && parent.valid()
+            && self.x >= parent.x
+            && self.y >= parent.y
+            && i64::from(self.x) + i64::from(self.w) <= i64::from(parent.x) + i64::from(parent.w)
+            && i64::from(self.y) + i64::from(self.h) <= i64::from(parent.y) + i64::from(parent.h)
+    }
+    fn center(self) -> [i64; 2] {
+        [
+            i64::from(self.x) + i64::from(self.w) / 2,
+            i64::from(self.y) + i64::from(self.h) / 2,
+        ]
+    }
+}
+
+// GEnumValue starts with the signed integer value, then name and nick.
+// Query the runtime enum rather than assuming distribution-specific numbers.
+#[repr(C)]
+struct EnumValue {
+    value: c_int,
+    name: *const c_char,
+    nick: *const c_char,
+}
+
+macro_rules! library {
+    ($($name:ident($($arg:ty),*) -> $out:ty;)+) => {
+        struct Library { $($name:unsafe extern "C" fn($($arg),*) -> $out,)+ }
+        impl Library{
+            fn load()->R<Self>{
+                // SAFETY: Fixed soname and C signatures of libatspi.so.0 and
+                // GObject. No symbol, signature or library path is user input.
+                // The library remains loaded until this short-lived CLI exits.
+                unsafe {
+                    let handle=dlopen(c"libatspi.so.0".as_ptr(),2);
+                    if handle.is_null(){return Err(ACCESS);}
+                    Ok(Self{$($name:{
+                        let ptr=dlsym(handle,concat!(stringify!($name),"\0").as_ptr().cast());
+                        if ptr.is_null(){return Err(ACCESS);}
+                        std::mem::transmute::<Object,unsafe extern "C" fn($($arg),*) -> $out>(ptr)
+                    },)+})
+                }
+            }
+        }
+    }
+}
+
+library! {
+    atspi_init()->c_int;
+    atspi_set_timeout(c_int,c_int)->();
+    atspi_get_desktop(c_int)->Object;
+    atspi_accessible_get_name(Object,Error)->*mut c_char;
+    atspi_accessible_get_role_name(Object,Error)->*mut c_char;
+    atspi_accessible_get_child_count(Object,Error)->c_int;
+    atspi_accessible_get_child_at_index(Object,c_int,Error)->Object;
+    atspi_accessible_get_process_id(Object,Error)->c_uint;
+    atspi_accessible_get_component_iface(Object)->Object;
+    atspi_component_get_extents(Object,c_int,Error)->*mut Rect;
+    atspi_accessible_get_state_set(Object)->Object;
+    atspi_state_set_contains(Object,c_int)->c_int;
+    atspi_state_type_get_type()->usize;
+    atspi_coord_type_get_type()->usize;
+    g_type_class_ref(usize)->Object;
+    g_enum_get_value_by_name(Object,*const c_char)->*const EnumValue;
+    g_free(Object)->();
+}
+
+struct Reader {
+    api: Library,
+    showing: c_int,
+    enabled: c_int,
+    stale: c_int,
+    defunct: c_int,
+    screen: c_int,
+}
+fn object(ptr: Object) -> R<Object> {
+    if ptr.is_null() {
+        Err(ACCESS)
+    } else {
+        Ok(ptr)
+    }
+}
+
+impl Reader {
+    fn new() -> R<Self> {
+        let api = Library::load()?;
+        // SAFETY: Each enum pointer is used with the corresponding class and
+        // remains owned by GLib. The CLI holds class refs until process exit.
+        unsafe {
+            (api.atspi_set_timeout)(500, 800);
+            if (api.atspi_init)() != 0 {
+                return Err(ACCESS);
+            }
+            let states = object((api.g_type_class_ref)((api.atspi_state_type_get_type)()))?;
+            let coords = object((api.g_type_class_ref)((api.atspi_coord_type_get_type)()))?;
+            let value = |kind: Object, name: &CStr| {
+                let attr = (api.g_enum_get_value_by_name)(kind, name.as_ptr());
+                attr.as_ref().map(|v| v.value).ok_or(ACCESS)
+            };
+            Ok(Self {
+                showing: value(states, c"ATSPI_STATE_SHOWING")?,
+                enabled: value(states, c"ATSPI_STATE_ENABLED")?,
+                stale: value(states, c"ATSPI_STATE_STALE")?,
+                defunct: value(states, c"ATSPI_STATE_DEFUNCT")?,
+                screen: value(coords, c"ATSPI_COORD_TYPE_SCREEN")?,
+                api,
+            })
+        }
+    }
+
+    fn children(&self, parent: Object) -> R<Vec<Object>> {
+        // SAFETY: parent is obtained only from get_desktop or child_at_index,
+        // both return referenced accessibles. Nodes remain alive until exit.
+        unsafe {
+            let n = (self.api.atspi_accessible_get_child_count)(parent, null_mut());
+            if !(0..=1024).contains(&n) {
+                return Err("layout");
+            }
+            (0..n)
+                .map(|i| {
+                    object((self.api.atspi_accessible_get_child_at_index)(
+                        parent,
+                        i,
+                        null_mut(),
+                    ))
+                })
+                .collect()
+        }
+    }
+    fn label(&self, node: Object, role: bool) -> R<String> {
+        let accessor = if role {
+            self.api.atspi_accessible_get_role_name
+        } else {
+            self.api.atspi_accessible_get_name
+        };
+        // SAFETY: Both accessors return caller-owned, NUL-terminated UTF-8
+        // or null. Copy to owned storage before releasing with GLib.
+        unsafe {
+            let p = accessor(node, null_mut());
+            if p.is_null() {
+                return Err(ACCESS);
+            }
+            let out = CStr::from_ptr(p)
+                .to_str()
+                .map(|s| s.trim().to_owned())
+                .map_err(|_| ACCESS);
+            (self.api.g_free)(p.cast());
+            out
+        }
+    }
+    fn rect(&self, node: Object) -> R<Rect> {
+        // SAFETY: A valid component's extents are a caller-owned AtspiRect.
+        unsafe {
+            let component = object((self.api.atspi_accessible_get_component_iface)(node))?;
+            let ptr = (self.api.atspi_component_get_extents)(component, self.screen, null_mut());
+            let value = *ptr.as_ref().ok_or(ACCESS)?;
+            (self.api.g_free)(ptr.cast());
+            Ok(value)
+        }
+    }
+    fn showing(&self, node: Object, require_enabled: bool) -> R<bool> {
+        // SAFETY: This state set belongs to a referenced accessible; the
+        // state numbers were resolved from the loaded library's enum.
+        unsafe {
+            let fields = object((self.api.atspi_accessible_get_state_set)(node))?;
+            let has = |flag| (self.api.atspi_state_set_contains)(fields, flag) != 0;
+            Ok(has(self.showing)
+                && !has(self.defunct)
+                && !has(self.stale)
+                && (!require_enabled || has(self.enabled)))
+        }
+    }
+    fn sole_visible_child(&self, parent: Object, role: &str) -> R<Object> {
+        let mut child = None;
+        for item in self.children(parent)? {
+            if self.showing(item, false)?
+                && (child.replace(item).is_some() || self.label(item, true)? != role)
+            {
+                return Err("layout");
+            }
+        }
+        child.ok_or("stale")
+    }
+    fn snapshot(&self, pid: u32, rect: Rect) -> R<Vec<Candidate>> {
+        // SAFETY: An initialized AT-SPI session, index 0 is the local desktop.
+        let desktop = unsafe { object((self.api.atspi_get_desktop)(0))? };
+        let mut app = None;
+        for node in self.children(desktop)? {
+            // SAFETY: Referenced application node owned by this process.
+            let id = unsafe { (self.api.atspi_accessible_get_process_id)(node, null_mut()) };
+            if id == pid
+                && matches!(
+                    self.label(node, false)?.to_lowercase().as_str(),
+                    "wechat" | "微信"
+                )
+                && app.replace(node).is_some()
+            {
+                return Err("application");
+            }
+        }
+        let mut popup = None;
+        for node in self.children(app.ok_or("application")?)? {
+            if self.label(node, true)? == "filler"
+                && self.showing(node, false)?
+                && self.rect(node)? == rect
+                && popup.replace(node).is_some()
+            {
+                return Err("ambiguous");
+            }
+        }
+        let popup = popup.ok_or("popup")?;
+        let body = self.sole_visible_child(popup, "filler")?;
+        let list = self.sole_visible_child(body, "list")?;
+        let viewport = self.rect(list)?;
+        if !viewport.inside(rect) {
+            return Err("unavailable");
+        }
+        let mut rows = vec![];
+        for node in self.children(list)? {
+            if self.label(node, true)? != "list item" {
+                return Err("layout");
+            }
+            let bounds = self.rect(node)?;
+            rows.push(Candidate {
+                label: self.label(node, false)?,
+                height: i64::from(bounds.h),
+                point: (bounds.inside(viewport) && self.showing(node, true)?)
+                    .then(|| bounds.center()),
+            });
+        }
+        if !self.showing(popup, false)? || self.rect(popup)? != rect {
+            return Err("stale");
+        }
+        Ok(rows)
+    }
+}
+
+fn display() -> R<String> {
+    let mut candidates = std::fs::read_dir("/tmp/.X11-unix")
+        .map_err(|_| ACCESS)?
+        .filter_map(Result::ok)
+        .filter_map(|v| {
+            v.file_name()
+                .to_str()?
+                .strip_prefix('X')?
+                .parse::<u32>()
+                .ok()
+        });
+    let display = candidates.next().ok_or(ACCESS)?;
+    if candidates.next().is_some() {
+        return Err(ACCESS);
+    }
+    Ok(format!(":{display}"))
+}
+
+pub(super) fn lookup(raw: &str) -> R<Option<[i64; 2]>> {
+    if raw.len() > 8192 {
+        return Err("request");
+    }
+    let q: Value = serde_json::from_str(raw).map_err(|_| "request")?;
+    let name = q["name"].as_str().ok_or("request")?;
+    let kind = match q["kind"].as_str() {
+        Some("search") if q["group"] == true => {
+            single_name(name).map_err(|_| "request")?;
+            Kind::Search
+        }
+        Some("mention") => {
+            member_name(name).map_err(|_| "request")?;
+            Kind::Mention
+        }
+        _ => return Err("request"),
+    };
+    let pid = q["pid"]
+        .as_u64()
+        .and_then(|p| u32::try_from(p).ok())
+        .filter(|p| *p > 0)
+        .ok_or("request")?;
+    let [x, y, w, h] =
+        serde_json::from_value::<[i32; 4]>(q["rect"].clone()).map_err(|_| "request")?;
+    let bounds = Rect { x, y, w, h };
+    if !bounds.valid() {
+        return Err("request");
+    }
+    if std::env::var("DISPLAY").unwrap_or_default().is_empty() {
+        // Do not modify the environment of a running Tokio process. Re-enter
+        // this read-only mode once with the one local X display.
+        let child = std::process::Command::new(std::env::current_exe().map_err(|_| ACCESS)?)
+            .args(["desktop-popup", raw])
+            .env("DISPLAY", display()?)
+            .output()
+            .map_err(|_| ACCESS)?;
+        let result: Value = serde_json::from_slice(&child.stdout).map_err(|_| ACCESS)?;
+        if result["ok"] == false
+            && matches!(
+                result["code"].as_str(),
+                Some("not_found" | "stale" | "popup")
+            )
+        {
+            return Ok(None);
+        }
+        if result["ok"] != true || result["count"] != 1 {
+            return Err(ACCESS);
+        }
+        return Ok(Some([
+            result["x"].as_i64().ok_or(ACCESS)?,
+            result["y"].as_i64().ok_or(ACCESS)?,
+        ]));
+    }
+    let reader = Reader::new()?;
+    let first = reader.snapshot(pid, bounds)?;
+    let point = Query { kind, name }
+        .pick(&first, false, true)
+        .map_err(|_| "ambiguous")?;
+    if point.is_some() && first != reader.snapshot(pid, bounds)? {
+        return Err("stale");
+    }
+    Ok(point)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn boundaries_are_fully_inside_including_extreme_coordinates() {
+        let source = Rect {
+            x: i32::MAX - 2,
+            y: 30,
+            w: 260,
+            h: 420,
+        };
+        let ok = Rect {
+            x: i32::MAX - 1,
+            y: 31,
+            w: 200,
+            h: 64,
+        };
+        let overflow = Rect { w: 261, ..ok };
+        assert!(ok.inside(source));
+        assert!(!overflow.inside(source));
+        assert_eq!(ok.center(), [i64::from(i32::MAX) + 99, 63]);
+    }
+    #[test]
+    fn malformed_request_cannot_open_a_session() {
+        for s in [
+            "",
+            r#"{"name":"名称","kind":"mention","pid":0,"rect":[0,0,30,40]}"#,
+            r#"{"kind":"search","name":"名称","pid":1,"group":false,"rect":[0,0,100,100]}"#,
+            r#"{"name":"所有人","kind":"mention","pid":1,"rect":[0,0,100,100]}"#,
+        ] {
+            assert_eq!(lookup(s), Err("request"));
+        }
+    }
+}

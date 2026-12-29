@@ -1,8 +1,8 @@
-# WeChatAgent v0.7.0 的 NAS 部署与升级
+# WeChatAgent v0.8.0 的 NAS 部署与升级
 
-本版使用 [wechat-selkies 1.0.6-minimal](https://github.com/nickrunning/wechat-selkies/releases/tag/v1.0.6)。微信桌面支持 AMD64 和 ARM64，保留 `WECHAT_SELKIES_PLATFORM=` 即可让 Docker 按主机架构选择镜像。Compose 从源码构建两份应用镜像。三个 Python 服务共用 `linux-wechat-agent:0.7.0`，Rust 工作台和编译后的 React 页面使用 `linux-wechat-workspace:0.7.0`。部署无需等待 Docker Hub 发布这些版本。
+本版使用 [wechat-selkies 1.0.6-minimal](https://github.com/nickrunning/wechat-selkies/releases/tag/v1.0.6)。微信桌面支持 AMD64 和 ARM64，保留 `WECHAT_SELKIES_PLATFORM=` 即可让 Docker 按主机架构选择镜像。Compose 从源码构建两份应用镜像。Rust 镜像 `linux-wechat-workspace:0.8.0` 提供工作台、React 页面、桌面辅助程序和明文记忆索引。独立的历史同步适配器使用 `linux-wechat-agent:0.8.0`。
 
-**管理入口统一为 Rust 工作台。** 宿主机 8078 默认映射到 `wechat-workspace:8079`。Python 服务 `wechat-agent-console:8078` 在 Compose 内网承担策略、配置、数据和桌面辅助工作，请勿向宿主机发布它的端口。请将网关指向工作台，更新收藏的[功能入口](WORKSPACE.md#选对入口)。
+**管理入口统一为 Rust 工作台。** 宿主机 8078 默认映射到 `wechat-workspace:8079`。人格、技能、接话规则、记忆与配置均由 Rust 处理。升级时停用原 `wechat-agent-console`，保留 `runtime/agent-console/config.json`。请将网关指向工作台，更新收藏的[功能入口](WORKSPACE.md#选对入口)。
 
 以下命令使用仓库自带的 Compose 文件。已有部署请先阅读[升级与回滚](#升级与回滚)，尤其是使用自定义网关、证书或离线镜像的 NAS。
 
@@ -45,13 +45,12 @@ ssh -N -L 3001:127.0.0.1:3001 -L 8078:127.0.0.1:8078 user@nas
 
 控制台用 Compose 网络内的 `http://wechat-selkies:3000` 访问 Pelorus。Compose 会自动同步网页用户名和密码，无需向外单独发布 Pelorus 端口。若使用反向代理，请保留 WebSocket 升级头和发往微信桌面的 Basic 认证头，桌面控制接口与网页需同等保护。浏览器登录成功但日志出现 `disallowed Origin` 时，设置 `SELKIES_ALLOWED_ORIGINS` 为用户实际访问的完整来源，例如 `https://wechat.example.com:3443`，多个来源用英文逗号分隔。
 
-Rust 工作台不挂载 Docker 套接字。Python 内部服务仍需要该套接字管理桌面辅助程序和容器。它通过工作台提供管理能力，因此整个入口都应按 NAS 管理权限保护。工作台将 `./runtime` 只读挂载到 `/runtime`，另将 `./runtime/workspace` 可写挂载到 `/data`。后者用于 SQLite 文件及其 WAL 文件。工作台需要能读取 `/runtime/agent-console/config.json`，不要为了修复权限而将该文件改为公开可读。
+工作台使用 Docker 套接字控制受管理的桌面和通知服务。即使以只读方式挂载，套接字仍可执行管理操作。请用认证网关保护所有路径，只向可信管理员开放，避免直连公网。运行目录整体只读，配置、归档导入、记忆、通知、报告和工作台数据库使用单独的可写挂载。配置需保持私有，目录需允许工作台用户进行原子替换。升级后保留 SQLite 文件及其 WAL。
 
 ## 运行选项
 
 | 变量 | 默认值 | 用途 |
 | --- | --- | --- |
-| `WECHAT_CONTROL_BACKEND` | `auto` | 选择Python 控制器的后端，可指定 `pelorus` 或 `x11`。Rust 工作台直接使用 Pelorus |
 | `SELKIES_PELORUS` | `true` | 启用工作台需要的上游桌面 API |
 | `AGENT_CONSOLE_BIND` / `AGENT_CONSOLE_PORT` | `127.0.0.1` / `8078` | 工作台对宿主机的发布地址和端口，容器内监听 8079 |
 | `VITE_WECHAT_URL` | 空 | 默认使用当前主机的 HTTPS 3001 端口。可在构建时指定微信桌面的完整 HTTPS 地址，不包含凭据 |
@@ -83,7 +82,7 @@ Rust 工作台不挂载 Docker 套接字。Python 内部服务仍需要该套接
 
 保存时只更新夜间计划，当前微信会话保持不变。自动登录在下次计划启动微信或重新启动桌面容器时采用新设置。已运行的桌面菜单可能仍沿用原来的环境变量。停止前一分钟至计划启动这一分钟内，系统会拒绝更换该计划，以免中断待执行的启动操作。可在设置页或通过 `GET /api/desktop-settings` 核对配置、时区和夜间计划运行状态。
 
-保存后，五项设置写入宿主机的 `./config/.config/wechat-agent/desktop.json`，对应容器内的 `/config/.config/wechat-agent/desktop.json`。容器启动时，`desktop_policy.py launch` 只加载并校验这五项，再交给上游 `/wechat-container-start`。保留 `config/` 即可在容器重建后继续使用已保存的设置。
+保存后，五项设置写入宿主机的 `./config/.config/wechat-agent/desktop.json`，对应容器内的 `/config/.config/wechat-agent/desktop.json`。容器启动时，`wechat-console desktop-policy launch` 只加载并校验这五项，再交给上游 `/wechat-container-start`。保留 `config/` 即可在容器重建后继续使用已保存的设置。
 
 ## 登录后验证
 
@@ -103,20 +102,19 @@ Rust 工作台不挂载 Docker 套接字。Python 内部服务仍需要该套接
 
    ```dotenv
    WECHAT_SELKIES_IMAGE=ghcr.io/nickrunning/wechat-selkies:1.0.6-minimal
-   WECHAT_AGENT_IMAGE=linux-wechat-agent:0.7.0
+   WECHAT_AGENT_IMAGE=linux-wechat-agent:0.8.0
    WECHAT_AGENT_PULL_POLICY=build
-   WECHAT_WORKSPACE_IMAGE=linux-wechat-workspace:0.7.0
+   WECHAT_WORKSPACE_IMAGE=linux-wechat-workspace:0.8.0
    WECHAT_WORKSPACE_PULL_POLICY=build
-   WECHAT_CONTROL_BACKEND=auto
    SELKIES_PELORUS=true
    ENABLE_WECHAT_AUTO_LOGIN=false
    ENABLE_WECHAT_NIGHTLY_RESTART=false
    ```
 
-4. 使用飞牛自定义 Compose 或覆盖文件时，合并仓库的 `wechat-workspace` 服务、两项运行目录挂载和全部环境变量。移除 Python 服务原有的 8078 宿主机映射。若网关在同一个 Compose 网络，将管理入口的上游改为 `http://wechat-workspace:8079`。若网关在 NAS 宿主机，仍可使用回环端口 8078。保留桌面原有入口、证书及 WebSocket 代理。
-5. 同步仓库的微信容器 `entrypoint`，保留 `./config:/config` 与 `./agent_console:/opt/wechat-controller:ro`。确保目录包含新版 `desktop_policy.py` 和 `wechat_popup.py`。Python 服务的 `WECHAT_DESKTOP_UID=${PUID:-1000}` 随桌面用户设置，供控制台以同一用户运行这两个辅助程序。
-6. 确认 `PASSWORD` 非空，原 UID/GID 可读取证书并写入配置目录。源码部署执行 `docker compose config --quiet` 和 `docker compose up -d --build`。Rust 工作台和 Python 内部服务应使用同一版本。更换桌面入口会重建微信容器，请安排维护时间。
-7. 按需重新登录，核对 `/v1/health` 含 `runtime=rust` 和版本 `0.7.0`。从“服务状态”“模型管理”“消息归档”和“系统设置”检查桌面、模型、数据和登录策略。原单群规则可继续读取，缺少 `strategy` 的规则按简单规则处理。确认已启用的群数、名单、模式和昵称，先测试草稿再恢复自动发送。
+4. 自定义 Compose 需同步 `wechat-workspace`、`wechat-ai-memory`、`wechat-controller-install`、对应运行目录挂载和环境变量。移除旧 Python 控制台及网关对它的依赖。Compose 内网的管理上游为 `http://wechat-workspace:8079`。保留桌面入口、证书及 WebSocket 代理。
+5. 使用仓库的微信桌面入口和目录挂载。一次性安装服务先把 Rust 二进制文件放入 `runtime/controller/`，退出状态 0 表示成功。桌面只读挂载此目录。工作台的 `WECHAT_DESKTOP_UID` 应与桌面用户 UID 一致。
+6. 确认 `PASSWORD` 非空，原 UID/GID 可读取证书并写入配置目录。源码部署执行 `docker compose config --quiet` 和 `docker compose up -d --build`。需要单独更新工作台时，先执行 `docker compose run --rm --no-deps wechat-controller-install` 更新同版本桌面工具。更换桌面入口会重建微信容器，请安排维护时间。
+7. 按需重新登录，核对 `/v1/health` 含 `runtime=rust` 和版本 `0.8.0`。从“服务状态”“模型管理”“消息归档”和“系统设置”检查桌面、模型、数据和登录策略。原单群规则可继续读取，缺少 `strategy` 的规则按简单规则处理。确认已启用的群数、名单、模式和昵称，先测试草稿再恢复自动发送。
 8. 回滚前点击“全部停止”，停掉新版并单独保存新增记录。用停机快照恢复原配置与运行数据，换回原版 Compose、代码、镜像及网关配置。先前版本不能完整读取多群规则。复核投递记录，避免再次发送结果不明的消息。
 
 ## 排障

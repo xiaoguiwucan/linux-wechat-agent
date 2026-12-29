@@ -1,5 +1,4 @@
-//! OpenAI-compatible models. Only the compatibility service writes the shared
-//! config. Its atomic file replacement requires mounting the parent directory.
+//! OpenAI-compatible models. Credential updates share the native settings file lock.
 use reqwest::{redirect::Policy, Client, Response, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -16,7 +15,6 @@ type Output = Result<Value, String>;
 
 #[derive(Clone)]
 pub struct Models {
-    legacy: String,
     config: PathBuf,
     local_origins: Vec<String>,
     writer: Arc<Mutex<()>>,
@@ -185,16 +183,14 @@ impl Models {
     #[cfg(test)]
     pub(crate) fn offline(config: PathBuf) -> Self {
         Self {
-            legacy: String::new(),
             config,
             local_origins: vec![],
             writer: Arc::new(Mutex::new(())),
         }
     }
 
-    pub fn new(legacy: String) -> Self {
+    pub fn new() -> Self {
         Self {
-            legacy: legacy.trim_end_matches('/').to_owned(),
             config: std::env::var_os("CONSOLE_CONFIG")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| "/runtime/agent-console/config.json".into()),
@@ -205,6 +201,18 @@ impl Models {
                 .filter(|s| !s.is_empty())
                 .collect(),
             writer: Arc::new(Mutex::new(())),
+        }
+    }
+
+    pub(crate) fn settings(&self) -> Output {
+        #[cfg(test)]
+        {
+            serde_json::from_slice(&std::fs::read(&self.config).map_err(|_| "读取测试配置失败")?)
+                .map_err(|_| "配置无效".to_owned())
+        }
+        #[cfg(not(test))]
+        {
+            crate::native_admin::config()
         }
     }
 
@@ -238,7 +246,7 @@ impl Models {
     // The model endpoint is selected exclusively from persisted server settings.
     // Resolve once and pin the checked addresses for this one request. Only
     // deployment operators can opt a specific private/model origin into use.
-    async fn provider(&self, url: &Url) -> Result<Client, String> {
+    pub(crate) async fn provider(&self, url: &Url) -> Result<Client, String> {
         let trusted = self
             .local_origins
             .contains(&url.origin().ascii_serialization());
@@ -265,29 +273,13 @@ impl Models {
     }
 
     pub async fn save(&self, input: Value) -> Output {
-        if self.legacy.is_empty() {
-            return Err("未配置内部管理服务，无法保存模型配置".into());
-        }
         let _guard = self.writer.lock().await;
         let cfg = self.load().await?;
         let (patch, changed_url) = model_patch(&cfg, &input)?;
         if let Some(url) = changed_url {
             self.provider(&url).await?;
         }
-        // Keep one writer for the shared file. Unchanged entries are sent as
-        // IDs only. Python merges their existing fields and secrets by ID.
-        let response = client()
-            .build()
-            .map_err(|_| "无法初始化内部管理连接")?
-            .post(format!("{}/api/config", self.legacy))
-            .timeout(Duration::from_secs(12))
-            .json(&patch)
-            .send()
-            .await
-            .map_err(|_| "无法连接内部管理服务，请检查服务地址及运行状态")?;
-        if !response.status().is_success() || response_json(response).await?["ok"] != true {
-            return Err("内部管理服务未确认保存配置，请刷新后核对".into());
-        }
+        crate::native_admin::patch_at(&self.config, &patch)?;
         self.list().await
     }
 
@@ -319,13 +311,23 @@ impl Models {
         let start = Instant::now();
         let url = base_url(&p.base_url)?;
         let endpoint = format!("{}/chat/completions", url.as_str().trim_end_matches('/'));
+        let extract = input["memory_extract"] == true;
+        let (max_tokens, temperature, timeout_seconds) = if extract {
+            (
+                p.max_tokens.max(4096),
+                p.temperature.min(0.35),
+                p.timeout_seconds.max(90),
+            )
+        } else {
+            (p.max_tokens, p.temperature, p.timeout_seconds)
+        };
         let mut request = self
             .provider(&url)
             .await?
             .post(endpoint)
-            .timeout(Duration::from_secs(p.timeout_seconds as u64))
+            .timeout(Duration::from_secs(timeout_seconds as u64))
             .json(&json!({
-                "model": p.model, "temperature": p.temperature, "max_tokens": p.max_tokens,
+                "model": p.model, "temperature": temperature, "max_tokens": max_tokens,
                 "messages": [{"role":"system","content":system},{"role":"user","content":prompt}],
                 "stream": false
             }));
@@ -479,13 +481,16 @@ pub(crate) mod tests {
                  "api_key":"mock-secret","health":{"message":"private diagnostic"}},
                 {"id":"backup","model":"backup","base_url":"https://other.invalid/v1","api_key":"other-key"}
             ],
+            "agent":{"enabled":true,"auto_reply_enabled":true,"name":"模拟","aliases":["小风"],"personality":"谨慎"},
+            "reply_sender":{"enabled":false,"send_delay_min_seconds":0,"send_delay_max_seconds":0},
+            "talk_modes":{"normal":{"label":"正常","threshold":38}},
             "unrelated":{"token":"unrelated-secret"}
         })
     }
 
     pub(crate) fn model_fixture(origin: &str) -> (TempDir, Models) {
         let root = tempfile::tempdir().unwrap();
-        let mut service = Models::new(origin.to_owned());
+        let mut service = Models::new();
         service.config = root.path().join("config.json");
         service.local_origins = vec![origin.to_owned()];
         let config = fixture(&format!("{origin}/v1"));
@@ -621,21 +626,13 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn mock_legacy_save_and_native_completion_use_only_configured_endpoints() {
+    async fn native_save_and_completion_use_only_configured_endpoints() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let (_tmp, service) = model_fixture(&origin);
-        let path = service.config.clone();
-        let app = Router::new()
-            .route("/api/config", post(move |Json(input): Json<Value>| async move {
-                assert_eq!(input["llm_profiles"][0]["name"], "改名");
-                assert!(input["llm_profiles"][0].get("api_key").is_none());
-                let mut stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-                stored["llm_profiles"][0]["name"] = input["llm_profiles"][0]["name"].clone();
-                std::fs::write(path, stored.to_string()).unwrap();
-                Json(json!({"ok":true,"debug":"not-for-users"}))
-            }))
-            .route("/v1/chat/completions", post(|headers: HeaderMap, Json(input): Json<Value>| async move {
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|headers: HeaderMap, Json(input): Json<Value>| async move {
                 assert_eq!(headers["authorization"], "Bearer mock-secret");
                 assert_eq!(input["model"], "deepseek-chat");
                 assert_eq!(input["messages"][0]["content"], "提示");
@@ -644,7 +641,8 @@ pub(crate) mod tests {
                     "choices":[{"message":{"content":"连接正常","reasoning_content":"private"}}],
                     "usage":{"total_tokens":10,"private_message":"private"}
                 }))
-            }));
+            }),
+        );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let saved = service
             .save(json!({"profile":{"id":"demo","name":"改名"}}))

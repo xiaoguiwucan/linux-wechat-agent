@@ -1,15 +1,30 @@
+#![recursion_limit = "512"]
 mod archive;
+mod attachments;
+mod conversation;
 mod desktop;
 mod guard;
 #[cfg(test)]
 mod http_tests;
+mod indexer;
+mod lab;
+mod maintenance;
+mod memories;
 mod models;
 mod multichat;
+mod native_admin;
+mod packages;
+mod personas;
+mod photos;
 mod policy;
+mod report;
+mod scope;
+mod skills;
 mod store;
+mod vault;
 mod workspace;
 use axum::{
-    body::{to_bytes, Body},
+    body::to_bytes,
     extract::{DefaultBodyLimit, Query, Request, State},
     http::{header, Method, StatusCode},
     middleware::{self, Next},
@@ -18,14 +33,12 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Value};
-use std::{collections::HashMap, env, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::HashMap, env, path::PathBuf, sync::Arc};
 use tokio::sync::Mutex;
 use tower_http::services::ServeDir;
 use workspace::text;
 type Shared = Arc<App>;
 struct App {
-    legacy: String,
-    http: reqwest::Client,
     store: store::Store,
     archive: archive::Archive,
     models: models::Models,
@@ -54,6 +67,7 @@ async fn view(
         "live" => s.desktop.snapshot().await.map(workspace::annotated),
         "models" => s.models.list().await,
         "rule" => s.store.rule().await.map(|r| json!({"rule":r})),
+        "decisions" => s.store.decisions(text(&params, "chat").to_owned()).await,
         "rules" => match s.store.rules().await {
             Ok(rules) => {
                 let monitors = s.monitor.lock().await.groups(&rules);
@@ -109,7 +123,13 @@ async fn update(
 ) -> Response {
     result(match page.as_str() {
         "open" => workspace::open(&s, &v).await,
-        "generate" => s.models.generate(v).await,
+        "generate" => {
+            let mut v = v;
+            if let Some(body) = v.as_object_mut() {
+                body.remove("memory_extract");
+            }
+            s.models.generate(v).await
+        }
         "models" => s.models.save(v).await,
         "capture" => workspace::capture(&s, &v).await,
         "rule" => workspace::configure(&s, v).await,
@@ -156,21 +176,31 @@ async fn protect(req: Request, next: Next) -> Response {
     h.insert(header::REFERRER_POLICY, "same-origin".parse().unwrap());
     res
 }
-// Limit the compatibility layer to the existing management service. No supplied
-// host, credentials, upstream redirects, or cookie headers pass through here.
-async fn compat(State(s): State<Shared>, req: Request) -> Response {
-    let path = req.uri().path().to_string();
-    let resource = req.uri().path_and_query().unwrap().as_str().to_owned();
-    if resource.starts_with("//")
-        || resource.contains('\\')
-        || path.contains("..")
-        || path == "/api/desktop/open"
-    {
+fn runtime() -> PathBuf {
+    env::var_os("RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "/runtime".into())
+}
+async fn manage_api(State(s): State<Shared>, req: Request) -> Response {
+    let path = req.uri().path().to_owned();
+    let method = req.method().as_str().to_owned();
+    if path.contains("..") || path.contains('\\') || path == "/api/desktop/open" {
         return error(StatusCode::NOT_FOUND, "接口不存在");
     }
-    let mut request = s
-        .http
-        .request(req.method().clone(), format!("{}{}", s.legacy, resource));
+    if method == "GET"
+        && ["/api/avatar/", "/api/media/", "/media/"]
+            .iter()
+            .any(|p| path.starts_with(p))
+    {
+        return attachments::media(&path).await;
+    }
+    let query = match serde_urlencoded::from_str::<HashMap<String, String>>(
+        req.uri().query().unwrap_or(""),
+    ) {
+        Ok(q) => json!(q),
+        Err(_) => return error(StatusCode::BAD_REQUEST, "无效的查询参数"),
+    };
+    let mut payload = json!({});
     let _config_lock = if req.method() == Method::POST
         && matches!(path.as_str(), "/api/config" | "/api/reply/auto-run-once")
     {
@@ -191,7 +221,7 @@ async fn compat(State(s): State<Shared>, req: Request) -> Response {
             &v["config"]
         };
         if cfg["llm_profiles"].is_array() {
-            // The classic editor may update unrelated fields but cannot switch the server
+            // Other settings must never switch the provider
             // associated with a stored key. Credentials are edited in the Rust model view.
             let Ok(profiles) = s.models.list().await else {
                 return error(StatusCode::SERVICE_UNAVAILABLE, "读取模型配置失败");
@@ -218,59 +248,87 @@ async fn compat(State(s): State<Shared>, req: Request) -> Response {
         {
             return error(StatusCode::CONFLICT, "请先关闭工作台自动接话");
         }
-        request = request
-            .header("content-type", "application/json")
-            .body(data)
-    }
-    let Ok(up) = request.send().await else {
-        return error(StatusCode::BAD_GATEWAY, "兼容服务暂时不可用");
-    };
-    let mut b = Response::builder().status(up.status());
-    for k in [
-        header::CONTENT_TYPE,
-        header::CONTENT_DISPOSITION,
-        header::CONTENT_RANGE,
-        header::ACCEPT_RANGES,
-    ] {
-        if let Some(v) = up.headers().get(&k) {
-            b = b.header(k, v);
+        if path == "/api/config"
+            && (v.get("llm_profiles").is_some() || v.get("active_llm_profile_id").is_some())
+        {
+            return error(StatusCode::BAD_REQUEST, "请在模型管理中编辑模型配置");
         }
+        if matches!(
+            path.as_str(),
+            "/api/memory/import"
+                | "/api/photos/import"
+                | "/api/skills/run"
+                | "/api/skills/delete"
+                | "/api/reports/group-daily"
+                | "/api/reply/send"
+                | "/api/maintenance/cleanup"
+        ) && v["confirm_action"] != true
+        {
+            return error(StatusCode::FORBIDDEN, "此操作需要显式确认");
+        }
+        payload = v;
     }
-    let body = Body::from_stream(up.bytes_stream());
-    b.body(body).unwrap()
+    if method == "POST" && path == "/api/reports/group-daily" {
+        return result(report::daily(&s, &payload).await);
+    }
+    macro_rules! route {
+        ($($module:ident),*)=>{$(
+            if let Some(r)=$module::dispatch(&s,&method,&path,&query,&payload).await{return result(r);}
+        )*}
+    }
+    route!(native_admin, personas, memories, vault, photos, skills, lab);
+    error(StatusCode::NOT_FOUND, "接口不存在")
 }
 fn app(s: Shared, public: PathBuf) -> Router {
     Router::new()
         .route("/v1/{page}", get(view).post(update))
-        .route("/api/{*path}", get(compat).post(compat))
-        .route("/media/{*path}", get(compat))
+        .route("/api/{*path}", get(manage_api).post(manage_api))
+        .route("/media/{*path}", get(manage_api))
         .fallback_service(ServeDir::new(public))
         .layer(DefaultBodyLimit::max(256 * 1024))
         .layer(middleware::from_fn(protect))
         .with_state(s)
 }
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = env::args().skip(1);
+    if args.next().as_deref() == Some("desktop-popup") {
+        println!("{}", desktop::popup_cli(&args.next().unwrap_or_default()));
+        return Ok(());
+    }
+    if env::args().nth(1).as_deref() == Some("install-controller") {
+        let dest = PathBuf::from("/target");
+        let tmp = dest.join(format!(".controller-{}", uuid::Uuid::new_v4()));
+        std::fs::copy(env::current_exe()?, &tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+        }
+        std::fs::rename(tmp, dest.join("wechat-console"))?;
+        return Ok(());
+    }
+    if native_admin::desktop_cli() {
+        return Ok(());
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(serve())
+}
+async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt().with_target(false).init();
-    let root = PathBuf::from(env::var("RUNTIME_DIR").unwrap_or_else(|_| "/runtime".into()));
-    let legacy = env::var("LEGACY_URL")
-        .unwrap_or_else(|_| "http://wechat-agent-console:8078".into())
-        .trim_end_matches('/')
-        .to_owned();
+    if env::args().nth(1).as_deref() == Some("indexer") {
+        return indexer::serve().await;
+    }
+    let root = runtime();
+    maintenance::initialize(&root)?;
     let state = Arc::new(App {
         archive: archive::Archive::new(root),
         store: store::Store::init(PathBuf::from(
             env::var("WORKSPACE_DATA").unwrap_or_else(|_| "/data".into()),
         ))?,
         desktop: desktop::Desktop::from_env(),
-        models: models::Models::new(legacy.clone()),
-        legacy,
-        http: reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(180))
-            .connect_timeout(Duration::from_secs(4))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?,
+        models: models::Models::new(),
         write: Mutex::new(()),
         monitor: Mutex::new(Default::default()),
     });
@@ -283,7 +341,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         VERSION,
         listener.local_addr()?
     );
-    tokio::spawn(workspace::watcher(state.clone()));
+    if env::var("WORKSPACE_READ_ONLY_TEST").as_deref() != Ok("1") {
+        native_admin::start(state.clone());
+        tokio::spawn(maintenance::scheduled(state.clone()));
+        tokio::spawn(workspace::watcher(state.clone()));
+    }
     axum::serve(listener, app(state, public.into())).await?;
     Ok(())
 }

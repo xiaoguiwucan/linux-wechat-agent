@@ -15,7 +15,7 @@
   <a href="https://hub.docker.com/r/xiaoguiwucan/linux-wechat-agent">
     <img alt="DockerHub" src="https://img.shields.io/badge/DockerHub-xiaoguiwucan%2Flinux--wechat--agent-2496ED?style=for-the-badge&logo=docker&logoColor=white">
   </a>
-  <img alt="Version" src="https://img.shields.io/badge/Version-v0.7.0-00A86B?style=for-the-badge">
+  <img alt="Version" src="https://img.shields.io/badge/Version-v0.8.0-00A86B?style=for-the-badge">
   <img alt="Platforms" src="https://img.shields.io/badge/Platforms-amd64%20%7C%20arm64-6C5CE7?style=for-the-badge">
 </p>
 
@@ -31,7 +31,7 @@
 
 </div>
 
-WeChatAgent v0.7.0 通过 Rust 和 React 工作台统一管理微信消息、自动接话、群记忆、技能和系统设置。登录微信后，可在“消息中心”查看当前窗口、起草回复和核对投递。在“自动接话”为不同群分别设置关闭、仅生成草稿或自动发送。**新安装默认关闭自动接话。**
+WeChatAgent v0.8.0 通过 Rust 和 React 工作台统一管理微信消息、自动接话、群记忆、技能和系统设置。登录微信后，可在“消息中心”查看当前窗口、起草回复和核对投递。在“自动接话”为不同群分别设置关闭、仅生成草稿或自动发送。**新安装默认关闭自动接话。**
 
 [工作台使用指南](docs/WORKSPACE.md) · [NAS 部署与回滚](docs/DEPLOY_NAS.md) · [更新日志](CHANGELOG.md)
 
@@ -49,10 +49,10 @@ WeChatAgent v0.7.0 通过 Rust 和 React 工作台统一管理微信消息、自
 | 桌面设置 | 启动时自动登录、夜间定时停止与启动微信，也可选择旧版 Agent 登录守护 |
 | 聊天同步 | 只读解密微信数据库，增量同步消息、成员、媒体和会话状态 |
 | 长期记忆 | 消息索引、事实库、人物画像、群摘要、知识图谱、关系视图 |
-| 人格与评分 | 配置助手别名、回复范围、评分门槛、限频和回复延迟。明确 @ 本人时优先判定，可先模拟接话 |
-| 技能系统 | 支持 `SKILL.md`、内置技能、OpenAPI/HTTP 技能、导入导出、权限开关、运行日志 |
+| 人格与评分 | 按群判断对话对象和话题，分别限制主动接话和被动回复。可设置群人格、熟悉度和打字速度，并模拟追问 |
+| 技能系统 | 支持 `SKILL.md` 和 OpenAPI 描述导入、技能启停、配置、试运行、导出和运行日志 |
 | 内置技能 | 网络搜索、斗图发图、公众号标题识别、图片理解 |
-| 群日报 | 基于真实聊天记录生成图文日报，可作为图片发送到群 |
+| 群日报 | 根据已同步的群消息生成日报长图，确认后粘贴或发送到指定群 |
 | 图片记忆库 | 群图解析、标签入库、画廊展示、失败重试、按群导入导出 |
 | 系统管理 | 通知设置、服务状态、运行日志、登录守护和夜间重启 |
 | 数据维护 | 按群导出/导入、全量备份、运行数据恢复 |
@@ -62,6 +62,20 @@ WeChatAgent v0.7.0 通过 Rust 和 React 工作台统一管理微信消息、自
 > 每一个发布版本都必须写入 `CHANGELOG.md`。发布脚本会自动检查更新日志，缺少对应版本记录会拒绝发布镜像。
 
 <table>
+  <tr>
+    <td width="20%" align="center">
+      <h3>v0.8.0</h3><strong>分群对话与人格</strong><br>
+      <sub>2026-12-29</sub><br>
+    </td>
+    <td>
+      <ul>
+        <li>追问同时考虑对话对象、话题和间隔。主动接话、被动回复独立限频，明确 @ 本人优先。</li>
+        <li>每个群可选人格、调整表达习惯和成员熟悉度。用自定义上轮对话试验规则，在判定历史中查原因。</li>
+        <li>Rust 接管配置、人格、记忆管理、技能管理与自动收发，React 提供界面。历史同步和记忆索引独立运行。</li>
+      </ul>
+      <a href="docs/WORKSPACE.md#人格与评分">配置群策略</a> · <a href="docs/DEPLOY_NAS.md#升级与回滚">升级与回滚</a>
+    </td>
+  </tr>
   <tr>
     <td width="20%" align="center">
       <h3>v0.7.0</h3><strong>多群自动接话</strong><br>
@@ -298,27 +312,24 @@ WeChatAgent v0.7.0 通过 Rust 和 React 工作台统一管理微信消息、自
 flowchart LR
   U["浏览器 · 8078"] --> W["wechat-workspace<br/>Rust + React · 内部 8079"]
   W <-->|Pelorus| A["wechat-selkies<br/>微信桌面 HTTPS 3001"]
+  I["wechat-controller-install<br/>首次准备控制程序"] --> A
   W <-->|规则、快照与投递| S["runtime/workspace/"]
-  W -->|手动起草、简单规则| L["已配置的模型服务"]
-  W -->|人格与评分、搜索、配置和数据| F["wechat-agent-console<br/>Python · 内部 8078"]
-  F -->|人格回复与风格改写| L
-  F -->|桌面操作与搜索辅助| A
-  F --> H["技能、图片理解与群日报"]
+  W -->|语义判断、起草和人格回复| L["已配置的模型服务"]
+  W <-->|配置、人格和技能管理| F["runtime/agent-console/"]
   A --> B["微信本地数据<br/>config/"]
-  B --> C["wechat-memory-sync"]
+  B --> C["wechat-memory-sync<br/>独立历史同步 · Python"]
   C --> D["runtime/memory/<br/>消息与媒体库"]
-  D --> E["wechat-ai-memory<br/>长期记忆 8090"]
-  D --> F
-  E --> F
-  D -->|只读查询| W
-  E -->|只读记忆库| W
+  D --> E["wechat-ai-memory<br/>Rust 索引器 · 8090"]
+  D -->|已同步的群消息| W
+  E --> G["runtime/ai-memory/<br/>索引与长期记忆"]
+  G <-->|记忆管理| W
 ```
 
 ## 快速部署
 
 ### 新安装
 
-需要 Docker Compose V2。微信桌面镜像提供 AMD64 和 ARM64 架构。Compose 从源码构建 Rust 工作台镜像，以及三个 Python 服务共用的应用镜像。已有部署先阅读 [NAS 迁移与回滚说明](docs/DEPLOY_NAS.md#升级与回滚)，核对旧版 `.env`、端口映射和网关。
+需要 Docker Compose V2。微信桌面镜像提供 AMD64 和 ARM64 架构。Compose 从源码构建两个镜像。工作台、索引器与控制程序共用 Rust 镜像，历史消息同步单独使用 Python 镜像。已有部署先阅读 [NAS 迁移与回滚说明](docs/DEPLOY_NAS.md#升级与回滚)，核对旧版 `.env`、端口映射和网关。
 
 ```bash
 git clone https://github.com/xiaoguiwucan/linux-wechat-agent.git
@@ -327,7 +338,7 @@ umask 077
 cp .env.example .env
 ```
 
-编辑 `.env`，设置非空的微信桌面网页密码 `PASSWORD`。**工作台默认只绑定本机回环地址，访问 8078 不会自动要求这个密码。** 远程访问请使用 SSH 隧道或带认证的 HTTPS 网关。Python 内部服务能操作 Docker，请保护整个入口和所有 API。
+编辑 `.env`，设置非空的微信桌面网页密码 `PASSWORD`。**工作台默认只绑定本机回环地址，访问 8078 不会自动要求这个密码。** 远程访问请使用 SSH 隧道或带认证的 HTTPS 网关。请保护整个工作台入口和所有 API。
 
 ```bash
 docker compose config --quiet
@@ -355,7 +366,9 @@ docker compose ps
 
 **监听范围取决于微信桌面。** 只启用一个群时保持该群打开。启用多个群时，工作台按需切到有新未读预览的受管群，可能将会话标为已读，草稿模式也会切群。隐藏的会话、连续刷屏或预览不完整时可能漏接，不补发历史消息。详见[多群监听](docs/WORKSPACE.md#多群监听)和[自动接话的触发条件](docs/WORKSPACE.md#自动接话的触发条件)。
 
-工作台只向已核对的群聊发送纯文本。识别收到的 @ 本人与发出微信原生蓝色 @ 是两项独立能力。Python 内部服务保留搜索和桌面辅助操作，详见[控制方式与验证边界](docs/PELORUS.md)。
+选择“人格与评分”后，先填写“我在本群的昵称”，再按需开启“连续对话”。希望少插话又能跟上追问时，可在“回复频率与发送延时”点“填入建议限额”，在“接话模拟”试一组连续问答，核对结果后保存。**明确 @ 本人时跳过评分和两类限频**，暂停、排除名单和群身份核对仍生效。详见[群人格、时间衰减和限频](docs/WORKSPACE.md#人格与评分)。
+
+自动接话向已核对的群聊发送纯文本。识别收到的 @ 本人与发出微信原生蓝色 @ 是两项独立能力。详见[控制方式与验证边界](docs/PELORUS.md)。
 
 ### 本地开发和测试
 
@@ -376,7 +389,7 @@ node --test tests/test_console.cjs
 
 ```bash
 docker compose ps
-docker compose logs -f wechat-workspace wechat-agent-console
+docker compose logs -f wechat-workspace
 ```
 
 只重启 Rust 工作台
@@ -399,11 +412,11 @@ docker compose restart wechat-workspace
 
 ## 镜像构建
 
-在仓库根目录可分别构建两个镜像。现有 `scripts/publish-dockerhub.sh` 仅处理 Python 共用镜像。部署工作台还需要独立的 Rust 镜像。
+在仓库根目录可分别构建两个镜像。现有 `scripts/publish-dockerhub.sh` 仅处理历史同步镜像。工作台、记忆索引和桌面控制程序使用同一个 Rust 镜像。
 
 ```bash
-docker build -t linux-wechat-agent:0.7.0 .
-docker build -f console-rs/Dockerfile -t linux-wechat-workspace:0.7.0 .
+docker build -t linux-wechat-agent:0.8.0 .
+docker build -f console-rs/Dockerfile -t linux-wechat-workspace:0.8.0 .
 ```
 
 使用自有镜像仓库时，请分别填写 `WECHAT_AGENT_IMAGE` 和 `WECHAT_WORKSPACE_IMAGE`，并检查两个服务的拉取策略。

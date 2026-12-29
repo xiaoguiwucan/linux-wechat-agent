@@ -3,14 +3,6 @@
 **
 !Dockerfile
 !VERSION
-!agent_console/*.py
-!agent_console/builtin_skills/image-understanding/SKILL.md
-!agent_console/builtin_skills/meme-sender/SKILL.md
-!agent_console/builtin_skills/official-account-reader/SKILL.md
-!agent_console/builtin_skills/web-search/SKILL.md
-!agent_console/static/*.css
-!agent_console/static/*.html
-!agent_console/static/*.js
 !ai/*.py
 !memory/*.py
 !status/*.py
@@ -25,7 +17,9 @@
 !console-rs/Cargo.toml
 !console-rs/Cargo.lock
 !console-rs/src/*.rs
-!console-rs/src/desktop/*.rs
+!console-rs/src/**/*.rs
+!console-rs/src/*.sql
+!console-rs/src/native_admin/defaults.json
 !console-rs/ui/package.json
 !console-rs/ui/package-lock.json
 !console-rs/ui/tsconfig.json

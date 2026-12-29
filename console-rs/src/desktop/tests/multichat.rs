@@ -321,8 +321,14 @@ async fn workspace_poll_uses_the_verified_target_rule_and_keeps_each_group_histo
     assert_eq!(deliveries["items"].as_array().unwrap().len(), 1);
     assert_eq!(deliveries["items"][0]["chat"], B);
     assert_eq!(deliveries["items"][0]["state"], "confirmed");
-    assert_eq!(f.plans.lock().unwrap().len(), 1);
-    assert!(f.requests.lock().unwrap().is_empty());
+    assert_eq!(
+        f.app.store.decisions(B.into()).await.unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(f.requests.lock().unwrap().len(), 1);
 
     display(
         &f.shared,
@@ -342,8 +348,14 @@ async fn workspace_poll_uses_the_verified_target_rule_and_keeps_each_group_histo
     workspace::poll(&f.app).await.unwrap();
     workspace::poll(&f.app).await.unwrap();
     f.server.abort();
-    assert_eq!(f.requests.lock().unwrap().len(), 1);
-    assert_eq!(f.plans.lock().unwrap().len(), 1);
+    assert_eq!(f.requests.lock().unwrap().len(), 2);
+    assert_eq!(
+        f.app.store.decisions(B.into()).await.unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     assert_eq!(
         f.app.store.summary().await.unwrap()["items"],
         deliveries["items"]

@@ -543,36 +543,8 @@ struct MonitorFixture {
     app: Arc<crate::App>,
     shared: Shared,
     requests: Requests,
-    plans: Requests,
     server: tokio::task::JoinHandle<()>,
     _tmp: tempfile::TempDir,
-}
-
-async fn persona_plan(State(plans): State<Requests>, Json(input): Json<Value>) -> Json<Value> {
-    let Some(body) = input["text"].as_str() else {
-        // The monitor may recheck the current strategy before each delivery.
-        let mut cfg = json!({
-            "ok":true,"mode":"normal","mode_label":"正常","threshold":38,
-            "agent_name":"模拟","personality":"谨慎","aliases":["小风"],
-            "auto_reply_enabled":true,"agent_enabled":true,"paused":false,
-            "style_enabled":false,"send_delay_min_seconds":0,"send_delay_max_seconds":0,
-            "poll_interval_seconds":5,"allowed":true,"configured":false
-        });
-        if input.get("check_sender").is_some() {
-            cfg["sender_allowed"] = json!(input["check_sender"] != "排除对象");
-        }
-        return Json(cfg);
-    };
-    let explicit = body == "@演练助手\u{2005}在吗" && input["self_mention"] == "演练助手";
-    let reply = body == "小风" || explicit;
-    plans.lock().unwrap().push(input);
-    Json(json!({
-        "ok":true,"decision":if reply {"reply"} else {"silent"},"self_mention":explicit,
-        "reason":if reply {"提到机器人昵称"} else {"未达门槛"},
-        "score":if reply {45} else {0},"threshold":38,"mode":"normal","mode_label":"正常",
-        "hits":[],"reply":if reply {"模拟答复"} else {""},
-        "send_delay_seconds":0,"poll_interval_seconds":5
-    }))
 }
 
 /// Exercise one monitoring cycle at a time. The desktop, model and policy
@@ -580,16 +552,7 @@ async fn persona_plan(State(plans): State<Requests>, Json(input): Json<Value>) -
 async fn monitor_fixture() -> MonitorFixture {
     use crate::{archive::Archive, models::tests::model_fixture, store::Store, App};
     let requests = Requests::default();
-    let plans = Requests::default();
     let provider = Router::new()
-        .route(
-            "/internal/workspace/plan",
-            post(persona_plan).with_state(plans.clone()),
-        )
-        .route(
-            "/api/status-lite",
-            get(|| async { Json(json!({"config":{"reply_sender":{"enabled":false}}})) }),
-        )
         .route(
             "/v1/chat/completions",
             post(
@@ -606,12 +569,6 @@ async fn monitor_fixture() -> MonitorFixture {
     let (tmp, models) = model_fixture(&origin);
     let (driver, shared) = local().await;
     let app = Arc::new(App {
-        legacy: origin,
-        http: reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(2))
-            .build()
-            .unwrap(),
         store: Store::init(tmp.path().join("workspace")).unwrap(),
         archive: Archive::new(tmp.path().join("archive")),
         desktop: driver,
@@ -623,7 +580,6 @@ async fn monitor_fixture() -> MonitorFixture {
         app,
         shared,
         requests,
-        plans,
         server,
         _tmp: tmp,
     }
@@ -635,7 +591,6 @@ async fn monitor_flow(mode: &str, trigger: &str, delayed_preview: bool) {
         app,
         shared,
         requests,
-        plans,
         server,
         _tmp,
     } = monitor_fixture().await;
@@ -689,7 +644,10 @@ async fn monitor_flow(mode: &str, trigger: &str, delayed_preview: bool) {
     workspace::configure(&app, rule).await.unwrap();
     workspace::poll(&app).await.unwrap();
     server.abort();
-    assert!(plans.lock().unwrap().is_empty());
+    assert_eq!(
+        app.store.decisions(chat.into()).await.unwrap()["items"],
+        json!([])
+    );
     let records = app
         .store
         .recent(chat.into(), String::new(), 10)
@@ -753,7 +711,6 @@ async fn only_explicitly_rechecked_latest_mention_can_resume_once_after_binding(
     let MonitorFixture {
         app,
         shared,
-        plans,
         server,
         _tmp,
         ..
@@ -788,7 +745,10 @@ async fn only_explicitly_rechecked_latest_mention_can_resume_once_after_binding(
     assert_eq!(summary["received"], 1);
     assert_eq!(summary["sent"], 1);
     assert_eq!(summary["drafts"], 1);
-    assert_eq!(plans.lock().unwrap()[1]["evaluate_only"], true);
+    assert_eq!(
+        app.store.decisions(chat.into()).await.unwrap()["items"][0]["lane"],
+        "direct"
+    );
     assert_eq!(
         app.monitor.lock().await.info()["last_decision"]["self_mention"],
         true
@@ -803,7 +763,6 @@ async fn persona_silence_leaves_next_alias_eligible_and_uses_only_the_planned_re
         app,
         shared,
         requests,
-        plans,
         server,
         _tmp,
     } = monitor_fixture().await;
@@ -814,7 +773,10 @@ async fn persona_silence_leaves_next_alias_eligible_and_uses_only_the_planned_re
     });
     workspace::configure(&app, rule).await.unwrap();
     workspace::poll(&app).await.unwrap();
-    assert!(plans.lock().unwrap().is_empty());
+    assert_eq!(
+        app.store.decisions(chat.into()).await.unwrap()["items"],
+        json!([])
+    );
     let incoming = |body: &str, y| {
         let mut state = shared.lock().unwrap();
         let controls = &mut state.tree["tree"]["children"];
@@ -828,8 +790,14 @@ async fn persona_silence_leaves_next_alias_eligible_and_uses_only_the_planned_re
     workspace::poll(&app).await.unwrap();
     let info = app.monitor.lock().await.info();
     assert_eq!(info["last_decision"]["decision"], "silent");
-    assert_eq!(info["last_decision"]["score"], 0);
-    assert_eq!(plans.lock().unwrap().len(), 1);
+    assert_eq!(info["last_decision"]["score"], -20);
+    assert_eq!(
+        app.store.decisions(chat.into()).await.unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     assert!(shared.lock().unwrap().actions.is_empty());
     assert_eq!(app.store.summary().await.unwrap()["items"], json!([]));
 
@@ -838,7 +806,7 @@ async fn persona_silence_leaves_next_alias_eligible_and_uses_only_the_planned_re
     workspace::poll(&app).await.unwrap();
     let info = app.monitor.lock().await.info();
     assert_eq!(info["last_decision"]["decision"], "reply");
-    assert_eq!(info["last_decision"]["score"], 45);
+    assert_eq!(info["last_decision"]["lane"], "passive");
     assert_eq!(shared.lock().unwrap().actions.len(), 2);
     // Neither the local echo nor the subsequent unchanged frame can trigger a plan.
     workspace::poll(&app).await.unwrap();
@@ -847,15 +815,13 @@ async fn persona_silence_leaves_next_alias_eligible_and_uses_only_the_planned_re
     let deliveries = app.store.summary().await.unwrap();
     assert_eq!(deliveries["items"].as_array().unwrap().len(), 1);
     assert_eq!(deliveries["items"][0]["state"], "confirmed");
-    assert!(requests.lock().unwrap().is_empty());
-    let calls = plans.lock().unwrap();
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    let data = app.store.decisions(chat.into()).await.unwrap();
+    let calls = data["items"].as_array().unwrap();
     assert_eq!(calls.len(), 2);
-    for (call, body) in calls.iter().zip(["普通文字", "小风"]) {
-        assert_eq!(call["chat"], chat);
-        assert_eq!(call["sender"], "小禾");
-        assert_eq!(call["text"], body);
-        assert!(call["recent"].is_array());
-    }
+    assert_eq!(calls[0]["chat"], chat);
+    assert_eq!(calls[0]["decision"], "reply");
+    assert_eq!(calls[1]["decision"], "silent");
     assert_eq!(
         shared.lock().unwrap().actions,
         vec![

@@ -28,6 +28,9 @@ RUN set -eu; \
 
 FROM ${RUNTIME_IMAGE} AS runtime
 WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates fonts-noto-cjk \
+    && mkdir -p /app/fonts && ln -s /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc /app/fonts/NotoSansCJK-Regular.ttc \
+    && rm -rf /var/lib/apt/lists/*
 COPY --from=server /server/target/release/wechat-console ./wechat-console
 COPY --from=ui /ui/build ./public
 ENV BIND=0.0.0.0:8079 PUBLIC_DIR=/app/public WORKSPACE_DATA=/data RUNTIME_DIR=/runtime

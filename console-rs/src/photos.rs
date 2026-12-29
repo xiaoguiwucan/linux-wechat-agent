@@ -1,0 +1,1146 @@
+use rusqlite::types::{Value as Sv, ValueRef};
+use rusqlite::{params, Connection, OpenFlags, Row};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+const PROMPT: &str = "请仔细观察这张来自微信群聊的图片，用中文客观描述主要内容（人物、物体、场景、图中文字、情绪或用途），不要臆测具体身份。只输出 JSON：{\"summary\":\"100字以内的描述\",\"tags\":[\"3到8个简短标签\"]}";
+const MAX_BYTES: usize = 20 * 1024 * 1024;
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS image_understanding_runs (
+  run_id TEXT PRIMARY KEY, message_uid TEXT, chat_username TEXT,
+  status TEXT NOT NULL, error TEXT, summary TEXT NOT NULL DEFAULT '',
+  model TEXT NOT NULL DEFAULT '', elapsed_ms INTEGER NOT NULL DEFAULT 0,
+  details_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL);";
+const MEDIA_SQL: &str = "SELECT mm.message_uid, COALESCE(m.chat_username, mm.chat_username), m.chat_display_name, m.type_label, m.create_time, m.message_content, mm.media_type, mm.media_path, mm.thumb_path, mm.mime_type, mm.width, mm.height, mm.status, mm.error FROM message_media mm JOIN messages m ON m.message_uid=mm.message_uid AND m.chat_username=mm.chat_username";
+
+struct Auto {
+    running: bool,
+    last_processed: i64,
+    last_success: i64,
+    last_failed: i64,
+    last_skip_reason: String,
+    last_error: String,
+    last_chat: String,
+    last_run_at: String,
+}
+static AUTO: Mutex<Auto> = Mutex::new(Auto {
+    running: false,
+    last_processed: 0,
+    last_success: 0,
+    last_failed: 0,
+    last_skip_reason: String::new(),
+    last_error: String::new(),
+    last_chat: String::new(),
+    last_run_at: String::new(),
+});
+
+struct RunGuard;
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        AUTO.lock().unwrap_or_else(|e| e.into_inner()).running = false;
+    }
+}
+
+#[derive(Default, Clone)]
+struct Cache {
+    summary: String,
+    details: Value,
+    model: String,
+    updated_at: String,
+}
+#[derive(Default, Clone)]
+struct Run {
+    status: String,
+    error: String,
+    created_at: String,
+    model: String,
+}
+#[derive(Default, Clone)]
+struct MediaRow {
+    uid: String,
+    chat: String,
+    chat_name: String,
+    type_label: String,
+    create_time: i64,
+    content: String,
+    media_type: String,
+    media_path: String,
+    thumb_path: String,
+    mime: String,
+    width: i64,
+    height: i64,
+    status: String,
+    error: String,
+}
+
+pub async fn dispatch(
+    s: &crate::App,
+    method: &str,
+    path: &str,
+    query: &serde_json::Value,
+    payload: &serde_json::Value,
+) -> Option<Result<serde_json::Value, String>> {
+    let m = method.to_ascii_uppercase();
+    let r = match (m.as_str(), path.trim_end_matches('/')) {
+        ("GET", "/api/photos") => gallery(query).await,
+        ("POST", "/api/photos/retry") => retry(s, payload).await,
+        ("POST", "/api/photos/auto-config") => auto_config(payload).await,
+        ("POST", "/api/photos/auto-run") => auto_run(s, payload).await,
+        _ => return None,
+    };
+    Some(r)
+}
+
+// ---------- helpers ----------
+fn now() -> String {
+    chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
+}
+fn sv(v: &Value, k: &str) -> String {
+    match v.get(k) {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+fn chat_of(v: &Value) -> String {
+    let c = sv(v, "chat");
+    if c.is_empty() {
+        sv(v, "chat_username")
+    } else {
+        c
+    }
+}
+fn truthy(v: &Value) -> bool {
+    match v {
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().unwrap_or(0.0) != 0.0,
+        Value::String(s) => matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        _ => false,
+    }
+}
+fn clamp(v: &Value, k: &str, d: i64, lo: i64, hi: i64) -> i64 {
+    let n = match v.get(k) {
+        Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+        Some(Value::String(s)) => s.trim().parse().ok(),
+        _ => None,
+    };
+    n.unwrap_or(d).clamp(lo, hi)
+}
+fn str_list(v: &Value) -> Vec<String> {
+    let raw: Vec<String> = match v {
+        Value::Array(a) => a
+            .iter()
+            .filter_map(|x| x.as_str())
+            .map(|x| x.trim().to_string())
+            .collect(),
+        Value::String(s) => s.split(',').map(|x| x.trim().to_string()).collect(),
+        _ => vec![],
+    };
+    dedupe(raw.into_iter().filter(|x| !x.is_empty()).collect())
+}
+fn dedupe(v: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    v.into_iter().filter(|x| seen.insert(x.clone())).collect()
+}
+fn trunc(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+fn txt(r: &Row, i: usize) -> String {
+    match r.get_ref(i) {
+        Ok(ValueRef::Text(t)) => String::from_utf8_lossy(t).into_owned(),
+        Ok(ValueRef::Integer(n)) => n.to_string(),
+        Ok(ValueRef::Real(f)) => f.to_string(),
+        _ => String::new(),
+    }
+}
+fn int(r: &Row, i: usize) -> i64 {
+    match r.get_ref(i) {
+        Ok(ValueRef::Integer(n)) => n,
+        Ok(ValueRef::Real(f)) => f as i64,
+        Ok(ValueRef::Text(t)) => String::from_utf8_lossy(t).trim().parse().unwrap_or(0),
+        _ => 0,
+    }
+}
+fn db_err(e: rusqlite::Error) -> String {
+    format!("数据库错误：{e}")
+}
+fn query<T, P: rusqlite::Params>(
+    c: &Connection,
+    sql: &str,
+    p: P,
+    f: impl FnMut(&Row) -> rusqlite::Result<T>,
+) -> rusqlite::Result<Vec<T>> {
+    let mut st = c.prepare(sql)?;
+    let rows = st.query_map(p, f)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+fn ai_db() -> Result<Connection, String> {
+    let p = crate::runtime().join("ai-memory").join("ai_memory.sqlite");
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d).map_err(|e| format!("无法创建数据目录：{e}"))?;
+    }
+    let c = Connection::open(&p).map_err(|e| format!("打开记忆库失败：{e}"))?;
+    c.busy_timeout(Duration::from_secs(5)).map_err(db_err)?;
+    c.execute_batch(SCHEMA).map_err(db_err)?;
+    Ok(c)
+}
+fn mem_db() -> Result<Option<Connection>, String> {
+    let p = crate::runtime().join("memory").join("wechat_memory.sqlite");
+    if !p.is_file() {
+        return Ok(None);
+    }
+    let c = Connection::open_with_flags(
+        &p,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("打开聊天库失败：{e}"))?;
+    c.busy_timeout(Duration::from_secs(5)).map_err(db_err)?;
+    Ok(Some(c))
+}
+
+fn insert_adaptive(c: &Connection, table: &str, vals: &[(&str, Sv)]) -> rusqlite::Result<usize> {
+    let cols = query(
+        c,
+        &format!("PRAGMA table_info(\"{table}\")"),
+        params![],
+        |r| {
+            Ok((
+                txt(r, 1),
+                txt(r, 2).to_uppercase(),
+                int(r, 3) != 0,
+                !matches!(r.get_ref(4)?, ValueRef::Null),
+                int(r, 5) != 0,
+            ))
+        },
+    )?;
+    let (mut names, mut ps) = (Vec::new(), Vec::new());
+    for (name, ty, notnull, has_def, pk) in cols {
+        if let Some((_, v)) = vals.iter().find(|(k, _)| *k == name) {
+            names.push(name);
+            ps.push(v.clone());
+        } else if (notnull || pk) && !has_def && !(pk && ty.contains("INT")) {
+            let v = if ty.contains("INT") || ty.contains("REAL") || ty.contains("NUM") {
+                Sv::Integer(0)
+            } else if pk {
+                Sv::Text(uuid::Uuid::new_v4().to_string())
+            } else if name.ends_with("_json") {
+                Sv::Text("{}".into())
+            } else {
+                Sv::Text(String::new())
+            };
+            names.push(name);
+            ps.push(v);
+        }
+    }
+    if names.is_empty() {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let ph = (1..=names.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let cl = names
+        .iter()
+        .map(|n| format!("\"{}\"", n.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(",");
+    c.execute(
+        &format!("INSERT INTO \"{table}\" ({cl}) VALUES ({ph})"),
+        rusqlite::params_from_iter(ps),
+    )
+}
+
+// ---------- domain ----------
+fn image_settings(cfg: &Value) -> Value {
+    let c = if cfg.get("config").is_some_and(|v| v.is_object()) {
+        &cfg["config"]
+    } else {
+        cfg
+    };
+    c.pointer("/skills/image_understanding")
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}))
+}
+fn auto_enabled_for(settings: &Value, chat: &str) -> bool {
+    settings["enabled"] != false
+        && settings
+            .get("auto_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+        && truthy(&settings["auto_analyze_image_messages"])
+        && str_list(&settings["auto_analyze_chats"])
+            .iter()
+            .any(|c| c == chat)
+}
+fn public(v: &Value) -> Value {
+    let mut v = v.clone();
+    if let Some(o) = v.as_object_mut() {
+        for (k, x) in o.iter_mut() {
+            let k = k.to_lowercase();
+            let secret = ["key", "secret", "token", "password"]
+                .iter()
+                .any(|w| k.contains(w));
+            if secret && x.as_str().is_some_and(|s| !s.is_empty()) {
+                *x = json!("******");
+            }
+        }
+    }
+    v
+}
+fn stale_summary(s: &str) -> bool {
+    let t = s.trim();
+    t.chars().count() < 2
+        || ["[图片]", "[表情]", "图片", "表情", "image", "[image]"].contains(&t)
+        || t.starts_with("图片解析失败")
+}
+fn retryable(e: &str) -> bool {
+    let e = e.to_lowercase();
+    [
+        "timeout",
+        "timed out",
+        "超时",
+        "429",
+        "rate limit",
+        "限流",
+        "502",
+        "503",
+        "504",
+        "connection",
+        "连接",
+        "network",
+        "网络",
+        "temporarily",
+        "busy",
+        "locked",
+        "未配置",
+        "尚未就绪",
+    ]
+    .iter()
+    .any(|k| e.contains(k))
+}
+fn classify(
+    uid: &str,
+    media_status: &str,
+    caches: &HashMap<String, Cache>,
+    runs: &HashMap<String, Run>,
+) -> &'static str {
+    if caches.get(uid).is_some_and(|c| !c.summary.is_empty()) {
+        "success"
+    } else if media_status != "ready"
+        || runs
+            .get(uid)
+            .is_some_and(|r| r.status == "failed" && !retryable(&r.error))
+    {
+        "failed"
+    } else {
+        "pending"
+    }
+}
+fn clean_text(t: &str) -> String {
+    let t = t.trim();
+    if t.starts_with('<') {
+        return String::new();
+    }
+    t.chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .take(500)
+        .collect()
+}
+fn split_sender(content: &str) -> (String, String) {
+    if let Some((head, rest)) = content.split_once(":\n") {
+        let h = head.trim();
+        if !h.is_empty() && h.len() <= 64 && !h.contains(char::is_whitespace) && !h.starts_with('<')
+        {
+            return (h.to_string(), clean_text(rest));
+        }
+    }
+    (String::new(), clean_text(content))
+}
+fn clean_tags(v: Vec<String>) -> Vec<String> {
+    let t: Vec<String> = v
+        .into_iter()
+        .map(|x| x.trim().trim_start_matches('#').trim().to_string())
+        .filter(|x| !x.is_empty() && x.chars().count() <= 16)
+        .collect();
+    dedupe(t).into_iter().take(12).collect()
+}
+fn summary_tags(s: &str) -> Vec<String> {
+    let parts: Vec<String> = s
+        .split(|c: char| "，,、。；;！!？?：:\n ".contains(c))
+        .map(|x| x.trim().to_string())
+        .filter(|x| (2..=8).contains(&x.chars().count()))
+        .collect();
+    dedupe(parts).into_iter().take(8).collect()
+}
+fn parse_output(raw: &str) -> (String, Vec<String>) {
+    let t = raw.trim();
+    if let (Some(a), Some(b)) = (t.find('{'), t.rfind('}')) {
+        if b > a {
+            if let Ok(v) = serde_json::from_str::<Value>(&t[a..=b]) {
+                let s = sv(&v, "summary");
+                if !s.is_empty() {
+                    let mut tags = clean_tags(str_list(&v["tags"]));
+                    if tags.is_empty() {
+                        tags = summary_tags(&s);
+                    }
+                    return (trunc(&s, 500), tags);
+                }
+            }
+        }
+    }
+    let s = t.trim_matches('`').trim().to_string();
+    (trunc(&s, 500), summary_tags(&s))
+}
+fn empty(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::String(s) => s.is_empty(),
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.is_empty(),
+        Value::Number(n) => n.as_f64() == Some(0.0),
+        Value::Bool(b) => !b,
+    }
+}
+fn compact_details(d: &Value) -> Value {
+    let g = |v: &Value, k: &str| v.get(k).cloned().unwrap_or(Value::Null);
+    let (media, llm) = (&d["media"], &d["llm"]);
+    let mut out = Map::new();
+    let top = [
+        ("tags", g(d, "tags")),
+        ("resolve_method", g(d, "resolve_method")),
+        ("reference", g(d, "reference")),
+        ("media_sha256", g(d, "media_sha256")),
+        ("model", g(llm, "model")),
+        ("elapsed_ms", g(llm, "elapsed_ms")),
+        ("usage", g(llm, "usage")),
+        ("finish_reason", g(llm, "finish_reason")),
+    ];
+    for (k, v) in top {
+        if !empty(&v) {
+            out.insert(k.into(), v);
+        }
+    }
+    let mut mm = Map::new();
+    for k in [
+        "message_uid",
+        "type_label",
+        "media_type",
+        "media_path",
+        "mime_type",
+        "width",
+        "height",
+        "status",
+        "error",
+    ] {
+        let v = g(media, k);
+        if !empty(&v) {
+            mm.insert(k.into(), v);
+        }
+    }
+    if !mm.is_empty() {
+        out.insert("media".into(), Value::Object(mm));
+    }
+    Value::Object(out)
+}
+fn enc(s: &str) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+fn media_url(raw: &str, root: &str) -> String {
+    let n = raw.trim().replace('\\', "/");
+    if n.is_empty() {
+        return String::new();
+    }
+    let rootn = root.replace('\\', "/").trim_end_matches('/').to_string();
+    let rl = rootn.len();
+    let rel = if !rootn.is_empty()
+        && n.len() > rl
+        && n.get(..rl).is_some_and(|h| h.eq_ignore_ascii_case(&rootn))
+        && n.as_bytes()[rl] == b'/'
+    {
+        n[rl + 1..].to_string()
+    } else if let Some(r) = n
+        .strip_prefix("/media/")
+        .or_else(|| n.strip_prefix("media/"))
+    {
+        r.to_string()
+    } else if n.starts_with('/') || n.get(1..2) == Some(":") {
+        match n.rfind("/media/") {
+            Some(i) => n[i + 7..].to_string(),
+            None => return String::new(),
+        }
+    } else {
+        n
+    };
+    let segs: Vec<&str> = rel.split('/').filter(|x| !x.is_empty()).collect();
+    if segs.is_empty()
+        || segs.iter().any(|x| {
+            *x == ".." || *x == "." || x.chars().any(|c| c.is_control() || c == '?' || c == '#')
+        })
+    {
+        return String::new();
+    }
+    format!(
+        "/media/{}",
+        segs.iter().map(|x| enc(x)).collect::<Vec<_>>().join("/")
+    )
+}
+fn resolve_file(cands: &[&str]) -> Option<PathBuf> {
+    let rt = crate::runtime();
+    let root = rt.join("media");
+    let croot = root.canonicalize().ok()?;
+    for raw in cands {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let p = Path::new(raw);
+        let opts = if p.is_absolute() {
+            if let Some(rel) = raw.strip_prefix("/app/runtime/media/") {
+                vec![root.join(rel)]
+            } else {
+                vec![p.to_path_buf()]
+            }
+        } else {
+            let r = raw.replace('\\', "/");
+            let r = r.trim_start_matches('/');
+            vec![root.join(r), rt.join(r)]
+        };
+        for o in opts {
+            if let Ok(c) = o.canonicalize() {
+                if c.starts_with(&croot) && c.is_file() {
+                    return Some(c);
+                }
+            }
+        }
+    }
+    None
+}
+fn sniff(b: &[u8], hint: &str) -> Option<String> {
+    let m = if b.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if b.starts_with(b"\x89PNG") {
+        "image/png"
+    } else if b.starts_with(b"GIF8") {
+        "image/gif"
+    } else if b.len() > 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        "image/webp"
+    } else if b.starts_with(b"BM") {
+        "image/bmp"
+    } else {
+        let h = hint.trim().to_lowercase();
+        return if h.starts_with("image/") {
+            Some(h)
+        } else {
+            None
+        };
+    };
+    Some(m.to_string())
+}
+
+fn map_media(r: &Row) -> rusqlite::Result<MediaRow> {
+    Ok(MediaRow {
+        uid: txt(r, 0),
+        chat: txt(r, 1),
+        chat_name: txt(r, 2),
+        type_label: txt(r, 3),
+        create_time: int(r, 4),
+        content: txt(r, 5),
+        media_type: txt(r, 6),
+        media_path: txt(r, 7),
+        thumb_path: txt(r, 8),
+        mime: txt(r, 9),
+        width: int(r, 10),
+        height: int(r, 11),
+        status: txt(r, 12),
+        error: txt(r, 13),
+    })
+}
+fn soft(r: rusqlite::Result<Vec<MediaRow>>) -> Result<Vec<MediaRow>, String> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) if e.to_string().contains("no such") => Ok(vec![]),
+        Err(e) => Err(db_err(e)),
+    }
+}
+fn list_media(chat: &str) -> Result<Vec<MediaRow>, String> {
+    let Some(c) = mem_db()? else {
+        return Ok(vec![]);
+    };
+    let sql = format!("{MEDIA_SQL} WHERE mm.chat_username=?1 AND mm.media_type IN ('image','sticker') ORDER BY COALESCE(m.create_time,0) DESC, mm.local_id DESC LIMIT 20000");
+    let mut rows = soft(query(&c, &sql, [chat], map_media))?;
+    let mut seen = HashSet::new();
+    rows.retain(|m| !m.uid.is_empty() && seen.insert(m.uid.clone()));
+    Ok(rows)
+}
+fn media_by_uid(uid: &str) -> Result<Option<MediaRow>, String> {
+    let Some(c) = mem_db()? else { return Ok(None) };
+    let sql = format!("{MEDIA_SQL} WHERE mm.message_uid=?1 AND mm.media_type IN ('image','sticker') ORDER BY mm.local_id DESC LIMIT 1");
+    let rows = soft(query(&c, &sql, [uid], map_media))?;
+    Ok(rows.into_iter().next())
+}
+fn load_state(chat: &str) -> (HashMap<String, Cache>, HashMap<String, Run>) {
+    let (mut caches, mut runs) = (HashMap::new(), HashMap::new());
+    if let Ok(c) = ai_db() {
+        let rows = query(&c, "SELECT message_uid, summary, details_json, model, updated_at FROM image_understanding_cache WHERE chat_username=?1 ORDER BY updated_at ASC", [chat], |r| {
+            Ok((txt(r, 0), Cache { summary: txt(r, 1), details: serde_json::from_str(&txt(r, 2)).unwrap_or(Value::Null), model: txt(r, 3), updated_at: txt(r, 4) }))
+        })
+        .unwrap_or_default();
+        for (u, ca) in rows {
+            if !u.is_empty() && !stale_summary(&ca.summary) {
+                caches.insert(u, ca);
+            }
+        }
+        let rows = query(&c, "SELECT message_uid, status, error, created_at, model FROM image_understanding_runs WHERE chat_username=?1 UNION ALL SELECT message_uid,status,error,created_at,'' FROM agent_skill_runs WHERE chat_username=?1 AND skill_id='image-understanding' AND status='failed' ORDER BY created_at ASC", [chat], |r| {
+            Ok((txt(r, 0), Run { status: txt(r, 1), error: txt(r, 2), created_at: txt(r, 3), model: txt(r, 4) }))
+        })
+        .unwrap_or_default();
+        for (u, ru) in rows {
+            if !u.is_empty() {
+                runs.insert(u, ru);
+            }
+        }
+    }
+    (caches, runs)
+}
+fn candidates(chat: &str, want: &[&str], limit: usize) -> Result<Vec<String>, String> {
+    let rows = list_media(chat)?;
+    let (c, r) = load_state(chat);
+    Ok(rows
+        .iter()
+        .filter(|m| want.contains(&classify(&m.uid, &m.status, &c, &r)))
+        .take(limit)
+        .map(|m| m.uid.clone())
+        .collect())
+}
+fn auto_candidates(chat: &str, settings: &Value, limit: usize) -> Result<Vec<String>, String> {
+    let rows = list_media(chat)?;
+    let (cache, runs) = load_state(chat);
+    let hours = clamp(settings, "auto_retry_failed_hours", 12, 0, 720);
+    let cutoff = chrono::Utc::now() - chrono::Duration::hours(hours);
+    Ok(rows
+        .into_iter()
+        .filter(|m| {
+            if m.status != "ready" || cache.contains_key(&m.uid) {
+                return false;
+            }
+            match runs.get(&m.uid) {
+                Some(r) if r.status == "failed" => {
+                    hours > 0
+                        && chrono::DateTime::parse_from_rfc3339(&r.created_at)
+                            .is_ok_and(|t| t < cutoff)
+                }
+                _ => true,
+            }
+        })
+        .take(limit)
+        .map(|m| m.uid)
+        .collect())
+}
+fn auto_state(enabled: bool) -> Value {
+    let a = AUTO.lock().unwrap_or_else(|e| e.into_inner());
+    json!({"running": a.running, "enabled": enabled, "last_processed": a.last_processed, "last_success": a.last_success,
+        "last_failed": a.last_failed, "last_skip_reason": a.last_skip_reason, "last_error": a.last_error,
+        "last_chat": a.last_chat, "last_run_at": a.last_run_at})
+}
+
+fn build_item(
+    m: &MediaRow,
+    chat: &str,
+    chat_name: &str,
+    st: &str,
+    cache: Option<&Cache>,
+    run: Option<&Run>,
+    root: &str,
+) -> Value {
+    let (sender, text) = split_sender(&m.content);
+    let details = cache
+        .map(|c| c.details.clone())
+        .filter(|d| d.is_object())
+        .unwrap_or_else(|| json!({}));
+    let mut tags = clean_tags(details.get("tags").map(str_list).unwrap_or_default());
+    if tags.is_empty() {
+        if let Some(c) = cache {
+            tags = summary_tags(&c.summary);
+        }
+    }
+    let mut d = details.clone();
+    d["tags"] = json!(tags);
+    let first = |a: &str, b: &str| {
+        if a.is_empty() {
+            b.to_string()
+        } else {
+            a.to_string()
+        }
+    };
+    json!({
+        "message_uid": m.uid, "chat_username": first(&m.chat, chat), "chat_display_name": first(&m.chat_name, chat_name),
+        "sender_key": sender, "sender_name": sender, "text": text,
+        "type_label": first(&m.type_label, &m.media_type), "media_type": m.media_type,
+        "media_url": media_url(&first(&m.media_path, &m.thumb_path), root),
+        "thumb_url": media_url(&first(&m.thumb_path, &m.media_path), root),
+        "media_path": m.media_path, "mime_type": m.mime, "width": m.width, "height": m.height,
+        "create_time": m.create_time, "media_status": m.status, "media_error": m.error, "analysis_status": st,
+        "summary": cache.map(|c| c.summary.clone()).unwrap_or_default(), "details": compact_details(&d), "tags": tags,
+        "model": cache.map(|c| c.model.clone()).unwrap_or_default(),
+        "updated_at": cache.map(|c| c.updated_at.clone()).unwrap_or_default(),
+        "last_run": run.map(|r| json!({"status": r.status, "error": r.error, "created_at": r.created_at, "model": r.model})).unwrap_or_else(|| json!({})),
+    })
+}
+
+// ---------- routes ----------
+async fn gallery(q: &Value) -> Result<Value, String> {
+    let chat = chat_of(q);
+    if chat.is_empty() {
+        return Err("必须选择群组查看照片库".into());
+    }
+    let status = sv(q, "status").to_lowercase();
+    let status = if ["success", "failed", "pending"].contains(&status.as_str()) {
+        status
+    } else {
+        "all".to_string()
+    };
+    let limit = clamp(q, "limit", 80, 1, 300) as usize;
+    let offset = clamp(q, "offset", 0, 0, 1_000_000) as usize;
+    let rows = list_media(&chat)?;
+    let (caches, runs) = load_state(&chat);
+    let root = crate::runtime().join("media").to_string_lossy().to_string();
+    let chat_name = rows
+        .iter()
+        .map(|m| m.chat_name.clone())
+        .find(|n| !n.is_empty())
+        .unwrap_or_else(|| chat.clone());
+    let classified: Vec<(&MediaRow, &'static str)> = rows
+        .iter()
+        .map(|m| (m, classify(&m.uid, &m.status, &caches, &runs)))
+        .collect();
+    let count = |k: &str| classified.iter().filter(|(_, s)| *s == k).count();
+    let stats = json!({"total": rows.len(), "all": rows.len(), "success": count("success"), "failed": count("failed"),
+        "pending": count("pending"), "media_error": rows.iter().filter(|m| m.status != "ready").count()});
+    let items: Vec<Value> = classified
+        .iter()
+        .filter(|(_, st)| status == "all" || *st == status)
+        .skip(offset)
+        .take(limit)
+        .map(|(m, st)| {
+            build_item(
+                m,
+                &chat,
+                &chat_name,
+                st,
+                caches.get(&m.uid),
+                runs.get(&m.uid),
+                &root,
+            )
+        })
+        .collect();
+    let enabled = crate::native_admin::config()
+        .map(|c| auto_enabled_for(&image_settings(&c), &chat))
+        .unwrap_or(false);
+    Ok(
+        json!({"ok": true, "chat_username": chat, "chat_display_name": chat_name, "status": status, "limit": limit,
+        "offset": offset, "stats": stats, "auto": auto_state(enabled), "items": items}),
+    )
+}
+
+fn record_run(
+    chat: &str,
+    uid: &str,
+    status: &str,
+    error: &str,
+    summary: &str,
+    model: &str,
+    elapsed: i64,
+) -> Result<(), String> {
+    let c = ai_db()?;
+    let t = now();
+    insert_adaptive(
+        &c,
+        "image_understanding_runs",
+        &[
+            ("run_id", Sv::Text(uuid::Uuid::new_v4().to_string())),
+            ("message_uid", Sv::Text(uid.into())),
+            ("chat_username", Sv::Text(chat.into())),
+            ("status", Sv::Text(status.into())),
+            ("error", Sv::Text(error.into())),
+            ("summary", Sv::Text(summary.into())),
+            ("model", Sv::Text(model.into())),
+            ("elapsed_ms", Sv::Integer(elapsed)),
+            ("details_json", Sv::Text("{}".into())),
+            ("created_at", Sv::Text(t.clone())),
+            ("updated_at", Sv::Text(t)),
+        ],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+fn save_cache(
+    m: &MediaRow,
+    summary: &str,
+    details: &Value,
+    model: &str,
+    sha: &str,
+) -> Result<(), String> {
+    let mut c = ai_db()?;
+    let t = now();
+    let tx = c.transaction().map_err(db_err)?;
+    tx.execute(
+        "DELETE FROM image_understanding_cache WHERE message_uid=?1 AND chat_username=?2",
+        params![m.uid, m.chat],
+    )
+    .map_err(db_err)?;
+    insert_adaptive(
+        &tx,
+        "image_understanding_cache",
+        &[
+            (
+                "cache_key",
+                Sv::Text(format!(
+                    "{:x}",
+                    Sha256::digest(format!("{}:{}:{sha}:{model}:{PROMPT}", m.chat, m.uid))
+                )),
+            ),
+            ("chat_display_name", Sv::Text(m.chat_name.clone())),
+            ("prompt_hash", Sv::Text(sv(details, "prompt_hash"))),
+            ("message_uid", Sv::Text(m.uid.clone())),
+            ("chat_username", Sv::Text(m.chat.clone())),
+            ("media_sha256", Sv::Text(sha.into())),
+            ("media_path", Sv::Text(m.media_path.clone())),
+            ("summary", Sv::Text(summary.into())),
+            ("details_json", Sv::Text(details.to_string())),
+            ("model", Sv::Text(model.into())),
+            ("created_at", Sv::Text(t.clone())),
+            ("updated_at", Sv::Text(t)),
+        ],
+    )
+    .map_err(db_err)?;
+    tx.commit().map_err(db_err)
+}
+
+async fn run_vision(s: &crate::App, settings: &Value, m: &MediaRow) -> Result<Value, String> {
+    if m.status != "ready" {
+        return Err(if m.error.is_empty() {
+            "图片文件尚未就绪".into()
+        } else {
+            format!("图片文件不可用：{}", m.error)
+        });
+    }
+    let path = resolve_file(&[&m.media_path, &m.thumb_path]).ok_or("找不到图片文件")?;
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|e| format!("读取图片失败：{e}"))?;
+    if bytes.is_empty() {
+        return Err("图片文件为空".into());
+    }
+    if bytes.len() > MAX_BYTES {
+        return Err("图片超过 20MB，无法解析".into());
+    }
+    let mime = sniff(&bytes, &m.mime).ok_or("图片格式无法识别")?;
+    let sha: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let t0 = Instant::now();
+    let prompt = format!("{}\n{}", sv(settings, "prompt"), PROMPT);
+    let raw = crate::skills::vision(s, settings, &mime, &bytes, &prompt).await?;
+    let elapsed = t0.elapsed().as_millis() as i64;
+    let (summary, tags) = parse_output(&raw);
+    if summary.is_empty() || stale_summary(&summary) {
+        return Err("模型没有返回有效的图片描述".into());
+    }
+    let model = crate::skills::vision_model(settings)?;
+    let details = json!({"prompt_hash":format!("{:x}",Sha256::digest(&prompt)),"tags": tags, "resolve_method": "direct_media_message", "media_sha256": sha,
+        "llm": {"model": model, "elapsed_ms": elapsed},
+        "media": {"message_uid": m.uid, "type_label": m.type_label, "media_type": m.media_type, "media_path": m.media_path,
+            "mime_type": mime, "width": m.width, "height": m.height, "status": m.status}});
+    save_cache(m, &summary, &details, &model, &sha)?;
+    record_run(&m.chat, &m.uid, "success", "", &summary, &model, elapsed)?;
+    Ok(
+        json!({"ok": true, "message_uid": m.uid, "chat_username": m.chat, "analysis_status": "success",
+        "summary": summary, "tags": tags, "model": model, "details": compact_details(&details)}),
+    )
+}
+async fn analyze(s: &crate::App, settings: &Value, chat: &str, uid: &str) -> Value {
+    let media = match media_by_uid(uid) {
+        Ok(Some(m)) if m.chat == chat => m,
+        Ok(_) => {
+            return json!({"ok": false, "message_uid": uid, "error": "消息不属于当前群组，已跳过"})
+        }
+        Err(e) => return json!({"ok": false, "message_uid": uid, "error": e}),
+    };
+    match run_vision(s, settings, &media).await {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = record_run(chat, uid, "failed", &e, "", &sv(settings, "model"), 0);
+            json!({"ok": false, "message_uid": uid, "chat_username": chat, "analysis_status": "failed", "error": e})
+        }
+    }
+}
+
+async fn retry(s: &crate::App, p: &Value) -> Result<Value, String> {
+    let chat = chat_of(p);
+    if chat.is_empty() {
+        return Err("必须选择群组".into());
+    }
+    let limit = clamp(p, "limit", 20, 1, 100) as usize;
+    let mut uids = str_list(&p["message_uids"]);
+    if uids.is_empty() {
+        let want: &[&str] = if truthy(&p["failed_only"]) {
+            &["failed"]
+        } else if truthy(&p["pending_only"]) {
+            &["pending"]
+        } else {
+            &["failed", "pending"]
+        };
+        uids = candidates(&chat, want, limit)?;
+    }
+    uids.truncate(limit);
+    let settings = image_settings(&crate::native_admin::config()?);
+    let (mut ok, mut bad, mut results) = (0, 0, Vec::new());
+    for uid in uids {
+        let r = analyze(s, &settings, &chat, &uid).await;
+        if r["ok"] == true {
+            ok += 1
+        } else {
+            bad += 1
+        }
+        results.push(r);
+    }
+    Ok(
+        json!({"ok": true, "chat_username": chat, "processed": results.len(), "success": ok, "failed": bad, "results": results}),
+    )
+}
+
+async fn auto_config(p: &Value) -> Result<Value, String> {
+    let chat = chat_of(p);
+    if chat.is_empty() {
+        return Err("必须选择群组".into());
+    }
+    let enabled = truthy(&p["enabled"]);
+    let mut image = image_settings(&crate::native_admin::config()?);
+    let mut chats = str_list(&image["auto_analyze_chats"]);
+    if enabled && !chats.contains(&chat) {
+        chats.push(chat.clone());
+    }
+    if !enabled {
+        chats.retain(|c| c != &chat);
+    }
+    image["auto_analyze_chats"] = json!(chats);
+    image["auto_analyze_image_messages"] =
+        json!(truthy(&image["auto_analyze_image_messages"]) || enabled);
+    image["auto_enabled"] = json!(image
+        .get("auto_enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true));
+    let res =
+        crate::native_admin::patch(&json!({"skills": {"image_understanding": image.clone()}}))?;
+    let saved = res
+        .pointer("/skills/image_understanding")
+        .or_else(|| res.pointer("/config/skills/image_understanding"))
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or(image);
+    Ok(
+        json!({"ok": true, "chat_username": chat, "enabled": enabled, "auto_enabled": saved["auto_enabled"],
+        "auto_analyze_chats": saved["auto_analyze_chats"], "auto_analyze_image_messages": saved["auto_analyze_image_messages"],
+        "settings": public(&saved)}),
+    )
+}
+
+async fn auto_run(s: &crate::App, p: &Value) -> Result<Value, String> {
+    let settings = image_settings(&crate::native_admin::config()?);
+    let req = chat_of(p);
+    let chats = if req.is_empty() {
+        str_list(&settings["auto_analyze_chats"])
+    } else {
+        vec![req.clone()]
+    };
+    let mut chats: Vec<String> = chats
+        .into_iter()
+        .filter(|c| auto_enabled_for(&settings, c))
+        .collect();
+    static CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if chats.len() > 1 {
+        let start = CURSOR.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % chats.len();
+        chats.rotate_left(start);
+    }
+    let skip = |reason: &str| {
+        AUTO.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_skip_reason = reason.to_string();
+        json!({"ok": true, "skipped": true, "reason": reason, "processed": 0, "success": 0, "failed": 0, "auto": auto_state(!chats.is_empty())})
+    };
+    if chats.is_empty() {
+        return Ok(skip("当前群组未开启自动解析"));
+    }
+    {
+        let mut a = AUTO.lock().unwrap_or_else(|e| e.into_inner());
+        if a.running {
+            drop(a);
+            return Ok(skip("自动解析正在运行"));
+        }
+        a.running = true;
+    }
+    let _guard = RunGuard;
+    let batch = clamp(
+        p,
+        "limit",
+        clamp(&settings, "auto_analyze_batch_size", 2, 1, 50),
+        1,
+        50,
+    ) as usize;
+    let (mut processed, mut success, mut failed, mut last_error) =
+        (0usize, 0i64, 0i64, String::new());
+    for chat in &chats {
+        if processed >= batch {
+            break;
+        }
+        let uids = match auto_candidates(chat, &settings, batch - processed) {
+            Ok(u) => u,
+            Err(e) => {
+                last_error = e;
+                continue;
+            }
+        };
+        for uid in uids {
+            let r = analyze(s, &settings, chat, &uid).await;
+            processed += 1;
+            if r["ok"] == true {
+                success += 1;
+            } else {
+                failed += 1;
+                last_error = sv(&r, "error");
+            }
+        }
+    }
+    let reason = if processed == 0 {
+        "没有待解析的图片"
+    } else {
+        ""
+    };
+    {
+        let mut a = AUTO.lock().unwrap_or_else(|e| e.into_inner());
+        a.last_processed = processed as i64;
+        a.last_success = success;
+        a.last_failed = failed;
+        a.last_skip_reason = reason.to_string();
+        a.last_error = last_error.clone();
+        a.last_chat = chats.join(",");
+        a.last_run_at = now();
+    }
+    Ok(
+        json!({"ok": true, "skipped": processed == 0, "reason": reason, "processed": processed, "success": success,
+        "failed": failed, "last_processed": processed, "last_success": success, "last_failed": failed,
+        "last_error": last_error}),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_urls_are_scoped() {
+        assert_eq!(
+            media_url("img/a b.jpg", "/rt/media"),
+            "/media/img/a%20b.jpg"
+        );
+        assert_eq!(
+            media_url("C:\\rt\\media\\x\\1.png", "C:\\rt\\media"),
+            "/media/x/1.png"
+        );
+        assert_eq!(media_url("media/../secret", "/rt/media"), "");
+        assert_eq!(media_url("/etc/passwd", "/rt/media"), "");
+    }
+
+    #[test]
+    fn parses_model_output() {
+        let (s, t) = parse_output(
+            "```json\n{\"summary\":\"一只猫在沙发上\",\"tags\":[\"猫\",\"#沙发\",\"猫\"]}\n```",
+        );
+        assert_eq!(s, "一只猫在沙发上");
+        assert_eq!(t, vec!["猫", "沙发"]);
+        let (s2, _) = parse_output("海边日落，天空橙色");
+        assert_eq!(s2, "海边日落，天空橙色");
+    }
+
+    #[test]
+    fn classifies_status() {
+        let mut caches = HashMap::new();
+        let mut runs = HashMap::new();
+        caches.insert(
+            "a".to_string(),
+            Cache {
+                summary: "风景".into(),
+                ..Default::default()
+            },
+        );
+        runs.insert(
+            "b".to_string(),
+            Run {
+                status: "failed".into(),
+                error: "格式无法识别".into(),
+                ..Default::default()
+            },
+        );
+        runs.insert(
+            "c".to_string(),
+            Run {
+                status: "failed".into(),
+                error: "请求超时".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(classify("a", "ready", &caches, &runs), "success");
+        assert_eq!(classify("b", "ready", &caches, &runs), "failed");
+        assert_eq!(classify("c", "ready", &caches, &runs), "pending");
+        assert_eq!(classify("d", "missing", &caches, &runs), "failed");
+    }
+
+    #[test]
+    fn adaptive_insert_fills_required() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE t (k TEXT PRIMARY KEY, a TEXT NOT NULL, n INTEGER NOT NULL, x TEXT)",
+        )
+        .unwrap();
+        insert_adaptive(
+            &c,
+            "t",
+            &[("a", Sv::Text("v".into())), ("zz", Sv::Integer(1))],
+        )
+        .unwrap();
+        let k: String = c
+            .query_row("SELECT k FROM t WHERE a='v' AND n=0", [], |r| r.get(0))
+            .unwrap();
+        assert!(!k.is_empty());
+    }
+
+    #[test]
+    fn compacts_details() {
+        let d = compact_details(
+            &json!({"tags": [], "llm": {"model": "m", "elapsed_ms": 0}, "media": {"width": 3, "error": ""}}),
+        );
+        assert_eq!(d, json!({"model": "m", "media": {"width": 3}}));
+    }
+}

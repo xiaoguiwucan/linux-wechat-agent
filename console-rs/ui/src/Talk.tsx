@@ -323,7 +323,10 @@ export function Talk({ notify }: { notify: Notify }) {
               />
             ))}
           </div>
-          <p>三项频率限制设为 0 表示不限。明确 @ 本人优先，维护暂停、成员排除与防重复检查仍生效。</p>
+          <p>
+            以上间隔和次数用于主动接话，填 0 表示不限。明确 @
+            本人时优先回复，维护暂停、成员排除和防重复检查仍生效。
+          </p>
         </div>
         <div className="panel talk-section">
           <div className="talk-tabs">
@@ -366,8 +369,11 @@ export function Talk({ notify }: { notify: Notify }) {
                   <Num key={spec[0]} spec={spec} values={sender} onChange={updateSender} />
                 ))}
               </div>
-              <h3>通用限额</h3>
-              <p>和模式参数同时生效时采用更严格的一组数值。每个群的自定义策略可另行覆盖。</p>
+              <h3>主动接话的通用限额</h3>
+              <p>
+                和模式参数同时生效时取较严格的数值。被动回复单独计数。可在 <a href="#automation">自动接话</a>{' '}
+                为各群设置两组限额、话题判断、时间衰减和说话风格。
+              </p>
               <div className="talk-grid">
                 {limits.map((spec) => (
                   <Num key={spec[0]} spec={spec} values={sender} onChange={updateSender} />
@@ -559,7 +565,8 @@ export function Talk({ notify }: { notify: Notify }) {
                 <ShieldCheck size={17} /> 消息如何判定
               </h3>
               <p>
-                分数会叠加。连续对话先检查是否为同一位成员的追问。开启语义判断后，区间内的消息还会交给所选模型判断是否值得回复。
+                明确 @
+                本人优先。连续对话按时间、对话对象和话题关联来判断。同一成员接着提问时使用被动回复限额，换话题后重新评估是否主动参与，转向其他人则跳过。开启语义判断后，区间内的普通消息可交给当前模型判断。
               </p>
               <div className="talk-scores">
                 {table.map(([n, score, h]) => (

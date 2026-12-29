@@ -5,10 +5,10 @@ services:
     image: local/wechat-memory-suite:latest
 
   wechat-ai-memory:
-    image: local/wechat-memory-suite:latest
+    image: local/wechat-workspace:latest
 
-  wechat-agent-console:
-    image: local/wechat-memory-suite:latest
+  wechat-controller-install:
+    image: local/wechat-workspace:latest
 
   wechat-workspace:
     pull_policy: build
