@@ -1,6 +1,6 @@
-# WeChatAgent v0.11.1 的 NAS 部署与升级
+# WeChatAgent v0.12.0 的 NAS 部署与升级
 
-本版使用 [wechat-selkies 1.0.6-minimal](https://github.com/nickrunning/wechat-selkies/releases/tag/v1.0.6)。微信桌面支持 AMD64 和 ARM64，保留 `WECHAT_SELKIES_PLATFORM=` 即可让 Docker 按主机架构选择镜像。Compose 从源码构建两份应用镜像。Rust 镜像 `linux-wechat-workspace:0.11.1` 提供工作台、React 页面、桌面辅助程序和明文记忆索引。独立的历史同步适配器使用 `linux-wechat-agent:0.11.1`。
+本版使用 [wechat-selkies 1.0.6-minimal](https://github.com/nickrunning/wechat-selkies/releases/tag/v1.0.6)。微信桌面支持 AMD64 和 ARM64，保留 `WECHAT_SELKIES_PLATFORM=` 即可让 Docker 按主机架构选择镜像。Compose 从源码构建两份应用镜像。Rust 镜像 `linux-wechat-workspace:0.12.0` 提供工作台、React 页面、桌面辅助程序和明文记忆索引。独立的历史同步适配器使用 `linux-wechat-agent:0.12.0`。
 
 **管理入口统一为 Rust 工作台。** 宿主机 8078 默认映射到 `wechat-workspace:8079`。人格、技能、接话规则、记忆与配置均由 Rust 处理。升级时停用原 `wechat-agent-console`，保留 `runtime/agent-console/config.json`。请将网关指向工作台，更新收藏的[功能入口](WORKSPACE.md#选对入口)。
 
@@ -87,10 +87,16 @@ ssh -N -L 3001:127.0.0.1:3001 -L 8078:127.0.0.1:8078 user@nas
 ## 登录后验证
 
 1. 先查看微信桌面和控制器状态，确认窗口识别正常。扫码只建立登录会话。聊天数据源和模型需分别配置及验证。
-2. 在控制台核对聊天数据来源、群列表和最新同步时间。全新环境没有历史数据时，索引计数可能是零。
+2. 保持微信主窗口可见、有焦点且没有草稿。打开「群组与成员」，展开目录下方的状态栏，查看微信已有群的最近核验时间和数量。点进群查看「上次同步」。全新环境没有历史数据时，索引计数可能是零，微信桌面的群目录仍可独立读取。
 3. 在“模型管理”设置服务地址与模型。Rust 默认只连接可公开解析的 HTTPS 服务。若模型位于 NAS 宿主机，可将 `MODEL_ALLOWED_ORIGINS=http://host.docker.internal:11434` 写进 `.env`，重建工作台后在页面填入 `http://host.docker.internal:11434/v1`。示例端口请按实际服务替换，图片理解需另选视觉模型。
 4. 保持所有群规则关闭，停用其他自动发送程序，在获授权的测试群核对完整群名、可见消息和 AI 草稿。按[工作台验证流程](WORKSPACE.md#分步验证)检查接收与判定。工作台只发送群聊纯文本，识别 @ 本人与发出原生蓝色 @ 是两项不同能力。
-5. 需要[多群监听](WORKSPACE.md#多群监听)时，让受管群在微信左侧持续可见，逐群选择“仅生成草稿”保存。用另一名成员的新消息测试。工作台按需切群，可能清除未读标记。离线或不可见期间的历史消息不会补发。
+5. 验证[跨会话监听](WORKSPACE.md#多群监听)时，先给一个测试群保存“仅生成草稿”规则。监听开始后切到另一聊天，请其他成员在测试群发一条新问题，核对草稿，再按需添加更多群。打开会话可能清除未读标记。离线期间的消息不会补发。
+
+## 群目录与名单复查
+
+微信桌面空闲时，工作台通过 `Ctrl+N` 读取「选择一个已有群」中列出的群，成功后每 10 分钟复核。自动发现不会为新群启用接话。目录扫描与成员复查都会操作真实桌面。使用自定义 Compose 时，确认工作台和 Selkies 挂载的 Rust 桌面助手为同一版本。
+
+默认每 30 分钟复查一次人数未变的名单。要改变周期，在 `.env` 设置 `WORKSPACE_ROSTER_REFRESH_SECS=1800`，单位为秒，范围为 `60` 至 `86400`。让 Compose 重新创建 `wechat-workspace` 后，可在群目录状态栏查看生效周期。接话或桌面操作期间复查会顺延，周期越短，切群可能越频繁。
 
 ## 升级与回滚
 
@@ -102,9 +108,9 @@ ssh -N -L 3001:127.0.0.1:3001 -L 8078:127.0.0.1:8078 user@nas
 
    ```dotenv
    WECHAT_SELKIES_IMAGE=ghcr.io/nickrunning/wechat-selkies:1.0.6-minimal
-   WECHAT_AGENT_IMAGE=linux-wechat-agent:0.11.1
+   WECHAT_AGENT_IMAGE=linux-wechat-agent:0.12.0
    WECHAT_AGENT_PULL_POLICY=build
-   WECHAT_WORKSPACE_IMAGE=linux-wechat-workspace:0.11.1
+   WECHAT_WORKSPACE_IMAGE=linux-wechat-workspace:0.12.0
    WECHAT_WORKSPACE_PULL_POLICY=build
    SELKIES_PELORUS=true
    ENABLE_WECHAT_AUTO_LOGIN=false
@@ -114,7 +120,7 @@ ssh -N -L 3001:127.0.0.1:3001 -L 8078:127.0.0.1:8078 user@nas
 4. 自定义 Compose 需同步 `wechat-workspace`、`wechat-ai-memory`、`wechat-controller-install`、对应运行目录挂载和环境变量。移除旧 Python 控制台及网关对它的依赖。Compose 内网的管理上游为 `http://wechat-workspace:8079`。保留桌面入口、证书及 WebSocket 代理。
 5. 使用仓库的微信桌面入口和目录挂载。一次性安装服务先把 Rust 二进制文件放入 `runtime/controller/`，退出状态 0 表示成功。桌面只读挂载此目录。工作台的 `WECHAT_DESKTOP_UID` 应与桌面用户 UID 一致。
 6. 确认 `PASSWORD` 非空，原 UID/GID 可读取证书并写入配置目录。源码部署执行 `docker compose config --quiet` 和 `docker compose up -d --build`。需要单独更新工作台时，先执行 `docker compose run --rm --no-deps wechat-controller-install` 更新同版本桌面工具。更换桌面入口会重建微信容器，请安排维护时间。
-7. 按需重新登录，核对 `/v1/health` 含 `runtime=rust` 和版本 `0.11.1`。从“服务状态”“模型管理”“消息归档”和“系统设置”检查桌面、模型、数据和登录策略。原单群规则可继续读取，缺少 `strategy` 的规则按简单规则处理。确认已启用的群数、名单、模式和昵称，先测试草稿再恢复自动发送。
+7. 按需重新登录，核对 `/v1/health` 含 `runtime=rust` 和版本 `0.12.0`。从“服务状态”“模型管理”“消息归档”和“系统设置”检查桌面、模型、数据和登录策略。原单群规则可继续读取，缺少 `strategy` 的规则按简单规则处理。确认已启用的群数、名单、模式和昵称，先测试草稿再恢复自动发送。
 8. 回滚前点击“全部停止”，停掉新版并单独保存新增记录。用停机快照恢复原配置与运行数据，换回原版 Compose、代码、镜像及网关配置。先前版本不能完整读取多群规则。复核投递记录，避免再次发送结果不明的消息。
 
 ## 排障
@@ -128,7 +134,9 @@ docker compose logs --tail 60 wechat-memory-sync wechat-ai-memory
 | 现象 | 优先检查 |
 | --- | --- |
 | 8078 页面无法打开或 `/v1/health` 返回 404 | 检查网关是否指向 `wechat-workspace:8079`，核对服务端口和静态资源缓存 |
-| 启用多个群后没有切换 | 确保微信停在可核对的群聊，输入框为空，所有目标群持续可见。查看各群状态，用新的单行文字测试，详见[多群监听](WORKSPACE.md#多群监听) |
+| 目录尚未核验或群人数缺失 | 处理草稿、搜索和弹窗，检查微信主窗口焦点及桌面助手版本。核对微信「选择一个已有群」里是否有目标群。可在微信中打开遗漏的群补录。人数要等核验群标题后才显示 |
+| 人数没变，名单仍是旧的 | 核对上次同步时间、复查周期及群监听状态。新消息或待处理回复会让复查顺延。同名群需先解决冲突。也可在微信打开目标群，点「同步本群成员」 |
+| 启用接话后没有切换 | 核对微信主窗口焦点、草稿、弹窗与搜索状态。目标群需出现可识别的新预览。建议置顶常用群，用新的单行文字测试，详见[多群监听](WORKSPACE.md#多群监听) |
 | 工作台无法启动 | 检查 `runtime/workspace/` 的写入权限、SQLite 文件及 NAS 剩余空间 |
 | 桌面始终不健康 | 查看 `/config` 下配置、证书和 NAS ACL 的权限，核对迁移前后的 UID/GID |
 | 控制器认证失败 | 核对 `CUSTOM_USER` 和 `PASSWORD`，重建微信桌面和控制台，让两端同时读取新值 |

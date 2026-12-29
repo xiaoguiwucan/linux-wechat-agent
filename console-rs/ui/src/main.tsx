@@ -163,25 +163,24 @@ export function SessionRow({
   )
 }
 type HomeProps = { live: Live | null; data: any; onOpen: (s: Session) => void; err: string }
+function desktopState(live: Live | null, err: string) {
+  if (err) return '连接异常'
+  return live?.signed_out === false ? '暂未见会话' : '等待登录'
+}
 function Home({ live, data, onOpen, err }: HomeProps) {
   const d = data?.deliveries,
     rule = data?.rule,
     profile = data?.models?.profiles?.find((p: any) => p.active),
-    h = live?.verified
+    h = live?.verified,
+    outsideChat = live?.signed_out === false && !live.logged_in
   const [hide, privacy] = useState(localStorage.getItem('private') !== 'off')
   const statuses = [
-    [
-      '微信桌面',
-      live?.logged_in ? '已登录' : err ? '连接异常' : '等待登录',
-      live?.logged_in,
-      'services',
-      Monitor,
-    ],
+    ['微信桌面', live?.logged_in ? '已登录' : desktopState(live, err), live?.logged_in, 'services', Monitor],
     ['AI 模型', profile?.configured ? profile.model : '未配置', profile?.configured, 'models', Sparkles],
     [
       '自动接话',
       data?.active_rules > 1
-        ? data.active_rules + ' 个群监听中'
+        ? data.active_rules + ' 个群已启用'
         : ({ draft: '仅草稿', off: '已关闭', auto: '自动发送' } as any)[rule?.mode] || '待读取',
       rule?.mode === 'auto',
       'automation',
@@ -207,7 +206,7 @@ function Home({ live, data, onOpen, err }: HomeProps) {
   const steps = [
     {
       name: '登录微信',
-      hint: live?.logged_in ? '已登录' : '在微信桌面扫码',
+      hint: live?.logged_in ? '已登录' : outsideChat ? '在微信打开会话列表' : '在微信桌面扫码',
       done: live?.logged_in,
       href: desktopLink,
     },
@@ -232,7 +231,7 @@ function Home({ live, data, onOpen, err }: HomeProps) {
             {h ? '当前微信会话' : live?.logged_in ? '已连接微信' : '微信桌面'}
           </div>
           <h2>
-            {live?.active || (live?.logged_in ? '请选择会话' : '等待微信连接')}
+            {live?.active || (live?.logged_in ? '请选择会话' : outsideChat ? '暂未显示会话' : '等待微信连接')}
             {h && live?.group && (
               <span>
                 <Users size={14} />
@@ -240,16 +239,20 @@ function Home({ live, data, onOpen, err }: HomeProps) {
               </span>
             )}
           </h2>
-          <p>{h ? '当前窗口可见 ' + live?.messages.length + ' 条消息' : '登录后可在消息中心查看微信会话'}</p>
+          <p>
+            {h
+              ? '当前窗口可见 ' + live?.messages.length + ' 条消息'
+              : outsideChat
+                ? '前往群组目录，查看已发现的群和监听状态'
+                : '登录后可在消息中心查看微信会话'}
+          </p>
           <div className="start-actions">
             <a className="btn primary" href="#inbox">
               进入消息中心 <ArrowRight size={15} />
             </a>
-            {currentGroup && (
-              <a className="btn" href={'#groups' + target}>
-                群成员 <Users size={15} />
-              </a>
-            )}
+            <a className="btn" href={'#groups' + target}>
+              {currentGroup ? '群成员' : '群组目录'} <Users size={15} />
+            </a>
             <button
               className="link"
               aria-controls="guide"
@@ -275,7 +278,7 @@ function Home({ live, data, onOpen, err }: HomeProps) {
           ))}
         </div>
         <p>
-          确认模拟结果后，在「自动接话」选择对应群，切到「自动发送」并保存。已启用的群会继续按原规则接话。
+          在「群组与成员」查看自动发现的群。确认模拟结果后，在「自动接话」为目标群开启自动发送并保存。切换聊天后仍会按各群规则接话。
         </p>
       </section>
       <div className="metrics">
@@ -582,7 +585,7 @@ function App() {
             <span className="separator" />
             <span className={'connection' + (live?.logged_in ? '' : ' offline')}>
               <i className="dot" />
-              {live?.logged_in ? '微信在线' : err ? '连接异常' : '等待登录'}
+              {live?.logged_in ? '微信在线' : desktopState(live, err)}
             </span>
             <button
               className="iconbtn"

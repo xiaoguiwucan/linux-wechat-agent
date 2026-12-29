@@ -10,7 +10,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -26,7 +26,9 @@ const DB: &str = "memory/wechat_memory.sqlite";
 static ROSTER_LOCK: Mutex<()> = Mutex::new(());
 
 mod automatic;
-pub(crate) use automatic::{refresh, watch};
+mod discovery;
+pub(crate) use automatic::{available, refresh, refresh_locked, watch};
+pub(crate) use discovery::{due_rooms, ingest, refresh_secs};
 
 fn workspace() -> PathBuf {
     std::env::var_os("WORKSPACE_DATA")
@@ -59,6 +61,10 @@ struct Snapshot {
     member_count: usize,
     captured_at: String,
     complete: bool,
+    // Keep the last complete snapshot even if the count briefly drops
+    // then returns to the old value before we can inspect the new list.
+    #[serde(default)]
+    invalidated: bool,
     members: Vec<Label>,
 }
 #[derive(Deserialize, Serialize, Default)]
@@ -68,6 +74,40 @@ struct Snapshots {
     // available yet. Do not mark a previous roster current on a count change.
     #[serde(default)]
     known: BTreeMap<String, usize>,
+    // A trusted directory may list titles without counts. Keep older readers
+    // compatible: never invent a count or write a null into `known`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    uncounted: BTreeSet<String>,
+}
+
+impl Snapshots {
+    fn note_count(&mut self, chat: &str, count: usize) -> bool {
+        self.uncounted.remove(chat);
+        let previous = self.known.insert(chat.to_owned(), count);
+        if previous == Some(count) {
+            return false;
+        }
+        if let Some(old) = self.groups.iter_mut().find(|s| s.chat == chat) {
+            old.invalidated |= old.member_count != count || previous.is_some();
+        }
+        true
+    }
+
+    fn replace(&mut self, chat: &str, members: Vec<String>, count: usize, at: &str) {
+        self.note_count(chat, count);
+        self.groups.retain(|g| g.chat != chat);
+        self.groups.push(Snapshot {
+            chat: chat.into(),
+            member_count: count,
+            complete: members.len() == count,
+            invalidated: false,
+            captured_at: at.to_owned(),
+            members: members
+                .into_iter()
+                .map(|name| Label::Named { name })
+                .collect(),
+        });
+    }
 }
 
 fn read_snapshots(path: &Path) -> R<Snapshots> {
@@ -85,6 +125,7 @@ fn read_snapshots(path: &Path) -> R<Snapshots> {
         .known
         .iter()
         .any(|(chat, count)| !valid(chat) || !(1..=LIMIT).contains(count))
+        || snapshots.uncounted.iter().any(|name| !valid(name))
     {
         return Err(BROKEN.into());
     }
@@ -163,18 +204,7 @@ fn save_at(
         ));
     }
     let captured_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
-    all.known.insert(chat.into(), member_count);
-    all.groups.retain(|g| g.chat != chat);
-    all.groups.push(Snapshot {
-        chat: chat.into(),
-        member_count,
-        complete,
-        captured_at: captured_at.clone(),
-        members: members
-            .into_iter()
-            .map(|name| Label::Named { name })
-            .collect(),
-    });
+    all.replace(chat, members, member_count, &captured_at);
     persist(&path, &all)?;
     Ok(
         json!({"ok":true,"member_count":member_count,"loaded_count":loaded,
@@ -375,6 +405,7 @@ fn directory(root: &Path, dir: &Path, rules: &[Rule], live: &Value, id: Option<&
         .chain(snapshots.keys())
         .copied()
         .chain(saved.known.keys().map(String::as_str))
+        .chain(saved.uncounted.iter().map(String::as_str))
     {
         if !chats.private.contains(name) || snapshots.contains_key(name) {
             chats.groups.entry(name.to_owned()).or_default();
@@ -385,8 +416,10 @@ fn directory(root: &Path, dir: &Path, rules: &[Rule], live: &Value, id: Option<&
     for (name, ids) in &chats.groups {
         let current = name == active;
         let configured = modes.get(name.as_str());
-        let conflict =
-            ids.len() > 1 || ambiguous.contains(name.as_str()) || chats.private.contains(name);
+        let conflict = ids.len() > 1
+            || ambiguous.contains(name.as_str())
+            || chats.private.contains(name)
+            || crate::discovery::ambiguous(name);
         let snapshot = snapshots.get(name.as_str()).filter(|_| !conflict);
         // If multiple archives share a title keep the rule separate and do
         // not display any of their people on the title-only entry.
@@ -415,7 +448,10 @@ fn directory(root: &Path, dir: &Path, rules: &[Rule], live: &Value, id: Option<&
                 None
             };
             let complete = snapshot.is_some_and(|s| {
-                s.complete && Some(s.members.len()) == count && s.members.len() == s.member_count
+                s.complete
+                    && !s.invalidated
+                    && Some(s.members.len()) == count
+                    && s.members.len() == s.member_count
             });
             let mode = if is_local {
                 configured.copied().unwrap_or("off")
@@ -444,7 +480,7 @@ fn directory(root: &Path, dir: &Path, rules: &[Rule], live: &Value, id: Option<&
                 warnings.push(AMBIGUOUS);
             }
             let mut members = if let Some(s) = snapshot {
-                if count != Some(s.member_count) {
+                if count != Some(s.member_count) || s.invalidated {
                     warnings.push("微信群人数有变化，当前显示上次名单。");
                 }
                 s.members
@@ -481,6 +517,17 @@ fn directory(root: &Path, dir: &Path, rules: &[Rule], live: &Value, id: Option<&
     Ok(json!({"groups":groups,"warnings":warnings}))
 }
 
+fn attach_status(list: &mut Value, monitors: &Value) {
+    for group in list["groups"].as_array_mut().into_iter().flatten() {
+        if group["configured"] != true || group["mode"] == "off" || group["ambiguous"] == true {
+            continue;
+        }
+        if let Some(status) = monitors[text(group, "name")]["status"].as_str() {
+            group["watch_status"] = json!(status);
+        }
+    }
+}
+
 pub(crate) async fn view(s: &App, params: &Value) -> R<Value> {
     let id = params.get("id").and_then(Value::as_str).map(str::to_owned);
     if id
@@ -494,15 +541,24 @@ pub(crate) async fn view(s: &App, params: &Value) -> R<Value> {
         tokio::time::timeout(Duration::from_millis(1800), s.desktop.snapshot())
     );
     let rules = rules?;
+    let monitors = if id.is_none() {
+        Some(s.monitor.lock().await.groups(&rules))
+    } else {
+        None
+    };
     let live = live.ok().and_then(Result::ok).unwrap_or_default();
     tokio::task::spawn_blocking(move || {
-        directory(
+        let mut result = directory(
             &crate::runtime(),
             &workspace(),
             &rules,
             &live,
             id.as_deref(),
-        )
+        )?;
+        if let Some(monitors) = monitors {
+            attach_status(&mut result, &monitors);
+        }
+        Ok(result)
     })
     .await
     .map_err(|_| "目录加载中断")?
@@ -553,6 +609,26 @@ mod tests {
         assert!(!root.join(DB).exists());
         assert!(!root.join("workspace.sqlite3").exists());
         assert!(directory(root, root, &[], &live, Some("联系人")).is_err());
+    }
+
+    #[test]
+    fn show_only_watch_status_for_unambiguous_enabled_groups() {
+        let mut list = json!({"groups":[
+            {"configured":true,"name":"群一","mode":"auto","ambiguous":false},
+            {"configured":true,"name":"群二","mode":"draft","ambiguous":true},
+            {"configured":true,"name":"群三","mode":"off","ambiguous":false},
+            {"configured":false,"name":"群四","mode":"off","ambiguous":false}
+        ]});
+        attach_status(
+            &mut list,
+            &json!({
+                "群一":{"status":"等待消息","last_decision":{"body":"隐藏正文"}},
+                "群二":{"status":"跳过"},"群三":{"status":"跳过"},"群四":{"status":"跳过"}
+            }),
+        );
+        assert_eq!(list["groups"][0]["watch_status"], "等待消息");
+        assert!(!list.to_string().contains("隐藏正文"));
+        assert!(!list.to_string().contains("跳过"));
     }
 
     #[test]

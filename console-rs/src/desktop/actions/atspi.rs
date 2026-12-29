@@ -2,6 +2,7 @@
 //! This module runs only in a single-purpose CLI process in the GUI container.
 //! Dynamically load the installed desktop library so the server image has no
 //! extra system dependency. Only fixed introspection symbols are resolved.
+pub(super) mod catalog;
 use super::{member_name, single_name, Candidate, Kind, Query};
 use serde_json::Value;
 use std::{

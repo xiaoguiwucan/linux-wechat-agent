@@ -150,7 +150,7 @@ const err = (e: unknown) => (e instanceof Error ? e.message : '请求失败，�
 
 function checkGroup(live: Live | null) {
   if (!live) return '等待微信桌面连接'
-  if (!live.logged_in) return '请先登录微信'
+  if (!live.logged_in) return live.signed_out === false ? '在微信打开目标群以核对设置' : '请先登录微信'
   if (!live.group || !live.active) return '请先在微信中打开目标群'
   const matches = live.sessions.filter((s) => s.name === live.active)
   if (matches.length !== 1 || matches[0].duplicate || !matches[0].selected || !live.verified)
@@ -1381,7 +1381,7 @@ export function Automation({ live, overview, onChange, notify }: Props) {
   }
 
   const running = saved.mode !== 'off'
-  const status = running ? (same(saved, remote) && monitor?.status) || '等待核对当前群' : '接话已关闭'
+  const status = running ? (same(saved, remote) && monitor?.status) || '等待核对监听状态' : '接话已关闭'
   const page = persona || view === 'records' ? view : 'overview'
   const attention =
     error ||
@@ -1473,9 +1473,9 @@ export function Automation({ live, overview, onChange, notify }: Props) {
               </span>
             </summary>
             <div className="ad-list-pop">
-              <strong>管理群聊</strong>
+              <strong>分群监听状态</strong>
               <p>
-                请保留微信会话列表里的受管群。收到新消息后，工作台会切群核对。手动操作、草稿或弹窗可能暂停处理。
+                只监听已启用的群。切到其他聊天后，工作台仍会检查会话列表，发现新消息后切群核对。草稿、搜索或弹窗可能暂停操作。
               </p>
               <div className="au-roster">
                 {rules.map((r) => (
@@ -1511,7 +1511,11 @@ export function Automation({ live, overview, onChange, notify }: Props) {
               </span>
             ) : (
               <>
-                <small>{groupError || '当前微信 · ' + live?.active}</small>
+                <small>
+                  {running && !dirty && groupError && live?.logged_in && !live.group
+                    ? '添加新群时请在微信打开该群'
+                    : groupError || '当前微信 · ' + live?.active}
+                </small>
                 <button
                   className="btn"
                   type="button"
@@ -1888,7 +1892,8 @@ export function Automation({ live, overview, onChange, notify }: Props) {
           <strong>{activeModel?.name || activeModel?.model || '未配置'}</strong>
         </p>
         <ul>
-          <li>启用时请先在微信中打开目标群，确保群名唯一、输入框为空。已关闭的规则可以直接删除。</li>
+          <li>启用时请在微信中打开目标群，确保群名唯一、输入框为空。保存后无需一直停留在该群。</li>
+          <li>有新消息时优先处理接话，空闲时再复查群成员。群组目录中新发现的群不会自动开启接话。</li>
           <li>
             只处理能核对发言者的单行文字。
             {persona

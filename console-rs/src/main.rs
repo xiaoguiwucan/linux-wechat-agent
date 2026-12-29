@@ -5,6 +5,7 @@ mod burst;
 mod conversation;
 mod desktop;
 mod directory;
+mod discovery;
 mod guard;
 #[cfg(test)]
 mod http_tests;
@@ -66,7 +67,7 @@ async fn view(
     let params = json!(q);
     result(match page.as_str() {
         "health" => Ok(json!({"ok":true,"version":VERSION,"runtime":"rust"})),
-        "groups" => directory::view(&s, &params).await,
+        "groups" => directory::view(&s, &params).await.map(discovery::annotate),
         "live" => s.desktop.snapshot().await.map(workspace::annotated),
         "models" => s.models.list().await,
         "rule" => s.store.rule().await.map(|r| json!({"rule":r})),
@@ -354,6 +355,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         native_admin::start(state.clone());
         tokio::spawn(maintenance::scheduled(state.clone()));
         tokio::spawn(directory::watch(state.clone()));
+        tokio::spawn(discovery::watch(state.clone()));
         tokio::spawn(workspace::watcher(state.clone()));
     }
     axum::serve(listener, app(state, public.into())).await?;

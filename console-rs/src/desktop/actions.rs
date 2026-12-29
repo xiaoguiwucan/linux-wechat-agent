@@ -120,10 +120,16 @@ impl Query<'_> {
 }
 
 // A single-use, read-only helper running as the desktop user in the Selkies
-// container. Neither AT-SPI labels nor desktop content leave this process.
+// container. The catalog projection returns only existing group rows.
 pub(crate) fn popup_cli(raw: &str) -> Value {
     #[cfg(target_os = "linux")]
     {
+        if raw.len() <= 1024
+            && serde_json::from_str::<Value>(raw).is_ok_and(|q| q["kind"] == "catalog")
+        {
+            return atspi::catalog::catalog(raw)
+                .unwrap_or_else(|code| json!({"ok":false,"code":code}));
+        }
         match atspi::lookup(raw) {
             Ok(Some([x, y])) => json!({"ok":true,"x":x,"y":y,"count":1}),
             Ok(None) => json!({"ok":false,"code":"not_found"}),

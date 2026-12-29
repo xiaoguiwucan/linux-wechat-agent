@@ -1,9 +1,9 @@
 x-agent-image: &agent-image
-  image: ${WECHAT_AGENT_IMAGE:-linux-wechat-agent:0.11.1}
+  image: ${WECHAT_AGENT_IMAGE:-linux-wechat-agent:0.12.0}
   pull_policy: never
 
 x-workspace-image: &workspace-image
-  image: ${WECHAT_WORKSPACE_IMAGE:-linux-wechat-workspace:0.11.1}
+  image: ${WECHAT_WORKSPACE_IMAGE:-linux-wechat-workspace:0.12.0}
   pull_policy: ${WECHAT_WORKSPACE_PULL_POLICY:-build}
   build:
     context: .
@@ -145,6 +145,7 @@ services:
       - WORKSPACE_DATA=/data
       - CONSOLE_CONFIG=/runtime/agent-console/config.json
       - MODEL_ALLOWED_ORIGINS=${MODEL_ALLOWED_ORIGINS:-}
+      - WORKSPACE_ROSTER_REFRESH_SECS=${WORKSPACE_ROSTER_REFRESH_SECS:-1800}
       - PELORUS_BASE_URL=http://wechat-selkies:3000
       - PELORUS_USER=${CUSTOM_USER:-abc}
       - PELORUS_PASSWORD=${PASSWORD:?Set a nonempty web password in .env}

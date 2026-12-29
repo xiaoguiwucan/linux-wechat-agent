@@ -56,8 +56,8 @@ pub(super) struct Window {
     pid: Option<u64>,
     rect: Rect,
     scale: f64,
-    focused: bool,
-    popup: bool,
+    pub(super) focused: bool,
+    pub(super) popup: bool,
 }
 
 fn is_wechat(w: &Value) -> bool {
@@ -74,6 +74,9 @@ fn mapped(w: &Value) -> bool {
 }
 
 impl Window {
+    pub(super) fn process_id(&self) -> Option<u64> {
+        self.pid
+    }
     pub fn parse(desktop: &Value) -> Result<Self, String> {
         let windows = desktop["windows"]
             .as_array()
@@ -148,14 +151,21 @@ impl Window {
                 rect = rect.intersect(Rect::parse(&list["bounds"])?)?;
             }
         }
-        let middle = |origin: i64, start: i64, size: i64, limit: i64| {
-            let low = ((start - origin) as f64 * self.scale).ceil() as i64;
-            let high = (((start + size - origin) as f64 * self.scale).ceil() as i64).min(limit);
+        // The compositor's reported scale may be 1 even when Qt uses
+        // fractional logical coordinates (e.g. 2752 logical = 3440 pixels).
+        let sx = self.rect.w as f64 / root.w as f64;
+        let sy = self.rect.h as f64 / root.h as f64;
+        if !(0.25..=8.).contains(&sx) || (sx - sy).abs() > 0.015 {
+            return None;
+        }
+        let middle = |origin: i64, start: i64, size: i64, limit: i64, scale: f64| {
+            let low = ((start - origin) as f64 * scale).ceil() as i64;
+            let high = (((start + size - origin) as f64 * scale).ceil() as i64).min(limit);
             (high > low).then_some((low + high) / 2)
         };
         Some([
-            self.rect.x + middle(root.x, rect.x, rect.w, self.rect.w)?,
-            self.rect.y + middle(root.y, rect.y, rect.h, self.rect.h)?,
+            self.rect.x + middle(root.x, rect.x, rect.w, self.rect.w, sx)?,
+            self.rect.y + middle(root.y, rect.y, rect.h, self.rect.h, sy)?,
         ])
     }
 }
@@ -176,6 +186,43 @@ fn children(node: &Value) -> impl Iterator<Item = &Value> {
     node["children"].as_array().into_iter().flatten()
 }
 
+// Only the native left navigation bar can return an idle secondary
+// tab to Chats. Ignore embedded web pages, conversations and item content.
+fn navigation(tree: &Value) -> Option<&Value> {
+    let root = Rect::parse(&tree["bounds"])?;
+    let mut todo = vec![tree];
+    let mut found = None;
+    while let Some(n) = todo.pop() {
+        if !visible(n) {
+            continue;
+        }
+        match role(n) {
+            "tool bar" if matches!(name(n), "导航" | "Navigation") => {
+                let bar = Rect::parse(&n["bounds"])?;
+                if bar.x > root.x + root.w / 8 || bar.w > root.w / 4 || bar.h < root.h / 2 {
+                    continue;
+                }
+                for item in children(n) {
+                    if visible(item)
+                        && role(item) == "button"
+                        && matches!(name(item), "微信" | "WeChat" | "Chats")
+                        && item["states"]["enabled"] == true
+                    {
+                        let r = Rect::parse(&item["bounds"])?;
+                        if r.intersect(bar) != Some(r) || found.replace(item).is_some() {
+                            return None;
+                        }
+                    }
+                }
+            }
+            "frame" | "filler" | "panel" | "layered pane" | "root pane" | "section" => {
+                todo.extend(children(n))
+            }
+            _ => (),
+        }
+    }
+    found
+}
 fn label(node: &Value) -> bool {
     matches!(role(node), "label" | "static" | "static text" | "heading")
 }
@@ -554,6 +601,10 @@ fn messages(
 pub(super) struct Frame {
     pub window: Window,
     logged_in: bool,
+    signed_out: bool,
+    vacant: bool,
+    panel_open: bool,
+    pub(super) return_tab: Option<[i64; 2]>,
     searching: bool,
     active: String,
     members: Option<u32>,
@@ -614,7 +665,22 @@ impl Frame {
         });
         let editor_point = editor.and_then(|node| window.point(root, node, None));
         let editor_focused = editor.is_some_and(|n| n["states"]["focused"] == true);
+        let vacant = parts.editors.is_empty()
+            && parts.send.is_empty()
+            && parts.transcripts.is_empty()
+            && parts.groups.is_empty()
+            && parts.roster.is_empty();
+        let return_tab =
+            if !logged_in && vacant && !parts.login && !parts.searching && window.ready().is_ok() {
+                navigation(tree).and_then(|n| window.point(root, n, None))
+            } else {
+                None
+            };
         Ok(Self {
+            signed_out: parts.login,
+            vacant,
+            return_tab,
+            panel_open: !parts.roster.is_empty(),
             window,
             logged_in,
             searching: parts.searching,
@@ -630,9 +696,12 @@ impl Frame {
         })
     }
 
+    pub(super) fn switchable(&self) -> bool {
+        self.ready().is_ok() && ((self.verified && self.require_empty().is_ok()) || self.vacant)
+    }
     pub fn summary(&self) -> Value {
         json!({
-            "ok":true, "logged_in":self.logged_in, "focused":self.window.focused,
+            "ok":true, "panel_open":self.panel_open, "logged_in":self.logged_in,"signed_out":self.signed_out,"switchable":self.switchable(), "focused":self.window.focused,
             "window_id":self.window.id, "popup":self.window.popup, "searching":self.searching,
             "active":self.active, "group":self.members.is_some(), "members":self.members,
             "verified":self.verified, "editable":self.require_group(&self.active).is_ok()

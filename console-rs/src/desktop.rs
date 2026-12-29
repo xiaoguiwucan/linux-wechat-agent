@@ -2,6 +2,7 @@
 //! desktop write is replayed, even if the HTTP outcome is unknown.
 
 mod actions;
+mod catalog;
 mod roster;
 pub(crate) use actions::popup_cli;
 #[cfg(test)]
@@ -20,6 +21,7 @@ use tree::{Frame, Window};
 const MAX_RESPONSE: usize = 8 * 1024 * 1024;
 /// This error is returned only before any UI action, so an exact-name search
 /// may be attempted by an independent controller.
+pub(crate) const ROSTER_YIELDED: &str = "有新消息，暂停同步";
 pub const NOT_VISIBLE: &str = "未在可见会话中找到该名称";
 const UNCERTAIN: &str = "微信提交结果不明，请到原群核对，勿重复发送";
 
@@ -201,6 +203,12 @@ impl Desktop {
         observed: &Value,
         name: &str,
     ) -> Result<Value, String> {
+        self.navigate(observed, name, true).await
+    }
+    pub(crate) async fn restore_chat(&self, observed: &Value, name: &str) -> Result<Value, String> {
+        self.navigate(observed, name, false).await
+    }
+    async fn navigate(&self, observed: &Value, name: &str, group: bool) -> Result<Value, String> {
         validate_name(name)?;
         let source = observed["active"].as_str().ok_or("当前群不可用")?;
         let row = observed["sessions"]
@@ -210,8 +218,9 @@ impl Desktop {
         let _write = self.lock.write().await;
         let client = self.endpoint()?;
         let initial = client.frame(None).await?;
-        initial.require_group(source)?;
-        initial.require_empty()?;
+        if !initial.switchable() || observed["switchable"] != true {
+            return Err("当前会话无法安全切换".into());
+        }
         let target = initial.session(name)?;
         if target.selected
             || json!(target) != *row
@@ -228,7 +237,9 @@ impl Desktop {
             let current = client.frame(Some(pin)).await?;
             current.ready()?;
             if current.matches(name) {
-                current.require_group(name)?;
+                if group {
+                    current.require_group(name)?;
+                }
                 current.require_empty()?;
                 return Ok(current.summary());
             }

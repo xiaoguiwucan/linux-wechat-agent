@@ -10,6 +10,7 @@ pub(super) struct Page {
 }
 
 pub(super) struct Pane {
+    pub traffic: String,
     pub group: Option<R<Page>>,
     pub expand: Option<[i64; 2]>,
     pub scroll: Option<[i64; 2]>,
@@ -111,6 +112,9 @@ impl Endpoint {
         };
         let at = map_header(logical, pane.root, pane.screen)?;
         let now = self.member_pane(pin, chat).await?;
+        if pane.group.is_none() && pane.traffic != now.traffic {
+            return Err(super::ROSTER_YIELDED.into());
+        }
         if now.group.is_some() != pane.group.is_some()
             || now.query != pane.query
             || now.logical != pane.logical
@@ -142,6 +146,9 @@ impl Endpoint {
                 break;
             }
             let current = self.member_pane(pin, chat).await?;
+            if current.traffic != opened.traffic {
+                return Err(super::ROSTER_YIELDED.into());
+            }
             if current.count != count
                 || current.query != opened.query
                 || current.page()? != &previous
@@ -152,6 +159,9 @@ impl Endpoint {
                 break;
             };
             let check = self.member_pane(pin, chat).await?;
+            if check.traffic != opened.traffic {
+                return Err(super::ROSTER_YIELDED.into());
+            }
             if check.count != count
                 || check.query != current.query
                 || check.expand != current.expand
@@ -175,6 +185,9 @@ impl Endpoint {
             for _ in 0..4 {
                 sleep(Duration::from_millis(150)).await;
                 let new = self.member_pane(pin, chat).await?;
+                if new.traffic != opened.traffic {
+                    return Err(super::ROSTER_YIELDED.into());
+                }
                 if new.count != count || new.query != opened.query {
                     return Err("群组或人数已变化，停止同步".into());
                 }
@@ -222,7 +235,11 @@ impl Desktop {
         }
         ep.toggle_members(&pin, chat, &initial).await?;
         let opened = ep.await_pane(&pin, chat, true).await?;
-        let members = ep.collect_members(&pin, chat, &opened).await;
+        let members = if initial.traffic == opened.traffic {
+            ep.collect_members(&pin, chat, &opened).await
+        } else {
+            Err(super::ROSTER_YIELDED.into())
+        };
         // Always restore a pane we opened, including malformed/empty lists.
         // Never toggle on a different chat, new draft or focus change.
         ep.toggle_members(&pin, chat, &opened).await?;

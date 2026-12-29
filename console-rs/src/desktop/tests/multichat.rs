@@ -889,3 +889,204 @@ async fn bare_address_waits_for_body_then_advances_only_its_own_room() {
     assert_eq!(remaining(&scheduler, B), 1300);
     assert!(shared.lock().unwrap().actions.is_empty());
 }
+
+#[tokio::test]
+async fn single_rule_in_another_conversation_confirms_one_reply_without_replaying_unread_history() {
+    use crate::workspace;
+    let f = monitor_fixture().await;
+    let rule = rules()[0].clone();
+    let rules = std::slice::from_ref(&rule);
+    f.app.store.save_rules(rules).await.unwrap();
+    let old = "[1条] 甲: @小风 旧问题";
+    let body = "@小风\u{2005}值班吗";
+    display(&f.shared, screen(B, old, SECOND, &["早"]), None);
+    workspace::poll(&f.app).await.unwrap();
+    let frame = f.app.desktop.snapshot().await.unwrap();
+    assert!(!f.app.monitor.lock().await.reserved(&frame, rules));
+    assert!(f.shared.lock().unwrap().actions.is_empty());
+    let fresh = screen(B, &format!("[2条] 甲: {body}"), SECOND, &["早"]);
+    let seen = read(&fresh).summary();
+    assert!(f.app.monitor.lock().await.reserved(&seen, rules));
+    display(
+        &f.shared,
+        fresh,
+        Some(screen(A, &format!("甲: {body}"), SECOND, &["旧问题", body])),
+    );
+    for _ in 0..3 {
+        workspace::poll(&f.app).await.unwrap();
+    }
+    let decisions = f.app.store.decisions(A.into()).await.unwrap();
+    let items = decisions["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["message"], body);
+    assert_eq!(items[0]["lane"], "direct");
+    assert_eq!(items[0]["delivery"], "confirmed");
+    assert_eq!(f.requests.lock().unwrap().len(), 1);
+    assert_eq!(f.shared.lock().unwrap().actions.len(), 3);
+    f.server.abort();
+}
+
+#[tokio::test]
+async fn a_verified_private_chat_or_empty_session_page_can_be_a_source_but_not_a_target() {
+    let (driver, shared) = local().await;
+    let rules = &rules()[..1];
+    for empty in [false, true] {
+        let mut scheduler = Scheduler::default();
+        let source = |preview| {
+            let mut frame = screen(B, preview, SECOND, &["早"]);
+            let nodes = &mut frame["tree"]["children"];
+            nodes[0] = control("label", B, Value::Null);
+            if empty {
+                for index in [0, 1, 2, 4] {
+                    nodes[index]["states"]["showing"] = json!(false);
+                }
+                nodes[3]["children"][1]["states"]["selected"] = json!(false);
+            }
+            frame
+        };
+        display(&shared, source(FIRST), None);
+        assert!(scheduler.next(&driver, rules).await.unwrap().is_none());
+        display(
+            &shared,
+            source("[1条] 小禾: 新话题"),
+            Some(screen(A, "小禾: 新话题", SECOND, &["好的", "新话题"])),
+        );
+        let (r, frame) = scheduler.next(&driver, rules).await.unwrap().unwrap();
+        assert_eq!(r.chat, A);
+        assert_eq!(frame["active"], A);
+        assert_eq!(frame["group"], true);
+        assert!(scheduler.next(&driver, rules).await.unwrap().is_none());
+    }
+    assert_eq!(shared.lock().unwrap().actions.len(), 2);
+}
+
+#[tokio::test]
+async fn a_short_tab_change_and_manual_badge_clear_keep_the_verified_merge_window() {
+    let (driver, shared) = local().await;
+    let rules = [merging(A, 2000, 2)];
+    let mut scheduler = Scheduler::default();
+    let first = "@小风\u{2005}安排一下";
+    display(&shared, screen(B, FIRST, SECOND, &["早"]), None);
+    assert!(scheduler.next(&driver, &rules).await.unwrap().is_none());
+    display(
+        &shared,
+        screen(B, &format!("[1条] 甲: {first}"), SECOND, &["早"]),
+        None,
+    );
+    assert!(scheduler.next(&driver, &rules).await.unwrap().is_none());
+    assert_eq!(scheduler.info()[A]["pending"], true);
+    let mut transition = screen(B, FIRST, SECOND, &["早"]);
+    transition["tree"]["children"] = json!([]);
+    display(&shared, transition, None);
+    assert!(scheduler.next(&driver, &rules).await.unwrap().is_none());
+    let switched = screen(A, &format!("甲: {first}"), SECOND, &["好的", first]);
+    display(&shared, switched, None);
+    assert!(scheduler.next(&driver, &rules).await.unwrap().is_none());
+    assert_eq!(scheduler.queue()[0]["parts"], 1);
+    display(
+        &shared,
+        screen(A, "甲: 工作日轮换", SECOND, &["好的", first, "工作日轮换"]),
+        None,
+    );
+    let (r, _, turns) = scheduler.next_turn(&driver, &rules).await.unwrap().unwrap();
+    assert_eq!(r.chat, A);
+    assert_eq!(turns[0].newest["parts"], json!([first, "工作日轮换"]));
+    assert!(scheduler.next(&driver, &rules).await.unwrap().is_none());
+    assert!(shared.lock().unwrap().actions.is_empty());
+}
+
+#[tokio::test]
+async fn a_fresh_row_moved_above_the_old_sidebar_is_inspected_but_not_yesterdays_unread() {
+    let (driver, shared) = local().await;
+    let rules = &rules()[1..];
+    let recent = chrono::Local::now().format("%H:%M").to_string();
+    for time in ["昨天 09:18", recent.as_str()] {
+        let mut scheduler = Scheduler::default();
+        let mut old = screen(A, FIRST, SECOND, &["好的"]);
+        old["tree"]["children"][3]["children"][1]["states"]["showing"] = json!(false);
+        display(&shared, old, None);
+        assert!(scheduler.next(&driver, rules).await.unwrap().is_none());
+        let mut update = screen(A, FIRST, SECOND, &["好的"]);
+        let rows = update["tree"]["children"][3]["children"]
+            .as_array_mut()
+            .unwrap();
+        rows[1]["name"] = json!(format!("{B}\n[3条] 小叶: 新问题\n{time}"));
+        rows.swap(0, 1);
+        rows[0]["bounds"]["y"] = json!(80);
+        rows[1]["bounds"]["y"] = json!(140);
+        display(
+            &shared,
+            update,
+            Some(screen(B, FIRST, "小叶: 新问题", &["旧消息", "新问题"])),
+        );
+        assert_eq!(
+            scheduler.next(&driver, rules).await.unwrap().is_some(),
+            time == recent
+        );
+        assert!(scheduler.next(&driver, rules).await.unwrap().is_none());
+    }
+    assert_eq!(shared.lock().unwrap().actions.len(), 1);
+}
+
+#[tokio::test]
+async fn a_muted_group_needs_a_changed_named_preview_and_recent_clock_or_promotion() {
+    let (driver, shared) = local().await;
+    let rules = &rules()[1..];
+    let recent = chrono::Local::now().format("%H:%M").to_string();
+    for (time, promoted, preview, expected) in [
+        ("昨天 09:18", false, "小叶: 你好", false),
+        ("", false, "小叶: 你好", false),
+        (&recent, true, SECOND, false),
+        (&recent, true, "我: 你好", false),
+        (&recent, true, "你好", false),
+        (&recent, false, "小叶: 你好", true),
+        ("", true, "小叶: 你好", true),
+    ] {
+        let mut scheduler = Scheduler::default();
+        display(&shared, screen(A, FIRST, SECOND, &["好的"]), None);
+        assert!(scheduler.next(&driver, rules).await.unwrap().is_none());
+        let mut update = screen(A, FIRST, SECOND, &["好的"]);
+        let rows = update["tree"]["children"][3]["children"]
+            .as_array_mut()
+            .unwrap();
+        rows[1]["name"] = json!(format!("{B}\n{preview}\n{time}"));
+        if promoted {
+            rows.swap(0, 1);
+            rows[0]["bounds"]["y"] = json!(80);
+            rows[1]["bounds"]["y"] = json!(140);
+        }
+        display(
+            &shared,
+            update,
+            Some(screen(B, FIRST, "小叶: 你好", &["早", "你好"])),
+        );
+        assert_eq!(
+            scheduler.next(&driver, rules).await.unwrap().is_some(),
+            expected
+        );
+        assert!(scheduler.next(&driver, rules).await.unwrap().is_none());
+    }
+    assert_eq!(shared.lock().unwrap().actions.len(), 2);
+}
+
+#[tokio::test]
+async fn a_failed_target_inspection_does_not_discard_another_rooms_pending_turn() {
+    let (driver, shared) = local().await;
+    let rules = rules();
+    let mut scheduler = Scheduler::default();
+    display(&shared, screen(A, FIRST, SECOND, &["好的"]), None);
+    assert!(scheduler.next(&driver, &rules).await.unwrap().is_none());
+    let first = "小禾: 自然提问";
+    let second = "小叶: @小风\u{2005}优先提问";
+    let mut blocked = screen(B, first, second, &["早", "@小风\u{2005}优先提问"]);
+    blocked["tree"]["children"][1]["text"] = json!("用户草稿");
+    let source = screen(A, first, &format!("[1条] {second}"), &["好的", "自然提问"]);
+    display(&shared, source.clone(), Some(blocked));
+    assert!(scheduler.next(&driver, &rules).await.is_err());
+    assert_eq!(scheduler.info()[A]["pending"], true);
+    display(&shared, source, None);
+    let (r, _) = scheduler.next(&driver, &rules).await.unwrap().unwrap();
+    assert_eq!(r.chat, A);
+    assert!(scheduler.next(&driver, &rules).await.unwrap().is_none());
+    assert_eq!(shared.lock().unwrap().actions.len(), 1);
+}

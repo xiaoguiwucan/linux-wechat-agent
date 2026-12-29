@@ -837,3 +837,41 @@ async fn persona_silence_leaves_next_alias_eligible_and_uses_only_the_planned_re
         ]
     );
 }
+
+#[test]
+fn qt_fractional_scale_can_differ_from_the_compositor() {
+    let mut d = desktop();
+    d["windows"][0]["rect"] = json!([0, 0, 1500, 1000]);
+    let mut data = payload();
+    data["rect"] = geometry(0, 0, 1500, 1000);
+    let f = Frame::parse(Window::parse(&d).unwrap(), &data).unwrap();
+    assert_eq!(f.session("演练乙群").unwrap().point, Some([194, 212]));
+}
+#[tokio::test]
+async fn empty_contacts_can_return_to_chats_but_not_when_search_is_active() {
+    let (driver, shared) = local().await;
+    let mut data = payload();
+    let mut bar = control("tool bar", "导航", geometry(0, 0, 55, 800));
+    bar["children"] = json!([control("button", "微信", geometry(0, 80, 55, 40))]);
+    let mut field = control("text", "搜索", Value::Null);
+    field["states"]["focused"] = json!(true);
+    data["tree"]["children"] = json!([
+        bar,
+        control("list", "通讯录", geometry(55, 0, 260, 800)),
+        field
+    ]);
+    shared.lock().unwrap().tree = data.clone();
+    assert_ne!(driver.poll_snapshot().await.unwrap()["verified"], true);
+    assert!(shared.lock().unwrap().actions.is_empty());
+    data["tree"]["children"][2]["states"]["focused"] = json!(false);
+    {
+        let mut f = shared.lock().unwrap();
+        f.tree = data;
+        f.on_select = Some(payload());
+    }
+    assert_eq!(driver.poll_snapshot().await.unwrap()["verified"], true);
+    assert_eq!(
+        shared.lock().unwrap().actions,
+        vec![json!({"name":"click","arguments":{"at":[27,100]}})]
+    );
+}

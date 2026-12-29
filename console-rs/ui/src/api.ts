@@ -30,6 +30,7 @@ export type Session = {
 export type Message = { text: string; sender: string; kind: string; time: string; own: boolean | null }
 export type Live = {
   logged_in: boolean
+  signed_out?: boolean
   focused: boolean
   verified: boolean
   draft: boolean

@@ -54,6 +54,9 @@ pub async fn deliver(s: Arc<App>, input: Value, mode: &'static str) -> R<Value> 
     let name = text(&input, "chat");
     let body = text(&input, "text");
     guard::validate_delivery(name, body, id)?;
+    if crate::discovery::ambiguous(name) {
+        return Err("微信存在同名群，暂停投递".into());
+    }
     if input["confirmed"] != true {
         return Err("请先确认收件群和正文".into());
     }
@@ -234,11 +237,15 @@ pub struct Monitor {
     next_poll: Option<f64>,
     refreshed: Option<Instant>,
 
+    processing: bool,
     epoch: u64,
     pub status: String,
     pub checked: String,
 }
 impl Monitor {
+    pub(crate) fn reserved(&self, frame: &Value, rules: &[Rule]) -> bool {
+        self.processing || self.recheck.is_some() || self.scheduler.needs_poll(frame, rules)
+    }
     fn unchanged(&self, chat: &str, epoch: u64) -> bool {
         self.reset_at <= epoch && self.epochs.get(chat).copied().unwrap_or_default() <= epoch
     }
@@ -298,7 +305,9 @@ impl Monitor {
             if r.chat.is_empty() {
                 continue;
             }
-            let status = if r.mode == "off" {
+            let status = if crate::discovery::ambiguous(&r.chat) {
+                "同名群，暂停接话"
+            } else if r.mode == "off" {
                 "已关闭"
             } else {
                 scheduler[&r.chat]["status"]
@@ -398,13 +407,18 @@ pub async fn manage(s: &App, remove: Option<&str>) -> R<Value> {
 }
 
 pub(crate) async fn poll(s: &Arc<App>) -> R<()> {
+    let outcome = poll_once(s).await;
+    s.monitor.lock().await.processing = false;
+    outcome
+}
+async fn poll_once(s: &Arc<App>) -> R<()> {
     let epoch = s.monitor.lock().await.epoch;
     let rules: Vec<_> = s
         .store
         .rules()
         .await?
         .into_iter()
-        .filter(|r| r.mode != "off")
+        .filter(|r| r.mode != "off" && !crate::discovery::ambiguous(&r.chat))
         .collect();
     if rules.is_empty() {
         let mut m = s.monitor.lock().await;
@@ -414,8 +428,7 @@ pub(crate) async fn poll(s: &Arc<App>) -> R<()> {
         return Ok(());
     }
     let revisit = s.monitor.lock().await.recheck.as_ref().map(|q| q.0.clone());
-    let scheduled =
-        revisit.is_none() && (rules.len() > 1 || crate::burst::Options::enabled(&rules[0]));
+    let scheduled = revisit.is_none();
     let (rule, frame, mut turns) = if scheduled {
         let _write = s.write.lock().await;
         let mut scheduler = {
@@ -442,8 +455,10 @@ pub(crate) async fn poll(s: &Arc<App>) -> R<()> {
         let Some(target) = result? else {
             return Ok(());
         };
+        m.processing = true;
         target
     } else {
+        s.monitor.lock().await.processing = true;
         let rule = rules
             .iter()
             .find(|r| Some(&r.chat) == revisit.as_ref())
@@ -489,9 +504,7 @@ pub(crate) async fn poll(s: &Arc<App>) -> R<()> {
         m.preview_retries = 0;
         m.last_chat.clone_from(&rule.chat);
     }
-    if !scheduled && rules.len() == 1 {
-        m.scheduler = Default::default();
-    }
+
     if require(&frame, &rule.chat).is_err() || frame["editable"] != true || frame["draft"] == true {
         m.last = None;
         m.status = "请保持目标群打开，输入框为空".into();

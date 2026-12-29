@@ -5,8 +5,11 @@ import {
   ArrowUpRight,
   BadgeCheck,
   Check,
+  ChevronDown,
   ChevronRight,
   ContactRound,
+  Radar,
+  Radio,
   RefreshCw,
   Search,
   UsersRound,
@@ -40,7 +43,18 @@ type Member = {
   alias: string
   source: Exclude<Source, 'none'>
 }
-type Directory = { groups: Group[]; warnings: string[] }
+type Discovery = {
+  phase: string
+  source: string
+  count: number
+  checked_at: string
+  refresh_secs: number
+}
+type Directory = {
+  groups: (Group & { watch_status?: string })[]
+  warnings: string[]
+  discovery?: Discovery
+}
 type Profile = { group: Group; members: Member[]; warnings: string[] }
 type Selection = { id: string; missing?: boolean; pinned?: boolean }
 const source = { snapshot: '微信群资料', archive: '本地归档', observed: '近期发言记录', none: '暂无名单' }
@@ -50,6 +64,33 @@ const error = (e: unknown) => (e instanceof Error ? e.message : '读取失败，
 const chatParam = () => new URLSearchParams(location.hash.split('?')[1]).get('chat') || ''
 const key = (s: string) => s.trim().normalize('NFKC').toLocaleLowerCase()
 const nameOf = (m: Member) => m.name || m.group_nickname || m.remark || m.nickname || m.alias || '未提供昵称'
+const stamp = (s?: string | null) => (s && Number.isFinite(Date.parse(s)) ? timeLabel(s) : '')
+function cadence(seconds: number) {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '定期'
+  if (seconds % 3600 === 0) return '每 ' + seconds / 3600 + ' 小时'
+  if (seconds % 60 === 0) return '每 ' + seconds / 60 + ' 分钟'
+  return '每 ' + seconds + ' 秒'
+}
+
+function DiscoveryStatus({ state }: { state?: Discovery }) {
+  const checked = stamp(state?.checked_at)
+  return (
+    <details className="gd-index-foot">
+      <summary>
+        <Radar size={16} aria-hidden />
+        <span>
+          <strong>{state?.phase || '自动发现群聊'}</strong>
+          <small>{checked && state ? '上次核验 ' + checked + ' · ' + state.count + ' 个群' : '查看范围和复查周期'}</small>
+        </span>
+        <ChevronDown size={15} aria-hidden />
+      </summary>
+      <div>
+        <p>群聊来自{state?.source || '微信提供的目录'}。遗漏的群可在微信打开后补录。</p>
+        <p>即使人数没变，也会{cadence(state?.refresh_secs ?? 0)}复查名单。遇到接话，复查顺延到空闲时。</p>
+      </div>
+    </details>
+  )
+}
 function memberFields(m: Member) {
   const data: [string, string][] = [
     ['群昵称', m.group_nickname],
@@ -118,11 +159,9 @@ function Members({ profile, pin }: { profile: Profile; pin: () => void }) {
   const partial = !complete && !observed && group.member_count != null && group.member_count >= members.length
   const reading = group.auto_status === 'reading'
   const failed = group.auto_status === 'failed'
-  const waiting = group.active && !group.ambiguous && !failed && !reading
+  const waiting = !group.ambiguous && (group.active || group.auto_status === 'waiting')
   const count = partial ? members.length + ' / ' + group.member_count : members.length
-  const stamp =
-    group.captured_at && Number.isFinite(Date.parse(group.captured_at)) ? timeLabel(group.captured_at) : null
-  const tail = stamp ? ' · ' + stamp : ''
+  const captured = stamp(group.captured_at)
   return (
     <section className="gd-members" aria-labelledby="gd-members-heading">
       <div className="gd-members-head">
@@ -150,8 +189,7 @@ function Members({ profile, pin }: { profile: Profile; pin: () => void }) {
           <div className={'gd-source' + (complete ? '' : ' gd-partial')}>
             {complete ? <BadgeCheck size={15} /> : <AlertCircle size={15} />}
             <span>
-              {source[group.source]}
-              {tail} ·{' '}
+              {source[group.source]} ·{' '}
               {observed
                 ? '仅含发过消息的昵称，无法核对全员'
                 : failed
@@ -160,7 +198,8 @@ function Members({ profile, pin }: { profile: Profile; pin: () => void }) {
                     ? '名单已齐'
                     : '仅有部分名单'}
               {reading && ' · 正在自动同步'}
-              {group.active && group.auto_status === 'waiting' && ' · 等待自动同步'}
+              {group.auto_status === 'waiting' && ' · 等待自动同步'}
+              {captured && group.captured_at && <time dateTime={group.captured_at}> · 上次同步 {captured}</time>}
             </span>
           </div>
           {matches.length ? (
@@ -216,13 +255,13 @@ function Members({ profile, pin }: { profile: Profile; pin: () => void }) {
             <span>
               {reading
                 ? '名单将自动显示，请稍候。'
-                : !group.active
-                  ? '在微信打开这个群，工作台会自动识别并读取名单。'
-                  : !group.can_refresh
-                    ? '请先结束搜索、处理草稿或弹窗，让微信保持在当前群。'
-                    : failed
-                      ? '请保持微信停留在当前群，也可以手动重试。'
-                      : '请保持微信停留在当前群，名单会自动显示。'}
+                : group.active && !group.can_refresh
+                  ? '请先结束搜索、处理草稿或弹窗。'
+                  : failed
+                    ? '可以在微信打开这个群，手动重试同步。'
+                    : waiting
+                      ? '工作台会优先处理接话，空闲时自动核对名单。'
+                      : '在微信打开这个群，可以补充名单。'}
             </span>
           )}
         </div>
@@ -233,6 +272,7 @@ function Members({ profile, pin }: { profile: Profile; pin: () => void }) {
 
 function GroupDetail({
   group,
+  watchStatus,
   revision,
   pin,
   directoryError,
@@ -242,6 +282,7 @@ function GroupDetail({
   setBusy,
 }: {
   group: Group
+  watchStatus?: string
   revision: number
   pin: () => void
   directoryError: boolean
@@ -347,6 +388,12 @@ function GroupDetail({
               {g.member_count != null && <span>{g.member_count} 人</span>}
               {g.archived && <span>已归档</span>}
               <span>{mode(g)}</span>
+              {!directoryError && !g.ambiguous && g.configured && g.mode !== 'off' && watchStatus && (
+                <span className="gd-watch" role="status">
+                  <Radio size={14} aria-hidden />
+                  {watchStatus}
+                </span>
+              )}
             </p>
           </div>
         </div>
@@ -380,7 +427,7 @@ function GroupDetail({
           <p className="gd-hint">
             {g.active
               ? '请先结束搜索、处理草稿或弹窗，微信空闲后可重新同步。'
-              : '在微信打开这个群，工作台会自动检查名单。'}
+              : '工作台会在空闲时复查微信可访问的群。'}
           </p>
         )}
       {verified && !g.ambiguous && failed && !problem && (
@@ -449,7 +496,7 @@ function select(groups: Group[], requested: string, previous?: Selection): Selec
 }
 
 export function Groups() {
-  const [data, setData] = useState<Directory>()
+  const [data, setData] = useState<Directory & { monitors: Map<string, string> }>()
   const [selected, setSelected] = useState<Selection>({ id: '' })
   const [showList, setShowList] = useState(false)
   const [refresh, setRefresh] = useState(0)
@@ -494,8 +541,8 @@ export function Groups() {
     let checking = false
     let ticks = 0
     const paused = () => document.hidden || syncing.current || !!outer.current?.querySelector('dialog[open]')
-    // The server discovers the active group and reads members. Poll GET
-    // only; viewing this page must never click a WeChat control.
+    // Discovery runs on the server. Poll GET only; viewing this page must
+    // never click a WeChat control or start another scan.
     async function check(manual = false) {
       if (!keep || checking) return
       window.clearTimeout(timer)
@@ -506,16 +553,23 @@ export function Groups() {
         const res = await api<Directory>('/v1/groups')
         if (!keep || (!manual && paused())) return
         if (!Array.isArray(res.groups)) throw new Error('目录不完整，请重试。')
-        if (res.groups.some((g) => g.active && (g.auto_status === 'reading' || g.auto_status === 'waiting')))
+        if (res.groups.some((g) => g.auto_status === 'reading' || (g.active && g.auto_status === 'waiting')))
           delay = 2000
+        // A changing listener status does not invalidate a member snapshot.
+        const monitors = new Map<string, string>()
+        const entries = res.groups.map(({ watch_status, ...entry }) => {
+          if (watch_status) monitors.set(entry.id, watch_status)
+          return entry
+        })
         setData((last) => {
-          if (!last || manual) return res
+          if (!last || manual) return { ...res, groups: entries, monitors }
           // Reuse unchanged entries so polling doesn't blank the roster,
           // reset search fields, or repeatedly fetch an unchanged snapshot.
           const map = new Map(last.groups.map((g) => [g.id, g]))
           return {
             ...res,
-            groups: res.groups.map((g) => {
+            monitors,
+            groups: entries.map((g) => {
               const prev = map.get(g.id)
               return prev && JSON.stringify(prev) === JSON.stringify(g) ? prev : g
             }),
@@ -616,17 +670,18 @@ export function Groups() {
               {needle ? (
                 <button onClick={() => setQuery('')}>清空搜索</button>
               ) : (
-                !loading && <span>在微信打开一个群，工作台会自动识别。</span>
+                !loading && <span>正在等待微信提供群资料。也可以在微信打开一个群。</span>
               )}
             </div>
           )}
         </div>
-        <p className="gd-index-foot">自动识别微信当前群并同步成员。查看其他群的资料不会切换微信。</p>
+        <DiscoveryStatus state={data?.discovery} />
       </section>
       {current ? (
         <GroupDetail
           key={JSON.stringify([current.id, current.name])}
           group={current}
+          watchStatus={data?.monitors.get(current.id)}
           revision={revision}
           directoryError={!!problem}
           pin={() => setSelected({ id: current.id, pinned: true })}

@@ -60,6 +60,14 @@ const profiles = {
   many: Array.from({ length: 280 }, (_, i) => member('参观者 ' + (i + 1), 'archive')),
   long: [member('x'.repeat(240), 'archive', { remark: 'Y'.repeat(200) })],
 }
+const discovery = {
+  phase: '已核验群目录',
+  source: '微信通讯录',
+  checked_at: '2026-07-01T01:15:00Z',
+  count: 4,
+  refresh_secs: 1800,
+}
+const watches = { one: '正在监听当前群', two: '正在监听会话预览', dup1: '不应显示同名群状态' }
 async function main() {
   const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
   const channel =
@@ -76,6 +84,7 @@ async function main() {
     const ctx = await browser.newContext({ serviceWorkers: 'block', offline: true })
     let fail = false,
       failDetail = false,
+      outsideChat = false,
       delay = false,
       canRefresh = true,
       requests = 0
@@ -102,11 +111,12 @@ async function main() {
         return send({
           sessions: [],
           messages: [],
-          active: active.name,
-          members: 8,
-          logged_in: true,
-          group: true,
-          verified: true,
+          active: outsideChat ? '' : active.name,
+          members: outsideChat ? null : 8,
+          logged_in: !outsideChat,
+          signed_out: false,
+          group: !outsideChat,
+          verified: !outsideChat,
         })
       if (op === 'GET /v1/overview')
         return send({
@@ -118,7 +128,12 @@ async function main() {
         })
       if (op === 'GET /v1/groups') {
         const id = url.searchParams.get('id')
-        if (!id) return send({ groups, warnings: [] })
+        if (!id)
+          return send({
+            groups: groups.map((g) => ({ ...g, watch_status: watches[g.id] })),
+            discovery,
+            warnings: [],
+          })
         const group = groups.find((g) => g.id === id)
         if (!group) return deny()
         if (failDetail) return route.fulfill({ status: 503, json: { ok: false, error: '资料暂不可用' } })
@@ -173,6 +188,11 @@ async function main() {
     await page.getByPlaceholder('输入会话名或功能名称').fill('群员')
     await page.getByRole('dialog').getByRole('link', { name: '群组与成员' }).click()
     await find(names[0]).waitFor()
+    await find(watches.one).waitFor()
+    await view.getByText(/上次同步.*09:15/).waitFor()
+    const info = directory.locator('.gd-index-foot summary')
+    await info.getByText(discovery.phase).waitFor()
+    assert.match(await info.innerText(), /上次核验.*09:15.*4 个群/)
     assert.equal(await find('小禾').count(), 2)
     assert.equal(await roster.count(), 8)
     const link = view.getByRole('link', { name: '接话设置' })
@@ -190,6 +210,11 @@ async function main() {
       })
     }
     await shot('directory')
+    await info.click()
+    await directory.getByText(/群聊来自微信通讯录/).waitFor()
+    await directory.getByText(/即使人数没变.*每 30 分钟/).waitFor()
+    await shot('directory-open')
+    await info.click()
     await search.fill('小禾')
     assert.equal(await roster.count(), 2)
     await button('清空搜索成员或备注').click()
@@ -212,6 +237,7 @@ async function main() {
     assert.equal(requests, 2)
     await group('城市摄影社').click()
     await find('阿北').waitFor()
+    await find(watches.two).waitFor()
     assert.ok((await view.innerText()).includes('仅有部分名单'))
     assert.equal(await sync.count(), 0)
     for (const term of ['小北', '领队', 'photoabc']) {
@@ -223,10 +249,12 @@ async function main() {
     assert.equal(await search.inputValue(), '')
     assert.match(await view.innerText(), /仅含发过消息的昵称/)
     await group('讨论组').click()
+    assert.equal(await view.locator('.gd-watch').count(), 0)
     assert.equal(await link.count(), 0)
     assert.equal(await sync.count(), 0)
     await group('徒步小队').click()
     await find('尚未读取成员名单').waitFor()
+    assert.doesNotMatch(await view.locator('.gd-title').innerText(), /0 人|null|undefined/)
     delay = true
     await group('城市摄影社').click()
     await group(active.name).click()
@@ -269,6 +297,10 @@ async function main() {
       await checkWidth()
     }
     await button('切换群组').click()
+    await info.click()
+    await checkWidth()
+    await shot('directory-index-phone')
+    await info.click()
     await group('读书会').click()
     await find('小林').waitFor()
     canRefresh = true
@@ -369,10 +401,49 @@ async function main() {
     assert.equal(await view.locator('h2').innerText(), '城市摄影社')
     assert.equal(await search.inputValue(), '小北')
     assert.equal(await roster.count(), 1)
+    // Member replacement with no count change, including a listener-only
+    // update on an inactive room. Neither action should move the selection.
+    groups[1].member_count = 2
+    groups[1].complete = true
+    groups[1].source = 'snapshot'
+    groups[1].captured_at = '2026-07-01T01:30:00Z'
+    profiles.two = [member('小北甲'), member('小北乙')]
+    await resume()
+    await find('小北乙').waitFor()
+    watches.two = '已核对新消息'
+    discovery.checked_at = ''
+    discovery.phase = '等待微信空闲'
+    await resume()
+    await find('已核对新消息').waitFor()
+    await info.getByText(discovery.phase).waitFor()
+    assert.doesNotMatch(await info.innerText(), /Invalid Date|上次核验/)
+    groups[1].captured_at = '2026-07-01T02:00:00Z'
+    profiles.two = [member('小北甲'), member('小北丙')]
+    await resume()
+    await find('小北丙').waitFor()
+    await view.getByText(/上次同步.*10:00/).waitFor()
+    assert.equal(await find('小北乙').count(), 0)
+    assert.equal(await roster.count(), 2)
+    assert.equal(await search.inputValue(), '小北')
+    assert.equal(await view.locator('h2').innerText(), '城市摄影社')
+    // Groups can also be discovered before the member count is available.
+    groups.push({ ...other, name: '写作小队', id: 'new', source: 'none', auto_status: 'waiting' })
+    profiles.new = []
+    await filter.fill('写作')
+    await resume()
+    await group('写作小队').click()
+    await find('等待自动同步成员').waitFor()
+    assert.doesNotMatch(await view.innerText(), /0 人|null|undefined|停留在当前群/)
+    outsideChat = true
+    await page.goto(origin + '/#home')
+    await page.locator('.hero').getByText('暂未显示会话').waitFor()
+    await page.locator('.hero').getByRole('link', { name: '群组目录' }).click()
+    await group('写作小队').waitFor()
+    assert.doesNotMatch(await page.locator('.connection').innerText(), /等待登录/)
     assert.equal(requests, 2)
     assert.deepEqual(errors, [])
     console.log(
-      'PASS  群组自动发现、等待读取、部分 15/53 → 完整 53、手选与搜索保留、同名群保护、弹窗隔离、失败保留旧名单与重试、手机布局。',
+      'PASS  群组自动发现、监听状态、空闲复查、等人数换人、部分 15/53 → 完整 53、手选与搜索保留、同名群保护、弹窗隔离、失败保留旧名单与重试、手机布局。',
     )
   } finally {
     await browser.close()

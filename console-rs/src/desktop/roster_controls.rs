@@ -42,7 +42,18 @@ impl Frame {
             _ => None,
         };
         let w = self.window.rect;
+        let traffic = crate::store::hash(
+            &json!([
+                self.sessions
+                    .iter()
+                    .map(|s| (&s.name, &s.preview, s.unread))
+                    .collect::<Vec<_>>(),
+                crate::workspace::revision(&self.summary())
+            ])
+            .to_string(),
+        );
         Ok(Pane {
+            traffic,
             group,
             expand,
             scroll,
