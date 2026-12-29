@@ -30,11 +30,25 @@ const simple = helpers(
   'function usePolicy(',
   'validTrigger,selfNameError,checkGroup',
 )
+const rhythm = helpers(
+  'AutomationRhythm.tsx',
+  'export const sessionFields =',
+  'const tabs =',
+  'sessionFields,sessionSwitches',
+)
+const validation = helpers(
+  'AutomationRhythm.tsx',
+  'export const setting =',
+  'const spanLabel =',
+  'checkSession,windows',
+  rhythm,
+)
 const group = helpers(
   'AutomationPolicy.tsx',
   'const fields =',
   'export function GroupPolicy(',
   'overrides,overrideError',
+  { ...rhythm, ...validation },
 )
 const delivery = helpers('ReplyLab.tsx', 'const memberName =', 'const warning =', 'unique,uniqueMember')
 
@@ -134,6 +148,22 @@ test('group overrides retain false and zero, validate intervals and discard unkn
     }),
     '',
   )
+})
+
+test('session overrides keep switches, enforce wait bounds and respect conversation expiry', () => {
+  const input = { merge_enabled: false, natural_voice: false, pending_seconds: 0, help_min_interval_seconds: 0 }
+  assert.deepEqual({ ...group.overrides(input) }, input)
+  assert.equal(group.overrideError(input), '')
+  for (const [key, [, max, min, value]] of Object.entries(rhythm.sessionFields)) {
+    assert.ok(group.overrideError({ [key]: min - 1 }), key)
+    assert.ok(group.overrideError({ [key]: max + 1 }), key)
+    assert.equal(group.overrideError({ [key]: value }), '', key)
+  }
+  assert.ok(group.overrideError({ merge_wait_ms: 2300, merge_max_wait_ms: 2200 }))
+  assert.deepEqual({ ...validation.windows({ followup_seconds: 120, decay_reset_seconds: 60 }) }, {
+    same: 60, across: 60, pending: 60,
+  })
+  assert.deepEqual({ ...validation.windows({ followup_seconds: 0 }) }, { same: 0, across: 0, pending: 0 })
 })
 
 test('manual delivery rejects ambiguous chats, changed contacts and ambiguous blue mentions', () => {

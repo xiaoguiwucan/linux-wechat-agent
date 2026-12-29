@@ -2,17 +2,22 @@
 //! single visible-row inspection. Nothing here types, submits or searches.
 
 use crate::{
+    burst::{Batch, Options, Turn},
     desktop::{session_hint, Desktop, Hint},
     store::Rule,
     workspace::text,
 };
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    time::{Duration, Instant},
+};
 
 #[derive(Clone)]
 struct Pending {
     hint: Hint,
-    priority: bool,
+    batch: Batch,
+    members: Option<u64>,
     // A verified foreground message may have yielded its turn to another chat.
     // It remains eligible even though the unread badge is already gone.
     foreground: bool,
@@ -28,6 +33,8 @@ struct Chat {
     displayed: Option<Hint>,
     unread: u64,
     pending: Option<Pending>,
+    activity: VecDeque<Instant>,
+    ahead: VecDeque<(Hint, Instant)>,
 }
 
 #[derive(Clone, Default)]
@@ -37,6 +44,9 @@ pub(crate) struct Scheduler {
     active: String,
     transcript: Vec<String>,
     late: u8,
+    late_rows: usize,
+    cadence: Option<Duration>,
+    idle: u32,
     // Independent cursors prevent a noisy high-priority group from starving
     // normal groups, even when the sidebar reorders itself on each message.
     cursor: [usize; 2],
@@ -56,11 +66,11 @@ fn tail(frame: &Value) -> Option<&Value> {
     frame["messages"].as_array()?.last()
 }
 
-fn appended(old: &[String], new: &[String]) -> bool {
+fn appended(old: &[String], new: &[String]) -> usize {
     (1..=old.len().min(new.len()))
         .rev()
         .find(|&n| old[old.len() - n..] == new[..n])
-        .is_some_and(|overlap| overlap < new.len())
+        .map_or(0, |overlap| new.len() - overlap)
 }
 
 fn usable(frame: &Value) -> bool {
@@ -89,6 +99,26 @@ impl Scheduler {
         self.chats.remove(chat);
     }
 
+    pub(crate) fn delay(&self) -> Option<f64> {
+        let cadence = self.cadence?;
+        let now = Instant::now();
+        let deadline = self
+            .chats
+            .values()
+            .filter_map(|c| c.pending.as_ref().map(|p| p.batch.remaining(now)))
+            .min();
+        let delay = if self.late > 0 || self.chats.values().any(|c| !c.ahead.is_empty()) {
+            Duration::from_millis(180)
+        } else if let Some(d) = deadline {
+            d.min(cadence.min(Duration::from_millis(300)))
+                .max(Duration::from_millis(50))
+        } else if self.idle > 90 {
+            (cadence * 2).min(Duration::from_millis(1100))
+        } else {
+            cadence
+        };
+        Some(delay.as_secs_f64())
+    }
     pub(crate) fn info(&self) -> Value {
         Value::Object(
             self.chats
@@ -106,13 +136,25 @@ impl Scheduler {
         )
     }
 
-    /// Caller serializes this with workspace writes and passes only enabled
-    /// rules. Release the workspace lock before any planner or model request.
+    #[cfg(test)]
     pub(crate) async fn next(
         &mut self,
         desktop: &Desktop,
         rules: &[Rule],
     ) -> Result<Option<(Rule, Value)>, String> {
+        Ok(self
+            .next_turn(desktop, rules)
+            .await?
+            .map(|(r, v, _)| (r, v)))
+    }
+
+    /// Caller serializes this with workspace writes and passes only enabled
+    /// rules. Release the workspace lock before any planner or model request.
+    pub(crate) async fn next_turn(
+        &mut self,
+        desktop: &Desktop,
+        rules: &[Rule],
+    ) -> Result<Option<(Rule, Value, Vec<Turn>)>, String> {
         if rules.is_empty() {
             *self = Self::default();
             return Ok(None);
@@ -125,6 +167,16 @@ impl Scheduler {
             }
         };
         self.observe(&frame, rules);
+        self.idle = if self.chats.values().any(|c| c.pending.is_some()) {
+            0
+        } else {
+            self.idle.saturating_add(1)
+        };
+        self.cadence = rules
+            .iter()
+            .filter(|r| Options::enabled(r))
+            .map(|r| Options::from_rule(r).cadence())
+            .min();
         let Some(index) = self.choose(rules) else {
             return Ok(None);
         };
@@ -142,14 +194,32 @@ impl Scheduler {
                 }
             }
         };
-        if !self.confirm(&selected, &rule.chat) {
+        let Some(pending) = self.confirm(&selected, &rule.chat) else {
             return Ok(None);
-        }
-        Ok(Some((rule.clone(), selected)))
+        };
+        let turn = if Options::enabled(rule) {
+            let rows = selected["messages"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let now = Instant::now();
+            let rate = self.chats[&rule.chat]
+                .activity
+                .iter()
+                .filter(|at| now.saturating_duration_since(**at) < Duration::from_secs(60))
+                .count();
+            let Some(turn) = pending.batch.resolve(rows, rule, now, rate) else {
+                return Ok(None);
+            };
+            turn
+        } else {
+            Vec::new()
+        };
+        Ok(Some((rule.clone(), selected, turn)))
     }
 
     fn observe(&mut self, frame: &Value, rules: &[Rule]) {
-        if !usable(frame) {
+        if !usable(frame) || (rules.len() == 1 && frame["active"] != rules[0].chat) {
             *self = Self::default();
             for rule in rules {
                 self.chats.insert(
@@ -176,9 +246,15 @@ impl Scheduler {
         let active = text(frame, "active");
         let now = lines(frame);
         let same = active == self.active;
-        let new_tail = same && appended(&self.transcript, &now);
+        let added = if same {
+            appended(&self.transcript, &now)
+        } else {
+            0
+        };
+        let new_tail = added > 0;
         if !same || self.transcript != now {
             self.late = 0;
+            self.late_rows = 0;
         }
         let late = self.late > 0;
         self.late = self.late.saturating_sub(1);
@@ -227,6 +303,7 @@ impl Scheduler {
                 // First sight, return from off-screen, or a manual chat change.
                 slot.displayed = slot.previous.clone();
                 slot.pending = None;
+                slot.ahead.clear();
                 continue;
             }
             if foreground
@@ -235,7 +312,7 @@ impl Scheduler {
             {
                 if new_tail {
                     self.late = 2;
-                    slot.pending = None;
+                    self.late_rows = added;
                 } else if self.late == 0 {
                     slot.pending = None;
                 }
@@ -247,7 +324,7 @@ impl Scheduler {
                 // A click may clear the unread badge a frame before Qt has
                 // rebuilt the selected preview. The sender must still match.
                 if let Some(waiting) = &slot.pending {
-                    if !matches_tail(frame, &waiting.hint) {
+                    if self.late_rows == 0 && !matches_tail(frame, &waiting.hint) {
                         slot.pending = None;
                         slot.status = "预览与末条消息不一致，已跳过";
                         continue;
@@ -264,12 +341,25 @@ impl Scheduler {
                 slot.pending = None;
                 continue;
             }
-            if slot
-                .pending
-                .as_ref()
-                .is_some_and(|p| p.hint != hint || (!p.foreground && !foreground && !unread))
+            // Qt occasionally updates the preview first. Cache it briefly as
+            // corroboration only. A preview alone never starts a foreground
+            // turn; its exact text must subsequently appear as a new row.
+            slot.ahead
+                .retain(|(_, at)| at.elapsed() < Duration::from_secs(2));
+            if foreground
+                && Options::enabled(rule)
+                && !new_tail
+                && !late
+                && previous.as_ref().is_some_and(|p| p != &hint)
+                && !matches_tail(frame, &hint)
+                && !self.transcript.contains(&hint.body)
             {
-                slot.pending = None;
+                if slot.ahead.len() >= 12 {
+                    slot.ahead.pop_front();
+                }
+                slot.ahead.push_back((hint, Instant::now()));
+                slot.status = "等待聊天记录同步";
+                continue;
             }
             let incoming = if foreground {
                 // Scrolling back down the same conversation can also create
@@ -279,7 +369,9 @@ impl Scheduler {
                 if matched {
                     slot.displayed = Some(hint.clone());
                 }
-                (new_tail || late) && fresh && matched
+                (new_tail || (late && (self.late_rows > 0 || slot.pending.is_none())))
+                    && fresh
+                    && matched
             } else {
                 // An old, already unread row that only finishes rendering is
                 // not evidence of arrival. Nor is a badge/time change alone.
@@ -288,14 +380,84 @@ impl Scheduler {
                     && (previous.is_some() || slot.unread > old_unread)
             };
             if incoming {
-                slot.pending = Some(Pending {
-                    hint,
-                    priority,
+                let instant = Instant::now();
+                let rows = if foreground {
+                    frame["messages"]
+                        .as_array()
+                        .map(Vec::as_slice)
+                        .unwrap_or_default()
+                } else {
+                    &[]
+                };
+                let added = if foreground {
+                    added.max(self.late_rows).max(1)
+                } else {
+                    slot.unread.saturating_sub(old_unread).clamp(1, 12) as usize
+                };
+                let mut corroborated = vec![];
+                if foreground && added > 1 && !slot.ahead.is_empty() {
+                    corroborated.extend_from_slice(rows);
+                    let span = rows.len().saturating_sub(added);
+                    let mut next = span;
+                    for (preview, _) in &slot.ahead {
+                        let mut hits = (next..rows.len().saturating_sub(1)).filter(|&i| {
+                            rows[i]["kind"] == "text"
+                                && rows[i]["own"] != true
+                                && rows[i]["text"] == preview.body
+                        });
+                        if let Some(i) = hits.next().filter(|_| hits.next().is_none()) {
+                            if text(&rows[i], "sender").is_empty() {
+                                corroborated[i]["sender"] = json!(preview.sender);
+                            }
+                            next = i + 1;
+                        }
+                    }
+                }
+                slot.ahead.clear();
+                let rows = if corroborated.is_empty() {
+                    rows
+                } else {
+                    &corroborated
+                };
+                let mut pending = slot.pending.take().unwrap_or_else(|| Pending {
+                    hint: hint.clone(),
+                    batch: Batch::new(rule, instant),
                     foreground,
+                    members: None,
                 });
+                let n = pending
+                    .batch
+                    .observe(rule, &hint, priority, rows, added, instant);
+                pending.hint = hint;
+                pending.foreground |= foreground;
+                if foreground {
+                    let members = frame["members"].as_u64();
+                    if pending.members.is_some() && pending.members != members {
+                        continue;
+                    }
+                    pending.members = members;
+                    self.late_rows = 0;
+                }
+                slot.activity
+                    .retain(|t| instant.saturating_duration_since(*t) < Duration::from_secs(60));
+                slot.activity.extend(std::iter::repeat_n(instant, n));
+                slot.pending = Some(pending);
+            } else if !slot.ahead.is_empty() && foreground && !matches_tail(frame, &hint) {
+                slot.status = "等待聊天记录同步";
+                continue;
+            } else if slot
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.hint != hint || (!p.foreground && !foreground && !unread))
+            {
+                slot.pending = None;
             }
-            if slot.pending.is_some() {
-                slot.status = "等待核对新消息";
+            if let Some(p) = &slot.pending {
+                slot.status = if p.batch.remaining(Instant::now()).is_zero() {
+                    "等待核对新消息"
+                } else {
+                    "等待同一位群友说完"
+                };
             }
         }
     }
@@ -310,11 +472,12 @@ impl Scheduler {
             for step in 0..rules.len() {
                 let index = (*cursor + step) % rules.len();
                 let slot = self.chats.get(&rules[index].chat)?;
-                if slot
-                    .pending
-                    .as_ref()
-                    .is_some_and(|p| p.priority == priority)
-                {
+                if !slot.ahead.is_empty() {
+                    continue;
+                }
+                if slot.pending.as_ref().is_some_and(|p| {
+                    p.batch.priority() == priority && p.batch.remaining(Instant::now()).is_zero()
+                }) {
                     *cursor = index + 1;
                     self.last_priority = priority;
                     return Some(index);
@@ -325,18 +488,20 @@ impl Scheduler {
         None
     }
 
-    fn confirm(&mut self, frame: &Value, target: &str) -> bool {
+    fn confirm(&mut self, frame: &Value, target: &str) -> Option<Pending> {
         if !usable(frame)
             || text(frame, "active") != target
             || frame["window_id"].as_u64() != self.window
         {
             *self = Self::default();
-            return false;
+            return None;
         }
         let switched = self.active != target;
         if switched {
+            self.late_rows = 0;
             if let Some(old) = self.chats.get_mut(&self.active) {
                 old.active = false;
+                old.ahead.clear();
                 if old.pending.is_none() {
                     old.status = "正在监听会话预览";
                 }
@@ -344,17 +509,16 @@ impl Scheduler {
             self.active = target.to_owned();
             self.transcript = lines(frame);
         }
-        let Some(slot) = self.chats.get_mut(target) else {
-            return false;
-        };
+        let slot = self.chats.get_mut(target)?;
         slot.active = true;
-        let Some(pending) = slot.pending.take() else {
-            return false;
-        };
+        let pending = slot.pending.take()?;
         if matches_tail(frame, &pending.hint) {
-            slot.displayed = Some(pending.hint);
+            if pending.members.is_some() && pending.members != frame["members"].as_u64() {
+                return None;
+            }
+            slot.displayed = Some(pending.hint.clone());
             slot.status = "已核对新消息";
-            return true;
+            return Some(pending);
         }
         if switched
             && tail(frame).is_some_and(|m| {
@@ -366,9 +530,9 @@ impl Scheduler {
             self.late = 2;
             slot.pending = Some(pending);
             slot.status = "等待会话预览同步";
-            return false;
+            return None;
         }
         slot.status = "预览与末条消息不一致，已跳过";
-        false
+        None
     }
 }

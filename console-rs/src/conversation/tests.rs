@@ -189,7 +189,6 @@ fn no_passive_reply_after_interruption_expiry_or_a_different_sender() {
     let i = incoming("再详细点");
     for (field, value) in [
         ("sender", json!("其他人")),
-        ("age_seconds", json!(121)),
         ("age_seconds", json!(2)),
         ("text", json!("")),
         ("is_self_message", json!(true)),
@@ -198,6 +197,12 @@ fn no_passive_reply_after_interruption_expiry_or_a_different_sender() {
         changed["recent"][0][field] = value;
         assert_eq!(local(&cfg, &changed)["followup"], false);
     }
+    let mut changed = i.clone();
+    changed["recent"][0]["age_seconds"] = json!(135);
+    changed["recent"][1]["age_seconds"] = json!(121);
+    assert_eq!(local(&cfg, &changed)["followup"], false);
+    changed["recent"][1]["age_seconds"] = json!(120);
+    assert_eq!(local(&cfg, &changed)["followup"], true);
     let mut changed = i.clone();
     changed["recent"]
         .as_array_mut()
@@ -416,4 +421,23 @@ fn realistic_typing_stays_within_delay_bounds() {
     cfg["dynamic_delay"] = json!(false);
     assert_eq!(voice::delay(&cfg, 10, 0), 1.2);
     assert_eq!(voice::delay(&cfg, 10, 255), 4.8);
+}
+
+#[test]
+fn writer_treats_a_verified_group_nickname_as_an_address_not_a_third_party() {
+    let cfg = json!({"agent_name":"松果","owner_names":["松果 同学","松果"]});
+    for (message, body) in [
+        ("@松果 同学\u{2005}在吗", "在吗"),
+        ("＠松果 同学，帮看看这题", "帮看看这题"),
+        ("这道题 @松果 同学 怎么解", "这道题  怎么解"),
+    ] {
+        let input = json!({"text":message,"sender":"甲","self_mention":"松果 同学"});
+        let decision = local(&cfg, &input);
+        assert_eq!(decision["lane"], "direct");
+        let req = voice::writer_input(&cfg, &input, &decision, &[0; 16]);
+        let prompt: Value = serde_json::from_str(text(&req, "prompt")).unwrap();
+        assert_eq!(prompt["current"], body);
+        assert_eq!(prompt["direct"], true);
+        assert_eq!(input["text"], message);
+    }
 }

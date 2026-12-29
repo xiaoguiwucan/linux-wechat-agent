@@ -142,6 +142,11 @@ pub fn merged(title: &str, policy: &Value, config: &Value) -> R<Value> {
         "passive_min_interval_seconds":0,"passive_hourly_limit":0,"passive_streak_limit":12,
         "address_check":true,"topic_check":true,"time_decay":true,"dynamic_delay":true,
         "decay_strong_seconds":30,"decay_recent_seconds":120,"decay_weak_seconds":600,"decay_reset_seconds":1800,
+        "session_enabled":true,"session_seconds":150,"cross_topic":true,"pending_seconds":90,
+        "merge_enabled":true,"merge_wait_ms":1800,"merge_max_wait_ms":5000,"merge_max_messages":5,
+        "dynamic_cooldown":true,"help_confidence_pct":90,"help_min_interval_seconds":5,
+        "busy_messages_per_minute":8,"busy_cooldown_pct":180,
+        "natural_voice":true,"casual_max_chars":36,"technical_max_chars":180,"avoid_service_tone":true,
         "reply_length":"balanced","ask_back_pct":15,"emoji_pct":12,"humor_pct":30,"casual_pct":75,"continue_pct":20,
         "brief_pct":55,"familiarity":45,"typing_ms_per_char":90,"member_familiarity":{},"persona_text":"","persona_id":selected
     });

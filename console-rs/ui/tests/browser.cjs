@@ -33,6 +33,8 @@ async function browserTest() {
       serviceWorkers: 'block',
       offline: true,
     })
+    let decisionReads = 0
+    let latestDelivery = 'draft'
     const sends = [],
       generations = [],
       rules = [],
@@ -300,9 +302,68 @@ async function browserTest() {
         })
       }
       if (key === 'GET /v1/decisions') {
+        decisionReads++
+        if (url.searchParams.get('chat') === primary)
+          return json({ items: [{ chat: other, time: '2026-06-15T02:00:01Z', message: '外群原话' }] })
         if (url.searchParams.get('chat') !== other) return fail(route, 'Unexpected decision target')
         return json({
           items: [
+            {
+              chat: other,
+              time: '2026-06-15T02:10:32Z',
+              decision: 'reply',
+              lane: 'passive',
+              session_state: 'engaged',
+              session_reason: '同一人继续追问，沿用上一轮话题。',
+              session_expires_at: '2026-06-15T02:13:02Z',
+              sender: '小夏',
+              message: '还有第二张表',
+              parts: ['那能用宏吗？', '还有第二张表'],
+              merge_wait_ms: 1800,
+              topic: 'same',
+              addressee: 'assistant',
+              cooldown_kind: 'passive',
+              cooldown_remaining: 0,
+              cooldown_seconds: 0,
+              delivery: latestDelivery,
+              reason: '对方补充了处理范围，适合连同上个问题一起答。',
+            },
+            {
+              chat: other,
+              time: '2026-06-15T02:06:22Z',
+              decision: 'silent',
+              lane: 'active',
+              session_state: 'pending',
+              session_reason: '刚有人向全群求助，等待补充。',
+              sender: '小宁',
+              message: '有人会处理表格吗？',
+              help_request: true,
+              cooldown_kind: 'busy',
+              cooldown_remaining: 27,
+              cooldown_seconds: 108,
+              limited: true,
+              delivery: 'skipped',
+              reason: '群聊繁忙，延长主动回复间隔。',
+            },
+            {
+              chat: other,
+              time: '2026-06-15T02:03:15Z',
+              decision: 'reply',
+              lane: 'direct',
+              session_state: 'started',
+              cooldown_kind: 'direct',
+              delivery: 'confirmed',
+              reason: '明确提及当前账号。',
+            },
+            {
+              chat: other,
+              time: '2026-06-15T02:02:25Z',
+              decision: 'reply',
+              lane: 'active',
+              session_state: 'closed',
+              delivery: 'uncertain',
+              reason: '未核对回显。',
+            },
             {
               chat: other,
               decision: 'silent',
@@ -337,6 +398,16 @@ async function browserTest() {
           followup: true,
           ...(input.preview
             ? { preview_reply: '可以，用宏时先把表格另存一份。', send_delay_seconds: 1.8 }
+            : {}),
+          ...(input.parts
+            ? {
+                parts: input.parts,
+                merge_wait_ms: input.policy.merge_wait_ms || 1800,
+                session_state: 'engaged',
+                session_reason: '同一成员在会话内补充要求。',
+                cooldown_kind: 'passive',
+                cooldown_seconds: 0,
+              }
             : {}),
           reason: '接续同一位群成员的追问',
           hits: [],
@@ -407,6 +478,16 @@ async function browserTest() {
         return socket.close()
       })
     const page = await ctx.newPage()
+    // Optional local visual review. These screenshots contain only the
+    // synthetic records served above. Nothing is written on a normal run.
+    const shots = process.env.WECHAT_UI_PREVIEW_DIR
+    async function capture(name, locator) {
+      if (!shots) return
+      fs.mkdirSync(shots, { recursive: true })
+      await page.locator('.toast').first().waitFor({ state: 'hidden', timeout: 10000 })
+      await locator.evaluate((el) => el.scrollIntoView({ block: 'center' }))
+      await locator.screenshot({ path: path.join(shots, name + '.png'), animations: 'disabled' })
+    }
     page.setDefaultTimeout(4500)
     page.on('pageerror', (e) => errors.push(e.message))
     const button = (name) => page.getByRole('button', { name, exact: true })
@@ -838,6 +919,8 @@ async function browserTest() {
     assert.equal(await field('连续对话时长（秒）').inputValue(), '180')
     await button('恢复继承').click()
     assert.equal(await field('活跃度').inputValue(), '')
+    assert.equal(await field('会话保留时长（秒）').inputValue(), '')
+    assert.ok(await button('明确 @ 我').isDisabled())
     assert.equal(await field('语义判断').inputValue(), 'inherit')
     assert.ok(!(await field('连续对话').isChecked()))
     await button('取消编辑').click()
@@ -985,9 +1068,183 @@ async function browserTest() {
     assert.equal(await field('小林的熟悉程度').count(), 0)
     await button('取消编辑').click()
     console.log('PASS  本群人格、个别成员熟悉度、时间衰减、双重频控、模拟问答和判定历史。')
+    const panel = page.getByRole('region', { name: '本群会话' })
+    const pathView = panel.getByRole('group', { name: '本轮回复路径' })
+    await pathView.getByText('合并 2 条', { exact: true }).waitFor()
+    await pathView.getByText('等了 1.8 秒').waitFor()
+    assert.doesNotMatch(await panel.innerText(), /还有第二张表|外群记录/)
+    assert.match(await panel.innerText(), /10:10:32/)
+    await panel.getByText('查看原话 · 2 条').click()
+    await panel.getByText('还有第二张表').waitFor()
+    const rounds = panel.locator('.as-timeline button[aria-pressed]')
+    assert.equal(await rounds.count(), 5)
+    await rounds.nth(1).click()
+    await pathView.getByText('判定时还需等待 27 秒').waitFor()
+    assert.match(await pathView.innerText(), /群聊繁忙/)
+    assert.doesNotMatch(await panel.innerText(), /还有第二张表/)
+    await rounds.nth(2).click()
+    await pathView.getByText('免冷却').waitFor()
+    await pathView.getByText('已确认发送').waitFor()
+    await rounds.nth(3).click()
+    await pathView.getByText('需核对微信').waitFor()
+    await rounds.nth(4).click()
+    await pathView.getByText('未记录投递').waitFor()
+    await button('回到最新').click()
+    await pathView.getByText('已生成草稿').waitFor()
+    const viewportBeforeRhythm = page.viewportSize()
+    for (const [width, name] of [
+      [1456, 'session-desktop'],
+      [390, 'session-phone'],
+    ]) {
+      await page.setViewportSize({ width, height: 960 })
+      await capture(name, panel)
+    }
+    // Idle monitor polls don't fetch a second copy of all 60 decisions.
+    const changeDelivery = async (delivery) => {
+      latestDelivery = delivery
+      overview.monitor.last_decision = {
+        ...overview.monitor.last_decision,
+        chat: other,
+        time: '2026-06-15T02:10:32Z',
+        delivery,
+      }
+      await refresh()
+    }
+    await changeDelivery('pending')
+    await pathView.getByText('待确认', { exact: true }).waitFor()
+    const readsBeforeIdle = decisionReads
+    overview.monitor.status = '已完成新一轮桌面检查'
+    overview.monitor.checked = '2026-06-15T02:10:38Z'
+    await refresh()
+    await state.getByText(overview.monitor.status).waitFor()
+    await changeDelivery('draft')
+    await pathView.getByText('已生成草稿', { exact: true }).waitFor()
+    assert.equal(decisionReads, readsBeforeIdle + 1)
+    await page.getByText('本群判定记录', { exact: true }).click()
+    await Promise.all([
+      page.waitForResponse((response) => response.url().includes('/v1/decisions?')),
+      button('刷新会话记录').click(),
+    ])
+    assert.equal(decisionReads, readsBeforeIdle + 2)
+    await page.getByText('本群判定记录', { exact: true }).click()
+    await page.setViewportSize({ width: 1456, height: 2250 })
+    await button('调整节奏').click()
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'au-rhythm')
+    await field('会话保留时长（秒）').fill('4')
+    assert.ok(await save.isDisabled())
+    await field('会话保留时长（秒）').fill('240')
+    await field('未答问题补充时长（秒）').fill('0')
+    await field('同一人继续问我时允许换话题').uncheck()
+    await field('记住同一人的对话').uncheck()
+    await button('连发合并').click()
+    await field('等下一条消息（毫秒）').fill('2400')
+    await field('最长合并等待（毫秒）').fill('1900')
+    assert.ok(await save.isDisabled())
+    await field('最长合并等待（毫秒）').fill('6250')
+    await field('单轮最多合并滑块').press('ArrowRight')
+    assert.equal(await field('单轮最多合并（条）').inputValue(), '6')
+    await field('等对方说完再回复').uncheck()
+    assert.ok(await button('分条追问').isDisabled())
+    await field('等对方说完再回复').check()
+    await button('动态冷却').click()
+    await field('求助置信度下限（%）').fill('93')
+    await field('求助最短间隔（秒）').fill('2')
+    await field('繁忙门槛（条/分钟）').fill('11')
+    await field('繁忙时主动间隔（%）').fill('200')
+    await capture('rhythm', page.locator('.as-editor'))
+    await field('按求助和群活跃度调整间隔').uncheck()
+    await button('自然语气').click()
+    await field('闲聊回复上限（字）').fill('27')
+    await field('专业回答上限（字）').fill('320')
+    await field('少用客服套话').uncheck()
+    await field('按聊天内容调整表达').uncheck()
+    const editedRhythm = {
+      ...advancedPolicy,
+      session_enabled: false,
+      session_seconds: 240,
+      pending_seconds: 0,
+      cross_topic: false,
+      merge_enabled: true,
+      merge_wait_ms: 2400,
+      merge_max_wait_ms: 6250,
+      merge_max_messages: 6,
+      dynamic_cooldown: false,
+      help_confidence_pct: 93,
+      help_min_interval_seconds: 2,
+      busy_messages_per_minute: 11,
+      busy_cooldown_pct: 200,
+      natural_voice: false,
+      casual_max_chars: 27,
+      technical_max_chars: 320,
+      avoid_service_tone: false,
+    }
+    await save.click()
+    await details.getByText('已保存的对话节奏').click()
+    await details.getByText(/最长 6.25 秒/).waitFor()
+    assert.deepEqual(rules.at(-1).rule.policy, editedRhythm)
+    const beforeSamples = [sends.length, rules.length, simulations.length]
+    await button('模拟场景').click()
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'au-scenarios')
+    await field('模拟消息').fill('保留我的输入')
+    await button('群聊繁忙').click()
+    assert.equal(await field('近一分钟消息数').inputValue(), '13')
+    await button('公开求助').click()
+    await field('距同类回复（秒）').fill('-1')
+    assert.ok(await button('模拟判定').isDisabled())
+    await field('距同类回复（秒）').fill('8')
+    await field('近一分钟消息数').fill('1001')
+    assert.ok(await button('模拟判定').isDisabled())
+    await field('近一分钟消息数').fill('2')
+    assert.equal(simulations.length, beforeSamples[2])
+    await button('模拟判定').click()
+    await sampleResult.waitFor()
+    assert.equal(simulations.at(-1).recent_per_minute, 2)
+    assert.equal(simulations.at(-1).elapsed_seconds, 8)
+    await button('恢复原输入').click()
+    assert.equal(await field('模拟消息').inputValue(), '保留我的输入')
+    await button('换个话题').click()
+    assert.ok(await field('自定义上轮对话').isChecked())
+    await button('转问他人').click()
+    assert.match(await field('模拟消息').inputValue(), /@小陈/)
+    await button('分条追问').click()
+    assert.ok(await field('按行模拟连发').isChecked())
+    await field('模拟消息').fill('甲\n乙\n丙\n丁\n戊\n己\n庚')
+    assert.ok(await button('模拟判定').isDisabled())
+    await button('分条追问').click()
+    await button('模拟判定').click()
+    await sampleResult.getByText('合并 2 条').waitFor()
+    const merged = simulations.at(-1)
+    assert.equal(merged.text, merged.parts.at(-1))
+    assert.deepEqual(merged.parts, ['那能用宏吗？', '我想一次处理好几张表'])
+    assert.deepEqual(merged.policy, editedRhythm)
+    assert.deepEqual([sends.length, rules.length], beforeSamples.slice(0, 2))
+    await capture('scenario', page.locator('.au-sim'))
+    for (const width of [320, 360, 390, 768, 1024, 1180, 1456]) {
+      await page.setViewportSize({ width, height: 900 })
+      assert.ok(
+        await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+        'Session view overflow at ' + width,
+      )
+    }
+    await page.setViewportSize(viewportBeforeRhythm)
+    await button('本项恢复默认').click()
+    assert.equal(await field('闲聊回复上限（字）').inputValue(), '')
+    await button('取消编辑').click()
+    await page.reload()
+    await details.getByText('熟悉大家的记录员').waitFor()
+    await field('会话保留时长（秒）').waitFor()
+    assert.equal(await field('会话保留时长（秒）').inputValue(), '240')
+    assert.ok(!(await field('记住同一人的对话').isChecked()))
+    console.log('PASS  本群会话路径、投递核对、分条合并、动态冷却、自然语气、场景模拟和群配置持久化。')
     await button('管理 ' + primary).click()
     await state.getByText(new RegExp(primary)).waitFor()
     assert.equal(await field('活跃度').inputValue(), '')
+    assert.equal(await field('会话保留时长（秒）').inputValue(), '')
+    assert.ok(await button('明确 @ 我').isEnabled())
+    await button('明确 @ 我').click()
+    assert.ok((await field('模拟消息').inputValue()).startsWith('@' + nickname))
+    await button('恢复原输入').click()
+    assert.doesNotMatch(await panel.innerText(), /外群原话|沿用上一轮/)
     assert.equal(await selfName.inputValue(), nickname)
     await field('评分门槛').fill('25')
     assert.ok(await save.isDisabled())

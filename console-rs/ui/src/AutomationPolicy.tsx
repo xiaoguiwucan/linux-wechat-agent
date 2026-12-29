@@ -11,10 +11,12 @@ import {
   Plus,
 } from 'lucide-react'
 import { api } from './api'
+import { SessionEditor, checkSession, sessionSwitches, sessionFields } from './AutomationRhythm'
 
 export const activity = { quiet: '安静', normal: '正常', active: '活跃', wild: '发疯' }
 
 const fields = {
+  ...sessionFields,
   threshold: ['评分门槛', 100],
   semantic_low: ['语义判断下限', 100],
   semantic_high: ['语义判断上限', 100],
@@ -76,7 +78,14 @@ const styleKeys = [
   'brief_pct',
   'familiarity',
 ] as const
-const switches = ['semantic', 'address_check', 'topic_check', 'time_decay', 'dynamic_delay'] as const
+const switches = [
+  ...sessionSwitches,
+  'semantic',
+  'address_check',
+  'topic_check',
+  'time_decay',
+  'dynamic_delay',
+] as const
 export const lengths = { short: '简短', balanced: '适中', detailed: '详细' }
 type NumericKey = keyof typeof fields
 type Toggle = (typeof switches)[number]
@@ -114,6 +123,8 @@ export function overrides(input?: Overrides): Overrides {
 }
 
 export function overrideError(p: Overrides = {}) {
+  const issue = checkSession(p)
+  if (issue) return issue
   for (const key of Object.keys(fields) as NumericKey[]) {
     const value = p[key]
     if (value === undefined) continue
@@ -292,6 +303,7 @@ export function GroupPolicy({
         </div>
         <small>例如，群友转向老张提问时不插话，换了话题则重新判断。明确 @ 其他人仍会跳过。</small>
       </div>
+      <SessionEditor value={value} put={put} />
       <details className="au-advanced">
         <summary>
           <Timer size={16} />

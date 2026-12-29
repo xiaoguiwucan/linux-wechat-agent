@@ -1,4 +1,5 @@
 //! Native group policy and dispatch. No desktop effects occur in this module.
+mod pacing;
 use crate::{conversation, scope, workspace::text, App};
 use serde_json::{json, Value};
 type R<T> = Result<T, String>;
@@ -89,57 +90,92 @@ fn history_for(chat: &str, recent: &Value) -> Vec<Value> {
         .filter_map(|item|{
             let age=now-chrono::DateTime::parse_from_rfc3339(text(item,"time")).ok()?.timestamp();
             if !(0..=86400).contains(&age){return None;}
-            Some(json!({"text":text(item,"text").chars().take(1000).collect::<String>(),
-                "sender":text(item,"sender"),"is_self_message":item["kind"]=="sent","age_seconds":age}))
+            let mut row=json!({"text":text(item,"text").chars().take(1000).collect::<String>(),
+                "sender":text(item,"sender"),"is_self_message":item["kind"]=="sent","age_seconds":age});
+            inherit_turn(&mut row,item);
+            Some(row)
         }).collect();
     history.reverse();
     history
 }
 
-// Only the newest inbound line is archived on each poll. A visible line
-// between our reply and that message must interrupt the follow-up exception.
+fn inherit_turn(row: &mut Value, src: &Value) {
+    for key in [
+        "lane",
+        "decision",
+        "addressee",
+        "topic",
+        "limited",
+        "session_state",
+        "help_request",
+    ] {
+        if let Some(v) = src
+            .get(key)
+            .filter(|v| v.is_boolean() || v.as_str().is_some_and(|s| s.len() <= 24))
+        {
+            row[key] = v.clone();
+        }
+    }
+}
+
+// Verify the real screen tail, including the original parts of a merged turn.
+// A known unanswered inbound is eligible for a supplement, never for an
+// automatic passive budget. The dialogue module verifies sender and subject.
+fn matches_inbound(saved: &Value, visible: &[Value]) -> bool {
+    if saved["kind"] != "received" || visible.is_empty() {
+        return false;
+    }
+    let matches = |item: &Value, body: &str| {
+        !body.is_empty()
+            && item["kind"] == "text"
+            && item["own"] != true
+            && item["text"] == body
+            && (text(item, "sender").is_empty() || item["sender"] == saved["sender"])
+    };
+    if let Some(parts) = saved["parts"].as_array().filter(|p| p.len() > 1) {
+        visible.len() >= parts.len()
+            && visible
+                .iter()
+                .rev()
+                .zip(parts.iter().rev())
+                .all(|(v, p)| matches(v, p.as_str().unwrap_or("")))
+    } else {
+        matches(visible.last().unwrap(), text(saved, "text"))
+    }
+}
+
 fn live_policy(rule: &crate::store::Rule, recent: &Value, transcript: &[Value]) -> Value {
     let mut policy = rule.policy.clone();
     if policy["followup_seconds"].as_u64().unwrap_or(0) == 0 {
         return policy;
     }
-    // Compare the original sent body, not the truncated model context. Records
-    // are newest first and "sent" is only inserted after a confirmed delivery.
     let mut turns = recent["items"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|row| row["chat"] == rule.chat && matches!(text(row, "kind"), "sent" | "received"));
-    let latest = turns.next();
-    // Qt often labels only the latest row. A repeated copy of our answer
-    // must not hide an intervening message from another group member.
-    let same_question = match transcript {
-        [.., question, _, _] => turns.next().is_some_and(|r| {
-            r["kind"] == "received"
-                && question["kind"] == "text"
-                && question["own"] != true
-                && question["text"] == r["text"]
-                && (text(question, "sender").is_empty() || question["sender"] == r["sender"])
-        }),
-        _ => true,
+        .filter(|r| r["chat"] == rule.chat && matches!(text(r, "kind"), "sent" | "received"));
+    let adjacent = match (turns.next(), transcript.split_last()) {
+        (Some(last), Some((current, prior))) if last["kind"] == "received" => {
+            policy["session_enabled"] != false
+                && policy["pending_seconds"] != 0
+                && !text(current, "sender").is_empty()
+                && current["sender"] == last["sender"]
+                && matches_inbound(last, prior)
+        }
+        (Some(sent), Some((_, [earlier @ .., prev]))) => {
+            let sender = text(prev, "sender");
+            sent["kind"] == "sent"
+                && prev["kind"] == "text"
+                && !text(sent, "text").is_empty()
+                && prev["text"] == sent["text"]
+                && (prev["own"].is_null() || prev["own"] == true)
+                && (matches!(sender, "" | "我" | "自己" | "Me" | "You")
+                    || sender.eq_ignore_ascii_case(&rule.self_name))
+                && (earlier.is_empty() || turns.next().is_some_and(|q| matches_inbound(q, earlier)))
+        }
+        _ => false,
     };
-    let adjacent = same_question
-        && match (latest, transcript) {
-            (Some(sent), [.., previous, _]) => {
-                let sender = text(previous, "sender");
-                sent["kind"] == "sent"
-                    && previous["kind"] == "text"
-                    && !text(sent, "text").is_empty()
-                    && previous["text"] == sent["text"]
-                    && (previous["own"].is_null() || previous["own"] == true)
-                    && (matches!(sender, "" | "我" | "自己" | "Me" | "You")
-                        || sender.eq_ignore_ascii_case(&rule.self_name))
-            }
-            _ => false,
-        };
     if !adjacent {
-        // Apply to both the frequency probe and generation, without changing
-        // the stored configuration used to recheck delivery.
         policy["followup_seconds"] = json!(0);
     }
     policy
@@ -167,15 +203,13 @@ pub async fn plan(
     };
     let policy = live_policy(rule, recent, transcript);
     let mut history = history_for(chat, recent);
-    // Do not let the semantic model reconnect a visibly interrupted turn.
-    if policy["followup_seconds"] != rule.policy["followup_seconds"]
-        && history
-            .last()
-            .is_some_and(|last| last["is_self_message"] == true)
-    {
+    let interrupted =
+        !history.is_empty() && policy["followup_seconds"] != rule.policy["followup_seconds"];
+    if interrupted {
         history.clear();
     }
-    let input = json!({"chat":chat,"text":body,"sender":sender,"recent":history,"self_mention":binding,"policy":policy});
+    let input = json!({"chat":chat,"text":body,"sender":sender,"recent":history,"self_mention":binding,
+        "policy":policy,"interrupted":interrupted,"parts":newest["parts"],"merge_wait_ms":newest["merge_wait_ms"]});
     let mut scoped = cfg.clone();
     scope::enrich(&mut scoped, &config(s)?, chat, sender, binding, body)?;
     if policy.get("followup_seconds").is_some() {
@@ -186,27 +220,30 @@ pub async fn plan(
         output["decision"] = json!("silent");
         output["reason"] = json!("仅允许复核明确提及本人的消息");
     }
+    let lane_counts = if output["lane"] == "passive" {
+        counts.passive
+    } else {
+        counts.active
+    };
+    let added = if recheck {
+        0
+    } else {
+        newest["parts"]
+            .as_array()
+            .map_or(1, |parts| parts.len().max(1)) as i64
+    };
+    let traffic = (counts.recent_per_minute + added)
+        .max(newest["recent_per_minute"].as_i64().unwrap_or_default());
+    pacing::apply(&scoped, &input, &mut output, lane_counts, traffic);
     if output["decision"] == "reply" {
-        let lane = text(&output, "lane");
-        let counts = if lane == "passive" {
-            counts.passive
-        } else {
-            counts.active
-        };
-        if let Some(reason) = restricted_lane(&cfg, lane, counts) {
-            output["decision"] = json!("silent");
-            output["reason"] = json!(reason);
-            output["limited"] = json!(true);
-        } else {
-            match conversation::generate(&s.models, &scoped, &input, &output).await {
-                Ok(v) => {
-                    output["reply"] = v["reply"].clone();
-                    output["send_delay_seconds"] = v["send_delay_seconds"].clone();
-                }
-                Err(reason) => {
-                    output["decision"] = json!("silent");
-                    output["reason"] = json!(format!("生成失败，已停止投递。{reason}"));
-                }
+        match conversation::generate(&s.models, &scoped, &input, &output).await {
+            Ok(v) => {
+                output["reply"] = v["reply"].clone();
+                output["send_delay_seconds"] = v["send_delay_seconds"].clone();
+            }
+            Err(reason) => {
+                output["decision"] = json!("silent");
+                output["reason"] = json!(format!("生成失败，已停止投递。{reason}"));
             }
         }
     }
@@ -283,14 +320,36 @@ pub async fn simulate(s: &App, v: &Value) -> R<Value> {
         recent = history_for(chat, &rows);
     } else if let Some(lines) = v["recent"].as_array() {
         for line in lines.iter().rev().take(6).rev() {
-            recent.push(json!({"sender":text(line,"sender"),"text":text(line,"text").chars().take(500).collect::<String>(),"age_seconds":line["age_seconds"].as_u64().unwrap_or(0).min(86400),"is_self_message":line["is_self_message"]==true}));
+            let mut row = json!({"sender":text(line,"sender"),"text":text(line,"text").chars().take(500).collect::<String>(),"age_seconds":line["age_seconds"].as_u64().unwrap_or(0).min(86400),"is_self_message":line["is_self_message"]==true});
+            inherit_turn(&mut row, line);
+            recent.push(row);
         }
     }
     let mut cfg = merged(s, chat, policy).await?;
-    scope::enrich(&mut cfg, &config(s)?, chat, sender, binding, body)?;
+    let parts = simulated_parts(&cfg, v, body)?;
+    let combined = parts.join(" ");
+    scope::enrich(&mut cfg, &config(s)?, chat, sender, binding, &combined)?;
     let preview = v["preview"] == true;
-    let mut input = json!({"chat":chat,"sender":sender,"text":body,"recent":recent,"self_mention":binding,"evaluate_only":v["semantic"]!=true,"classify_only":!preview});
-    let judged = conversation::classify(&s.models, &cfg, &input).await;
+    let expected_wait = if cfg["merge_enabled"] == true
+        && parts.len() < cfg["merge_max_messages"].as_u64().unwrap_or(5) as usize
+    {
+        cfg["merge_wait_ms"].as_u64().unwrap_or(1800)
+    } else {
+        0
+    };
+    let number = |key: &str, default: i64, cap: i64| match v.get(key) {
+        Some(x) => x
+            .as_i64()
+            .filter(|n| (0..=cap).contains(n))
+            .ok_or("模拟间隔或群消息数量无效"),
+        None => Ok(default),
+    };
+    let elapsed = number("elapsed_seconds", 86400, 86400)?;
+    let traffic = number("recent_per_minute", parts.len() as i64, 1000)?.max(parts.len() as i64);
+    let mut input = json!({"chat":chat,"sender":sender,"text":combined,"parts":parts,"merge_wait_ms":expected_wait,
+        "recent":recent,"self_mention":binding,"evaluate_only":v["semantic"]!=true,"classify_only":!preview});
+    let mut judged = conversation::classify(&s.models, &cfg, &input).await;
+    pacing::apply(&cfg, &input, &mut judged, (elapsed, 0, 0), traffic);
     input["evaluate_only"] = json!(false);
     let mut result = decision(&judged, chat);
     if preview && judged["decision"] == "reply" {
@@ -301,10 +360,68 @@ pub async fn simulate(s: &App, v: &Value) -> R<Value> {
     Ok(result)
 }
 
+fn simulated_parts(cfg: &Value, v: &Value, body: &str) -> R<Vec<String>> {
+    let max = if cfg["merge_enabled"] == true {
+        cfg["merge_max_messages"].as_u64().unwrap_or(5) as usize
+    } else {
+        1
+    };
+    let parts: Vec<_> = match v.get("parts") {
+        Some(p) => p
+            .as_array()
+            .filter(|arr| !arr.is_empty() && arr.len() <= max)
+            .ok_or("请核对本群的合并条数上限")?
+            .iter()
+            .map(|line| line.as_str().unwrap_or("").trim().to_owned())
+            .collect(),
+        None => vec![body.to_owned()],
+    };
+    if parts.iter().any(|s| {
+        s.is_empty() || s.chars().any(char::is_control) || s.contains(['\u{2028}', '\u{2029}'])
+    }) || parts.join(" ").chars().count() > 2000
+    {
+        return Err("每条模拟消息须为非空单行文字，合计不超过 2000 字".into());
+    }
+    Ok(parts)
+}
+
 pub fn decision(v: &Value, chat: &str) -> Value {
-    json!({"time":chrono::Utc::now().to_rfc3339(),"chat":chat,"score":v["score"],
-        "threshold":v["threshold"],"mode_label":v["mode_label"],"decision":v["decision"],
-        "lane":v["lane"],"limited":v["limited"],"context_stage":v["context_stage"],"context_age":v["context_age"],"topic":v["topic"],"addressee":v["addressee"],"source":v["source"],"confidence":v["confidence"],"followup":v["followup"],"reason":v["reason"],"hits":v["hits"],"self_mention":v["self_mention"]==true})
+    let mut out = json!({"time":chrono::Utc::now().to_rfc3339(),"chat":chat,"self_mention":v["self_mention"]==true});
+    for key in [
+        "score",
+        "threshold",
+        "mode_label",
+        "decision",
+        "lane",
+        "limited",
+        "context_stage",
+        "context_age",
+        "topic",
+        "addressee",
+        "source",
+        "confidence",
+        "followup",
+        "reason",
+        "hits",
+        "sender",
+        "message",
+        "parts",
+        "merge_wait_ms",
+        "session_state",
+        "session_reason",
+        "help_request",
+        "cooldown_kind",
+        "cooldown_seconds",
+        "cooldown_remaining",
+        "recent_per_minute",
+        "session_expires_at",
+        "session_ttl",
+    ] {
+        if let Some(value) = v.get(key) {
+            out[key] = value.clone();
+        }
+    }
+    out
 }
 #[cfg(test)]
 mod tests {
@@ -443,5 +560,58 @@ mod tests {
             &json!({"allowed":true,"agent_enabled":true,"paused":false,"sender_enabled":true})
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    #[test]
+    fn visible_merged_exchange_and_unanswered_supplements_match_exactly() {
+        let rule = crate::store::Rule {
+            chat: "书友".into(),
+            policy: json!({"followup_seconds":120}),
+            ..Default::default()
+        };
+        let question = json!({"chat":"书友","kind":"received","text":"怎么 自动排版","parts":["怎么","自动排版"],"sender":"乙"});
+        let sent = json!({"chat":"书友","kind":"sent","text":"先设置段落"});
+        let mut visible = vec![
+            json!({"kind":"text","text":"怎么"}),
+            json!({"kind":"text","text":"自动排版"}),
+            json!({"kind":"text","text":"再举个例子","sender":"乙"}),
+        ];
+        let pending = json!({"items":[question.clone()]});
+        assert_eq!(live_policy(&rule, &pending, &visible), rule.policy);
+        visible[0]["sender"] = json!("丙");
+        assert_eq!(
+            live_policy(&rule, &pending, &visible)["followup_seconds"],
+            0
+        );
+        visible[0]["sender"] = json!("乙");
+        visible.insert(2, json!({"kind":"text","text":"先设置段落","own":true}));
+        let answered = json!({"items":[sent,question]});
+        assert_eq!(live_policy(&rule, &answered, &visible), rule.policy);
+        visible.remove(0);
+        assert_eq!(
+            live_policy(&rule, &answered, &visible)["followup_seconds"],
+            0
+        );
+    }
+
+    #[test]
+    fn simulate_caps_parts_and_preserves_boundaries() {
+        let config = json!({"merge_enabled":true,"merge_max_messages":2});
+        let input = json!({"parts":["有个问题","可以用公式吗"]});
+        let parts = simulated_parts(&config, &input, "可以用公式吗").unwrap();
+        assert_eq!(parts.join(" "), "有个问题 可以用公式吗");
+        assert!(simulated_parts(&json!({"merge_enabled":false}), &input, "末条").is_err());
+        for wrong in [
+            json!([]),
+            json!(["a", "", "b"]),
+            json!([0]),
+            json!(["z".repeat(2001)]),
+        ] {
+            assert!(simulated_parts(&config, &json!({"parts":wrong}), "末条").is_err());
+        }
     }
 }

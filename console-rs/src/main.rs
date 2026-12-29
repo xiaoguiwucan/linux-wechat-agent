@@ -1,6 +1,7 @@
 #![recursion_limit = "512"]
 mod archive;
 mod attachments;
+mod burst;
 mod conversation;
 mod desktop;
 mod guard;

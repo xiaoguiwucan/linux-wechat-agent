@@ -716,7 +716,7 @@ async fn only_explicitly_rechecked_latest_mention_can_resume_once_after_binding(
         ..
     } = monitor_fixture().await;
     let chat = "演练甲群";
-    let mut rule = json!({"rule":{"strategy":"persona","mode":"auto","chat":chat,"trigger":"小助手","cooldown":120},"confirm_chat":chat});
+    let mut rule = json!({"rule":{"strategy":"persona","mode":"auto","chat":chat,"trigger":"小助手","cooldown":120,"policy":{"merge_enabled":false}},"confirm_chat":chat});
     workspace::configure(&app, rule.clone()).await.unwrap();
     workspace::poll(&app).await.unwrap();
     {
@@ -768,7 +768,7 @@ async fn persona_silence_leaves_next_alias_eligible_and_uses_only_the_planned_re
     } = monitor_fixture().await;
     let chat = "演练甲群";
     let rule = json!({
-        "rule":{"strategy":"persona","mode":"auto","chat":chat,"trigger":"小助手","cooldown":120},
+        "rule":{"strategy":"persona","mode":"auto","chat":chat,"trigger":"小助手","cooldown":120,"policy":{"merge_enabled":false}},
         "confirm_chat":chat
     });
     workspace::configure(&app, rule).await.unwrap();

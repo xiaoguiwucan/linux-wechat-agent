@@ -14,12 +14,21 @@ pub struct Store(PathBuf);
 pub(crate) struct ReplyCounts {
     pub active: (i64, i64, i64),
     pub passive: (i64, i64, i64),
+    pub recent_per_minute: i64,
 }
 impl ReplyCounts {
     fn read(c: &Connection, chat: &str, ts: i64) -> rusqlite::Result<Self> {
         let mut result = Self {
             active: (ts, 0, 0),
             passive: (ts, 0, 0),
+            recent_per_minute: c.query_row(
+                "SELECT COALESCE(SUM(MAX(1,COALESCE(json_array_length(h.detail,'$.parts'),1))),0)
+                   FROM records r LEFT JOIN decision_links dl ON dl.record_seq=r.seq
+                   LEFT JOIN decisions h ON h.seq=dl.decision_seq AND h.chat=r.chat
+                   WHERE r.chat=?1 AND r.kind='received' AND r.at>?2-60",
+                params![chat, ts],
+                |r| r.get(0),
+            )?,
         };
         let mut by_lane = c.prepare(
             "SELECT COALESCE(l.lane,'active'),MAX(d.at),COUNT(*) FILTER (WHERE d.at>?2-3600)
@@ -112,6 +121,19 @@ pub fn validate_policy(value: &Value) -> R<()> {
     for (key, v) in data {
         let valid = match key.as_str() {
             "mode" => matches!(v.as_str(), Some("quiet" | "normal" | "active" | "wild")),
+            "session_enabled" | "cross_topic" | "merge_enabled" | "dynamic_cooldown"
+            | "natural_voice" | "avoid_service_tone" => v.is_boolean(),
+            "session_seconds" => v.as_u64().is_some_and(|n| (5..=3600).contains(&n)),
+            "pending_seconds" => v.as_u64().is_some_and(|n| n <= 600),
+            "casual_max_chars" => v.as_u64().is_some_and(|n| (8..=200).contains(&n)),
+            "technical_max_chars" => v.as_u64().is_some_and(|n| (30..=1000).contains(&n)),
+            "merge_wait_ms" => v.as_u64().is_some_and(|n| (200..=8000).contains(&n)),
+            "merge_max_wait_ms" => v.as_u64().is_some_and(|n| (500..=15000).contains(&n)),
+            "merge_max_messages" => v.as_u64().is_some_and(|n| (2..=12).contains(&n)),
+            "help_confidence_pct" => v.as_u64().is_some_and(|n| (50..=100).contains(&n)),
+            "help_min_interval_seconds" => v.as_u64().is_some_and(|n| n <= 300),
+            "busy_messages_per_minute" => v.as_u64().is_some_and(|n| (3..=120).contains(&n)),
+            "busy_cooldown_pct" => v.as_u64().is_some_and(|n| (100..=500).contains(&n)),
             "semantic" | "topic_check" | "address_check" | "time_decay" | "dynamic_delay" => {
                 v.is_boolean()
             }
@@ -158,6 +180,11 @@ pub fn validate_policy(value: &Value) -> R<()> {
         if !valid {
             return Err("群策略字段或取值无效".into());
         }
+    }
+    if value["merge_wait_ms"].as_u64().unwrap_or(1800)
+        > value["merge_max_wait_ms"].as_u64().unwrap_or(5000)
+    {
+        return Err("合并静默等待不能超过最长等待时间".into());
     }
     let windows = [
         ("decay_strong_seconds", 30),
@@ -246,6 +273,13 @@ impl Store {
  CREATE TABLE IF NOT EXISTS response_lane(id TEXT PRIMARY KEY, lane TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS decisions(seq INTEGER PRIMARY KEY,chat TEXT NOT NULL,at INTEGER NOT NULL,detail TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS decisions_chat ON decisions(chat,seq);
+ CREATE TABLE IF NOT EXISTS decision_links(decision_seq INTEGER PRIMARY KEY,record_seq INTEGER,request_id TEXT);
+ CREATE INDEX IF NOT EXISTS decision_links_request ON decision_links(request_id);
+ CREATE UNIQUE INDEX IF NOT EXISTS decision_links_record ON decision_links(record_seq);
+ UPDATE decisions SET detail=json_set(detail,'$.delivery','cancelled')
+ WHERE seq IN (SELECT dl.decision_seq FROM decision_links dl LEFT JOIN deliveries d ON dl.request_id=d.id
+ WHERE d.id IS NULL AND dl.request_id IS NOT NULL)
+ AND json_valid(detail) AND json_extract(detail,'$.delivery')='pending';
  CREATE TABLE IF NOT EXISTS simple_cooldown(chat TEXT PRIMARY KEY,at INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS config(k TEXT PRIMARY KEY,v TEXT NOT NULL);
  UPDATE deliveries SET state='uncertain' WHERE state='pending';").map_err(db_err)?;
@@ -260,6 +294,10 @@ impl Store {
             conn.execute_batch("ALTER TABLE records ADD COLUMN sender TEXT NOT NULL DEFAULT ''")
                 .map_err(db_err)?;
         }
+        conn.execute("DELETE FROM decision_links WHERE decision_seq IN (SELECT seq FROM decisions WHERE at<?1)
+            OR record_seq IN (SELECT seq FROM records WHERE at<?1)",[now()-30*86400]).map_err(db_err)?;
+        conn.execute("DELETE FROM decisions WHERE at<?1", [now() - 30 * 86400])
+            .map_err(db_err)?;
         conn.execute("DELETE FROM records WHERE at<?1", [now() - 30 * 86400])
             .map_err(db_err)?;
         Ok(db)
@@ -374,12 +412,24 @@ impl Store {
         let permitted = self
             .run(move |c| {
                 let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                // Two separately verified mentions may legitimately produce the
+                // same short answer. Only relax the time check if the earlier
+                // receipt is confirmed and this request has a linked trigger.
+                let direct=mode=="auto" && lane=="direct" && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM decision_links dl
+                     JOIN decisions d ON d.seq=dl.decision_seq
+                     JOIN records r ON r.seq=dl.record_seq AND r.chat=d.chat
+                     WHERE dl.request_id=?1 AND d.chat=?2 AND r.kind='received'
+                     AND json_extract(d.detail,'$.self_mention')=1
+                     AND json_extract(d.detail,'$.decision')='reply'
+                     AND json_extract(d.detail,'$.lane')='direct'
+                     AND json_extract(d.detail,'$.delivery')='pending')",params![id,chat],|r|r.get::<_,bool>(0))?;
                 let inserted = tx.execute(
                     "INSERT OR IGNORE INTO deliveries
                  SELECT ?1,?2,?3,'pending',?4,?5 WHERE NOT EXISTS (
                   SELECT 1 FROM deliveries WHERE chat=?2 AND fingerprint=?3
-                   AND (at>?4-90 OR state IN ('pending','uncertain')))",
-                    params![id, chat, fp, now(), mode],
+                   AND ((at>?4-90 AND (NOT ?6 OR state!='confirmed')) OR state IN ('pending','uncertain')))",
+                    params![id, chat, fp, now(), mode,direct],
                 )?;
                 if inserted > 0 && mode == "auto" {
                     tx.execute(
@@ -446,6 +496,8 @@ impl Store {
                 "DELETE FROM record_lane WHERE seq IN (SELECT seq FROM records WHERE at<?1)",
                 [now() - 30 * 86400],
             )?;
+            c.execute("DELETE FROM decision_links WHERE decision_seq IN (SELECT seq FROM decisions WHERE at<?1)
+                 OR record_seq IN (SELECT seq FROM records WHERE at<?1)",[now()-30*86400])?;
             c.execute("DELETE FROM decisions WHERE at<?1", [now() - 30 * 86400])?;
             c.execute("DELETE FROM records WHERE at<?1", [now() - 30 * 86400])
         })
@@ -463,11 +515,42 @@ impl Store {
         })
         .await
     }
-    pub async fn log_decision(&self, chat: String, detail: Value) -> R<()> {
+    // A decision is linked to the exact inbound row and, separately, to
+    // the delivery receipt. An old decision can never claim a newer send.
+    pub async fn log_decision(&self, chat: String, mut detail: Value) -> R<()> {
+        self.run(move |c| {
+            let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let id=detail.as_object_mut().and_then(|d|d.remove("request_id"));
+            let id=id.as_ref().and_then(Value::as_str).filter(|s|!s.is_empty());
+            let seq:Option<i64>=if let (Some(body),Some(sender))=(detail["message"].as_str(),detail["sender"].as_str()){
+                tx.query_row("SELECT seq FROM records WHERE chat=?1 AND kind='received' AND text=?2 AND sender=?3 AND
+                    seq=(SELECT MAX(seq) FROM records WHERE chat=?1 AND kind='received')",params![chat,body,sender],|r|r.get(0)).optional()?
+            }else{None};
+            tx.execute("INSERT INTO decisions(chat,at,detail) VALUES(?1,?2,?3)",params![chat,now(),detail.to_string()])?;
+            let decision_seq=tx.last_insert_rowid();
+            // A user-initiated mention recheck supersedes the prior verdict
+            // for that inbound row, but retains both decisions in the log.
+            if let Some(inbound)=seq {
+                tx.execute("UPDATE decision_links SET record_seq=NULL WHERE record_seq=?1",[inbound])?;
+            }
+            tx.execute("INSERT INTO decision_links(decision_seq,record_seq,request_id) VALUES(?1,?2,?3)",params![decision_seq,seq,id])?;
+            tx.commit()
+        }).await
+    }
+
+    pub(crate) async fn mark_decision(&self, id: &str, state: &str) -> R<()> {
+        if id.is_empty() || !matches!(state, "cancelled" | "failed") {
+            return Err("判定更新状态不正确".into());
+        }
+        let id = id.to_owned();
+        let state = state.to_owned();
         self.run(move |c| {
             c.execute(
-                "INSERT INTO decisions(chat,at,detail) VALUES(?1,?2,?3)",
-                params![chat, now(), detail.to_string()],
+                "UPDATE decisions SET detail=json_set(detail,'$.delivery',?2)
+                WHERE seq IN (SELECT decision_seq FROM decision_links WHERE request_id=?1)
+                AND json_extract(detail,'$.delivery')='pending'
+                AND NOT EXISTS(SELECT 1 FROM deliveries WHERE id=?1)",
+                params![id, state],
             )?;
             Ok(())
         })
@@ -476,13 +559,29 @@ impl Store {
     pub async fn decisions(&self, chat: String) -> R<Value> {
         self.run(move |c| {
             let mut stmt = c.prepare(
-                "SELECT detail FROM decisions WHERE chat=?1 AND at>=?2 ORDER BY seq DESC LIMIT 60",
+                "SELECT h.detail,d.state,d.at FROM decisions h
+                 LEFT JOIN decision_links l ON l.decision_seq=h.seq
+                 LEFT JOIN deliveries d ON d.id=l.request_id AND d.chat=h.chat
+                 WHERE h.chat=?1 AND h.at>=?2 ORDER BY h.seq DESC LIMIT 60",
             )?;
             let mut items = Vec::new();
             for row in stmt.query_map(params![chat, now() - 30 * 86400], |row| {
-                row.get::<_, String>(0)
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                ))
             })? {
-                if let Ok(v) = serde_json::from_str::<Value>(&row?) {
+                let (raw, status, at) = row?;
+                if let Ok(mut v) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(status) = status {
+                        if status == "confirmed" {
+                            if let (Some(at), Some(seconds)) = (at, v["session_ttl"].as_i64()) {
+                                v["session_expires_at"] = json!(stamp(at + seconds));
+                            }
+                        }
+                        v["delivery"] = json!(status);
+                    }
                     items.push(v);
                 }
             }
@@ -516,16 +615,28 @@ impl Store {
     pub async fn recent(&self, chat: String, q: String, limit: usize) -> R<Value> {
         self.run(move |c| {
             let mut st = c.prepare(
-                "SELECT seq,chat,at,kind,text,sender FROM records
-                 WHERE (?1='' OR chat=?1) AND (?2='' OR instr(text,?2))
-                 ORDER BY seq DESC LIMIT ?3",
+                "SELECT r.seq,r.chat,r.at,r.kind,r.text,r.sender,h.detail,l.lane FROM records r
+                 LEFT JOIN record_lane l ON l.seq=r.seq
+                 LEFT JOIN decision_links dl ON dl.record_seq=r.seq
+                 LEFT JOIN decisions h ON h.seq=dl.decision_seq AND h.chat=r.chat
+                 WHERE (?1='' OR r.chat=?1) AND (?2='' OR instr(r.text,?2))
+                 ORDER BY r.seq DESC LIMIT ?3",
             )?;
             let items = st.query_map(params![chat,q,limit.clamp(1,300)], |r| {
-                Ok(json!({
+                let mut row=json!({
                     "id":r.get::<_,i64>(0)?, "chat":r.get::<_,String>(1)?,
                     "time":stamp(r.get(2)?), "kind":r.get::<_,String>(3)?, "text":r.get::<_,String>(4)?,
                     "sender":r.get::<_,String>(5)?
-                }))
+                });
+                if let Some(raw)=r.get::<_,Option<String>>(6)?{
+                    if let Ok(detail)=serde_json::from_str::<Value>(&raw){
+                        for key in ["lane","decision","addressee","topic","session_state","limited","parts","help_request"] {
+                            if let Some(value)=detail.get(key){row[key]=value.clone();}
+                        }
+                    }
+                }
+                if let Some(lane)=r.get::<_,Option<String>>(7)?{row["lane"]=json!(lane);}
+                Ok(row)
             })?.collect::<Result<Vec<_>,_>>()?;
             Ok(json!({"items":items}))
         }).await
@@ -783,5 +894,129 @@ mod tests {
             "中文测试"
         );
         assert_eq!(s.summary().await.unwrap()["drafts"], 1);
+    }
+}
+
+#[cfg(test)]
+mod trace_tests {
+    use super::*;
+    #[tokio::test]
+    async fn trace_links_only_a_matching_receipt_and_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::init(dir.path().into()).unwrap();
+        let chat = "测试组".to_owned();
+        s.receive(chat.clone(), Some(("请问 几点".into(), "甲".into())))
+            .await
+            .unwrap();
+        let mut trace = json!({"message":"请问 几点","parts":["请问","几点"],"sender":"甲","session_state":"started","lane":"active","delivery":"pending","request_id":"r1","session_ttl":110});
+        s.log_decision(chat.clone(), trace.clone()).await.unwrap();
+        assert_eq!(
+            s.receive(chat.clone(), None)
+                .await
+                .unwrap()
+                .recent_per_minute,
+            2
+        );
+        assert_eq!(
+            s.receive("乙组".into(), None)
+                .await
+                .unwrap()
+                .recent_per_minute,
+            0
+        );
+        s.reserve_lane("r1".into(), chat.clone(), "三点", "auto", "active")
+            .await
+            .unwrap();
+        s.mark_decision("r1", "cancelled").await.unwrap();
+        s.finish("r1".into(), "confirmed", "三点".into())
+            .await
+            .unwrap();
+        s.mark_decision("r1", "failed").await.unwrap();
+        for id in ["r2", "r3"] {
+            s.receive(chat.clone(), Some(("请问 几点".into(), "甲".into())))
+                .await
+                .unwrap();
+            trace["request_id"] = json!(id);
+            s.log_decision(chat.clone(), trace.clone()).await.unwrap();
+        }
+        s.mark_decision("r2", "failed").await.unwrap();
+        let s = Store::init(dir.path().into()).unwrap();
+        let items = s.decisions(chat.clone()).await.unwrap();
+        assert_eq!(items["items"][2]["delivery"], "confirmed");
+        assert!(items["items"][2]["session_expires_at"].is_string());
+        assert!(items["items"][2].get("request_id").is_none());
+        assert_eq!(items["items"][1]["delivery"], "failed");
+        assert_eq!(items["items"][0]["delivery"], "cancelled");
+        assert_eq!(
+            s.decisions("乙组".into()).await.unwrap()["items"],
+            json!([])
+        );
+        let history = s.recent(chat, "".into(), 8).await.unwrap();
+        assert_eq!(history["items"][2]["lane"], "active");
+        assert_eq!(history["items"][3]["parts"], json!(["请问", "几点"]));
+        assert_eq!(history["items"][3]["session_state"], "started");
+    }
+
+    #[tokio::test]
+    async fn separate_mentions_can_share_a_short_answer_but_never_replay_a_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::init(dir.path().into()).unwrap();
+        for id in ["m1", "m2", "m3", "m4"] {
+            s.receive("A".into(), Some(("@小雅 在吗".into(), id.into())))
+                .await
+                .unwrap();
+            s.log_decision("A".into(),json!({"sender":id,"message":"@小雅 在吗","delivery":"pending","lane":"direct","self_mention":true,"request_id":id,"decision":"reply"})).await.unwrap();
+            let first = s
+                .reserve_lane(id.into(), "A".into(), "在呢", "auto", "direct")
+                .await;
+            if id == "m3" || id == "m4" {
+                assert!(first.is_err());
+                if id == "m3" {
+                    s.finish("m2".into(), "uncertain", "在呢".into())
+                        .await
+                        .unwrap();
+                }
+                continue;
+            }
+            first.unwrap();
+            if id == "m1" {
+                s.finish(id.into(), "confirmed", "在呢".into())
+                    .await
+                    .unwrap();
+                assert!(s
+                    .reserve_lane(id.into(), "A".into(), "在呢", "auto", "direct")
+                    .await
+                    .is_err());
+                assert!(s
+                    .reserve_lane("unlinked".into(), "A".into(), "在呢", "auto", "direct")
+                    .await
+                    .is_err());
+                assert!(s
+                    .reserve_lane("manual".into(), "A".into(), "在呢", "manual", "direct")
+                    .await
+                    .is_err());
+            }
+        }
+    }
+    #[test]
+    fn group_policy_rejects_out_of_range_and_out_of_order_controls() {
+        let valid = json!({"session_enabled":true,"session_seconds":65,"cross_topic":true,"pending_seconds":60,"merge_enabled":true,"merge_wait_ms":2100,
+            "merge_max_wait_ms":4700,"merge_max_messages":4,"natural_voice":true,"avoid_service_tone":true,"casual_max_chars":38,"technical_max_chars":140,
+            "dynamic_cooldown":true,"help_confidence_pct":89,"help_min_interval_seconds":3,"busy_messages_per_minute":9,"busy_cooldown_pct":160});
+        validate_policy(&valid).unwrap();
+        for (key, value) in [
+            ("merge_wait_ms", json!(5100)),
+            ("merge_max_messages", json!(13)),
+            ("help_confidence_pct", json!(49)),
+            ("session_enabled", json!(1)),
+            ("pending_seconds", json!(620)),
+            ("casual_max_chars", json!(3)),
+            ("session_seconds", json!(0)),
+            ("busy_cooldown_pct", json!(55)),
+        ] {
+            let mut bad = valid.clone();
+            bad[key] = value;
+            assert!(validate_policy(&bad).is_err(), "{key}");
+        }
     }
 }

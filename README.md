@@ -15,7 +15,7 @@
   <a href="https://hub.docker.com/r/xiaoguiwucan/linux-wechat-agent">
     <img alt="DockerHub" src="https://img.shields.io/badge/DockerHub-xiaoguiwucan%2Flinux--wechat--agent-2496ED?style=for-the-badge&logo=docker&logoColor=white">
   </a>
-  <img alt="Version" src="https://img.shields.io/badge/Version-v0.8.0-00A86B?style=for-the-badge">
+  <img alt="Version" src="https://img.shields.io/badge/Version-v0.9.0-00A86B?style=for-the-badge">
   <img alt="Platforms" src="https://img.shields.io/badge/Platforms-amd64%20%7C%20arm64-6C5CE7?style=for-the-badge">
 </p>
 
@@ -31,7 +31,7 @@
 
 </div>
 
-WeChatAgent v0.8.0 通过 Rust 和 React 工作台统一管理微信消息、自动接话、群记忆、技能和系统设置。登录微信后，可在“消息中心”查看当前窗口、起草回复和核对投递。在“自动接话”为不同群分别设置关闭、仅生成草稿或自动发送。**新安装默认关闭自动接话。**
+WeChatAgent v0.9.0 通过 Rust 和 React 工作台统一管理微信消息、自动接话、群记忆、技能和系统设置。登录微信后，可在“消息中心”查看当前窗口、起草回复和核对投递。在“自动接话”为不同群分别设置关闭、仅生成草稿或自动发送。**新安装默认关闭自动接话。**
 
 [工作台使用指南](docs/WORKSPACE.md) · [NAS 部署与回滚](docs/DEPLOY_NAS.md) · [更新日志](CHANGELOG.md)
 
@@ -62,6 +62,20 @@ WeChatAgent v0.8.0 通过 Rust 和 React 工作台统一管理微信消息、自
 > 每一个发布版本都必须写入 `CHANGELOG.md`。发布脚本会自动检查更新日志，缺少对应版本记录会拒绝发布镜像。
 
 <table>
+  <tr>
+    <td width="20%" align="center">
+      <h3>v0.9.0</h3><strong>会话节奏与判定时间线</strong><br>
+      <sub>2026-12-29</sub><br>
+    </td>
+    <td>
+      <ul>
+        <li>同一成员可以自然换话题，也可以分条补充问题。发言人和上下文经核对后再合并回复。</li>
+        <li>高把握的公开求助可提前回应，群聊繁忙时减少主动插话。明确 @ 本人优先。</li>
+        <li>每群可独立设置会话、合并、冷却和自然语气。查看时间线、切换模拟场景，追踪每轮决定与微信回显。</li>
+      </ul>
+      <a href="docs/WORKSPACE.md#看懂每一轮的判定">查看设置与示例</a>
+    </td>
+  </tr>
   <tr>
     <td width="20%" align="center">
       <h3>v0.8.0</h3><strong>分群对话与人格</strong><br>
@@ -415,8 +429,8 @@ docker compose restart wechat-workspace
 在仓库根目录可分别构建两个镜像。现有 `scripts/publish-dockerhub.sh` 仅处理历史同步镜像。工作台、记忆索引和桌面控制程序使用同一个 Rust 镜像。
 
 ```bash
-docker build -t linux-wechat-agent:0.8.0 .
-docker build -f console-rs/Dockerfile -t linux-wechat-workspace:0.8.0 .
+docker build -t linux-wechat-agent:0.9.0 .
+docker build -f console-rs/Dockerfile -t linux-wechat-workspace:0.9.0 .
 ```
 
 使用自有镜像仓库时，请分别填写 `WECHAT_AGENT_IMAGE` 和 `WECHAT_WORKSPACE_IMAGE`，并检查两个服务的拉取策略。

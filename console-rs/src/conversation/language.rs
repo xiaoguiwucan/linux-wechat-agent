@@ -207,7 +207,7 @@ pub(super) fn greeting(body: &str) -> bool {
 pub(super) fn ending(body: &str) -> bool {
     static END: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-        r"(?i)^(?:好的|好|好吧|好的呢|可以了|行|行了|嗯|哦|噢|知道了|没问题|收到|懂了|明白了|了解|辛苦了|有道理|谢谢|谢谢你|谢谢啦|感谢|多谢|谢了|不客气|笑死|哈|哈哈|ok|okay|thanks|晚安|拜拜|再见|回聊|先这样|不聊了|结束对话|不用回了|不用了|不用回复|别回了|不必了|算了|没事了|解决了|搞定了|[，,！!。~～\s啊呀啦]+|[😂👍🙏👌])+$"
+        r"(?i)^(?:好的?|好吧|好的呢|可以了?|行了?|嗯|哦|噢|我?(?:知道了|懂了|明白了|了解了?)|已?收到|没问题|辛苦了?|有道理|那?(?:谢谢你?|多谢|感谢|谢了|谢啦)|不客气|笑死|ok|okay|thanks|晚安|拜拜|再见|回聊|回见|回头再说|先这样吧?|不聊了|结束对话|不用回了|不用了|不用回复|别回了|不必了|算了|没事了|(?:已经)?(?:解决了|搞定了)|我先试试|我试试看|[.，,！!。~～、\s啊呀啦哈]+|[😂👍🙏👌])+$"
     ).unwrap()
     });
     END.is_match(body)
@@ -221,7 +221,10 @@ pub(super) fn ending(body: &str) -> bool {
             "先不聊了",
         ]
         .iter()
-        .any(|p| body.ends_with(p))
+        .any(|p| {
+            body.trim_end_matches(['。', '！', '!', '~', '～', '.'])
+                .ends_with(p)
+        })
 }
 
 pub(super) fn unsupported(body: &str) -> bool {
@@ -284,27 +287,162 @@ pub(super) fn question(body: &str) -> bool {
     )
 }
 pub(super) fn public(body: &str) -> bool {
+    public_help(body)
+        || contains(
+            body,
+            &[
+                "谁知道",
+                "谁能",
+                "请问大家",
+                "大家",
+                "大伙",
+                "各位",
+                "有人",
+                "群里",
+                "来个人",
+                "有懂的",
+                "你们",
+                "有没有人",
+                "求推荐",
+                "请教下",
+                "征集",
+                "哪位",
+            ],
+        )
+}
+
+// A question mark alone does not establish a request to the whole group.
+// A clear, collective bid for help still goes through the semantic gate.
+pub(super) fn public_help(body: &str) -> bool {
+    static ASK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"谁(?:知道|能帮|会用|懂|有办法|能教|能告诉)|(?:有没)?有人(?:懂|了解|知道|会|清楚|用过|能帮|可以帮)|哪位(?:朋友|大神|老师|同学|大佬)?(?:懂|知道|了解|能|会|有)|(?:求助|求教|求推荐|求个办法|求解|求指导|来个人帮|有懂.{0,16}的[吗么嘛])"
+    ).unwrap()
+    });
+    let compact = body.split_whitespace().collect::<String>();
+    let s = compact.trim_end_matches(['。', '，', '!', '！', '？', '?', '~', '～']);
+    if s.is_empty()
+        || s.starts_with(['「', '“', '"', '『'])
+        || contains(
+            s,
+            &[
+                "转述",
+                "引用",
+                "他说",
+                "她说",
+                "不是求助",
+                "不用帮忙",
+                "不用回复",
+                "不需要帮忙",
+                "没人知道",
+                "谁知道呢",
+                "谁知道啊",
+                "谁知道呀",
+                "谁知道他",
+                "谁知道她",
+                "谁知道居然",
+            ],
+        )
+    {
+        return false;
+    }
+    if s.contains("没有人知道") && !s.contains("有没有人知道") {
+        return false;
+    }
+    if let Some(m) = ASK.find(s) {
+        if m.as_str().starts_with("有人")
+            && !contains(
+                body,
+                &[
+                    "?",
+                    "？",
+                    "吗",
+                    "么",
+                    "怎么",
+                    "如何",
+                    "哪",
+                    "谁",
+                    "能帮",
+                    "可以帮",
+                    "求",
+                    "请问",
+                ],
+            )
+        {
+            return false;
+        }
+        let tail = s[m.end()..].trim_matches([
+            '？', '?', '！', '!', '，', ',', '。', '：', ':', '吗', '嘛', '呢', '呀', '啊',
+        ]);
+        if tail.chars().count() >= 2 || s[..m.start()].chars().count() >= 4 && question(body) {
+            return true;
+        }
+    }
     contains(
-        body,
+        s,
         &[
-            "谁知道",
-            "谁能",
-            "请问大家",
             "大家",
             "大伙",
             "各位",
-            "有人",
+            "朋友们",
+            "群友",
             "群里",
-            "来个人",
-            "有懂的",
             "你们",
-            "有没有人",
-            "求推荐",
-            "请教下",
-            "征集",
-            "哪位",
+            "有谁",
+        ],
+    ) && contains(
+        s,
+        &[
+            "请教",
+            "帮忙",
+            "帮我",
+            "请问",
+            "麻烦",
+            "怎么",
+            "如何",
+            "办法",
+            "能帮",
+            "谁会",
+            "谁懂",
+            "哪里能",
+            "推荐一下",
+            "有推荐",
         ],
     )
+}
+
+pub(super) fn social_question(body: &str) -> bool {
+    static SOCIAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"^(?:(?:那|对了|诶|哎|话说)[，,\s]*)?(?:你(?:最近|这两天|今天|现在|刚才|平时)?|最近|这两天|近来|这阵子|这段时间|现在|刚才|今天|这几天)(?:你|都|又|还|在)?(?:在忙什么|忙什么|忙啥|忙不忙|忙吗|在干嘛|干嘛|干什么|在做什么|做什么|干啥|做啥|在忙啥|怎么样|还好吗|好吗|还好吧|过得怎么样|过得如何|过得咋样|还顺利吗|吃饭了没|吃了吗|睡了吗|有空吗|下班了吗|咋样)[呢呀啊啦吗么嘛~～。！？?!]*$"
+    ).unwrap()
+    });
+    let compact = body.split_whitespace().collect::<String>();
+    matches!(
+        compact.trim_end_matches(['。', '?', '？', '!', '！']),
+        "你呢" | "那你呢" | "那你呢呀" | "忙啥呢" | "在忙什么呢" | "在干啥呢"
+    ) || SOCIAL.is_match(&compact)
+}
+
+pub(super) fn supplement(body: &str) -> bool {
+    static EXTRA: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"^(?:(?:那|如果|要是|那如果|那要是)(?:换成|用|改用|改成|换|不用|再加|加上|去掉|只用|只算|不加).{1,28}(?:可以|能行|行不行|怎么样|行吗|能不能|有没有|可不可以|呢|吗|么)|(?:改成|改用|换成|换用|换成用).{1,20}(?:行吗|可以吗|好吗|呢)|(?:只(?:算|统计|要|看|保留|考虑|需要)|还要(?:加|按|分|考虑|算)|最好(?:是|能|用)|补充[下一下]?|再加上|另外还要|不包括|不要算|前提是|限定在|具体是|我(?:用|说|指)的是|版本是|每个.{1,6}单独).{1,80})[。？！?!]*$"
+    ).unwrap()
+    });
+    !public(body)
+        && !contains(
+            body,
+            &[
+                "另外问",
+                "换个话题",
+                "新问题",
+                "换个问题",
+                "题外话",
+                "顺便问",
+            ],
+        )
+        && EXTRA.is_match(body)
 }
 
 fn subjects(msg: &str) -> HashSet<String> {
@@ -520,4 +658,51 @@ pub(super) fn relation(body: &str, previous: &str, answer: &str, check_topic: bo
         return Relation::New;
     }
     Relation::Unclear
+}
+
+// Only for messages already verified as direct by identify(). Never ask the
+// model to decide if an established group nickname is a different person.
+pub(super) fn addressed_text(cfg: &Value, input: &Value) -> String {
+    let binding = text(input, "self_mention");
+    let aliases = names(cfg, "owner_names")
+        .chain(names(cfg, "aliases"))
+        .chain([binding, text(cfg, "agent_name")])
+        .filter(|n| !n.is_empty())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>();
+    let body = text(input, "text");
+    let mut output = String::new();
+    let mut from = 0;
+    for (index, symbol) in body.match_indices(['@', '＠']) {
+        if index < from {
+            continue;
+        }
+        let tail = body[index + symbol.len()..].trim_start();
+        let lower = tail.to_lowercase();
+        if let Some(alias) = aliases
+            .iter()
+            .filter(|n| mention_matches(&lower, n))
+            .max_by_key(|n| n.len())
+        {
+            let Some((len, _)) = tail
+                .char_indices()
+                .map(|(i, ch)| (i + ch.len_utf8(), ch))
+                .find(|(end, _)| tail[..*end].to_lowercase() == **alias)
+            else {
+                continue;
+            };
+            output.push_str(&body[from..index]);
+            from = body.len() - tail.len() + len;
+        }
+    }
+    output.push_str(&body[from..]);
+    let trimmed = output
+        .trim()
+        .trim_start_matches(['，', ',', '：', ':'])
+        .trim();
+    if trimmed.is_empty() {
+        "[群友刚点名叫你]".into()
+    } else {
+        trimmed.into()
+    }
 }
