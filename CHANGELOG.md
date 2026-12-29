@@ -6,8 +6,15 @@
 
 - 新增 Rust、Axum 和 React 工作台。浏览器沿用 8078 入口，内部转至 `wechat-workspace:8079`。原 Python 服务继续处理经典功能、部分设置写入和桌面辅助操作，保留 `/classic` 入口。
 - 消息中心读取 Pelorus 可见会话和消息，支持精确打开群聊、复制、保存当前快照、引用消息起草回复和二次确认发送群文本。复核窗口、会话、最近消息和输入框，投递结果不明确时保留记录并停止重试。
-- 自动接话支持关闭、仅生成草稿和自动发送。一次只监听一个已核对且保持打开的群，按最新可辨认发言者、触发词和冷却时间处理新消息。与经典自动发送互斥。
-- 模型管理沿用现有配置。Rust 直接请求兼容 OpenAI 的聊天模型，变更地址需重新提供密钥。私有模型服务通过 `MODEL_ALLOWED_ORIGINS` 指定可信来源。
+- 模型管理沿用现有配置。手动起草和简单规则由 Rust 直接请求兼容 OpenAI 的聊天模型，变更地址需重新提供密钥。私有模型服务通过 `MODEL_ALLOWED_ORIGINS` 指定可信来源。
+
+### 单群自动接话
+
+- 新安装默认关闭自动接话，预选“人格与评分”（`persona`）。旧规则缺少 `strategy` 时继续按“简单规则”（`simple`）执行，触发词和冷却时间只对简单规则生效。工作台单群监听与经典多群自动发送互斥。
+- 人格策略沿用 Agent 启用状态、维护暂停、允许群、成员排除、人格、别名、评分和发送延时。默认轮询间隔为 5 秒，正常模式默认门槛为 38 分。“上次判定”展示分数、门槛和回复或跳过的原因。
+- 启用非零频率限制后，按本群工作台已确认的自动投递计算最小间隔和过去一小时的次数。收到一条没有回复的消息后，连续回复计数重置。
+- Rust 读取 Pelorus 可见消息，负责去重、保存草稿、写入、提交和核对桌面回显。内部 Python 接口 `POST /internal/workspace/plan` 读取策略、判分、调用模型和改写风格，不操作微信。
+- 修复未读条数标记导致群成员识别失败的问题。末条单行正文先于会话预览刷新时，若可见消息保持不变，最多再核对两轮。工作台只发送纯文本，原生蓝色 @ 和图片操作仍由经典控制器提供。
 
 ### 归档、扩展与运维
 
@@ -44,7 +51,7 @@
 
 ### Changed
 - Auto-reply allowed chats now include enabled per-group settings, so a group with its own strategy is no longer silently ignored if the old whitelist is incomplete.
-- WeChat group switching uses short stable search keywords, including `PT`, `值班`, and `测试`, with generic two-character fallback for other groups.
+- WeChat group switching uses short search keywords with a two-character fallback for other groups.
 - Text and image sending now force target-chat verification instead of trusting stale cached active chat state, reducing wrong-group sends.
 - Auto-reply no longer sends local fallback text when the LLM or memory evidence fails; failures are recorded in the log console instead.
 - The v0.4.1 per-group excluded-member UI and backend guard are preserved alongside the new persona/logging features.
@@ -141,8 +148,7 @@
 
 ### Added
 - Added manual WeChat reply delivery from the agent console.
-- Added automatic target group switching for `值班群` and `PT站看片狂魔小群`.
-- Added short WeChat search keywords: `值班群` searches `值班`, and `PT站看片狂魔小群` searches `PT`.
+- Added automatic group switching and short search keywords for preset target groups.
 - Added random delay support for group switching and send actions.
 - Added reply outbox records for draft/send attempts.
 

@@ -300,6 +300,18 @@ static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
 static UNREAD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\[([0-9]{1,6})\+?条(?:未读(?:消息)?)?\]").expect("valid unread regex")
 });
+// Only strip one known Qt badge when attributing a message. A display count
+// alone (UNREAD) is insufficient evidence to discard arbitrary preview text.
+static PREVIEW_BADGE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\[[1-9][0-9]{0,5}条(?:未读消息)?\](?:[ \t　]*\n|[ \t　]+)")
+        .expect("valid preview badge regex")
+});
+
+fn single_line(text: &str) -> bool {
+    !text.contains([
+        '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
+    ])
+}
 
 fn sessions(window: &Window, root: Rect, list: &Value) -> Vec<Session> {
     let mut rows = Vec::new();
@@ -375,13 +387,13 @@ fn messages(window: &Window, root: Rect, list: &Value, session: &Session) -> Vec
         });
     }
     if let Some(last) = rows.last_mut() {
-        if !last.text.contains('\n') {
-            let preview = session.preview.as_str();
+        let preview = PREVIEW_BADGE
+            .find(&session.preview)
+            .map_or(session.preview.as_str(), |m| &session.preview[m.end()..]);
+        if single_line(&last.text) && single_line(preview) {
             let prefix = preview.strip_suffix(&last.text).unwrap_or("").trim_end();
             if let Some(sender) = prefix.strip_suffix([':', '：']).map(str::trim) {
-                if !sender.is_empty()
-                    && !sender.contains([':', '：', '\n'])
-                    && !sender.starts_with('[')
+                if !sender.is_empty() && !sender.contains([':', '：']) && !sender.starts_with('[')
                 {
                     last.sender = sender.to_owned();
                 }

@@ -280,6 +280,30 @@ async fn classic_configuration_cannot_replace_model_secrets_or_open_a_chat_direc
 }
 
 #[tokio::test]
+async fn workspace_rule_excludes_legacy_sender_and_manual_polling() {
+    let f = Fixture::offline();
+    let store = store::Store::init(f._root.path().join("workspace")).unwrap();
+    let rule = store::Rule {
+        mode: "auto".into(),
+        chat: "模拟群".into(),
+        strategy: "persona".into(),
+        ..store.rule().await.unwrap()
+    };
+    store.save(&rule).await.unwrap();
+    for (path, body) in [
+        ("/api/config", json!({"reply_sender":{"enabled":true}})),
+        ("/api/reply/auto-run-once", json!({})),
+    ] {
+        f.call(submit(path, body), StatusCode::CONFLICT).await;
+    }
+    f.call(
+        get_request("/internal/workspace/plan"),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn compatibility_headers_are_isolated_in_both_directions() {
     let upstream = Router::new()
         .route(

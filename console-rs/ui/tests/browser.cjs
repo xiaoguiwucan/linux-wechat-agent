@@ -35,6 +35,7 @@ async function browserTest() {
     })
     const sends = [],
       generations = [],
+      rules = [],
       errors = []
     let chat = primary,
       revision = 'r1',
@@ -81,6 +82,30 @@ async function browserTest() {
       archive: {},
       deliveries: { items: [], hourly: Array(24).fill(0) },
     }
+    const policy = {
+      ok: true,
+      mode: 'normal',
+      mode_label: '正常',
+      threshold: 38,
+      agent_name: '交接小助理',
+      aliases: ['小禾', '值班助手'],
+      personality: '简洁回答交接问题。',
+      agent_enabled: true,
+      auto_reply_enabled: true,
+      sender_enabled: false,
+      paused: false,
+      allowed: true,
+      configured: true,
+      use_global: false,
+      enabled: true,
+      style_enabled: true,
+      send_delay_min_seconds: 1.2,
+      send_delay_max_seconds: 3.5,
+      poll_interval_seconds: 5,
+      min_interval_seconds: 0,
+      hourly_limit: 12,
+      streak_limit: 3,
+    }
     const fail = (route, reason) => {
       errors.push(reason)
       return route.abort('blockedbyclient')
@@ -94,6 +119,17 @@ async function browserTest() {
       const json = (value) => route.fulfill({ json: value })
       if (key === 'GET /v1/live') return json(snapshot())
       if (key === 'GET /v1/overview') return json(overview)
+      if (key === 'GET /v1/policy') {
+        if (url.searchParams.get('chat') !== primary) return fail(route, 'Unexpected policy target')
+        return json(policy)
+      }
+      if (key === 'POST /v1/rule') {
+        const input = req.postDataJSON()
+        rules.push(input)
+        overview.rule = input.rule
+        overview.monitor.status = input.rule.mode === 'off' ? '已关闭' : '正在监听'
+        return json({ ok: true, rule: input.rule })
+      }
       if (key === 'GET /v1/records')
         return json({
           items: [{ id: 1, chat: primary, kind: 'draft', text: archived, time: '2026-06-15T01:00:00Z' }],
@@ -245,8 +281,179 @@ async function browserTest() {
     assert.ok(!(await modal.isVisible()))
     assert.equal(sends.length, 2)
     assert.notEqual(sends[0].request_id, sends[1].request_id)
+    console.log('PASS  手机布局、已有草稿保护、回显不明时禁止重发')
+
+    await page.goto(origin + '/#automation')
+    await button('仅生成草稿').click()
+    await button('使用当前群').click()
+    const skip = page.getByRole('checkbox', { name: '无需触发词', exact: true })
+    const trigger = page.getByLabel('触发词', { exact: true })
+    const save = button('保存规则')
+    const warning = page.locator('.au-trigger-option p')
+    const state = page.locator('.au-state')
+    assert.equal(await trigger.inputValue(), '小助手')
+    assert.ok(!(await skip.isChecked()))
+    for (const value of ['', ' ', '助', ' 交接助手']) {
+      await trigger.fill(value)
+      assert.ok(await save.isDisabled())
+      assert.ok(!(await skip.isChecked()))
+    }
+    await trigger.fill('交接助手')
+    await skip.check()
+    assert.ok(await trigger.isDisabled())
+    assert.equal(await trigger.inputValue(), '')
+    assert.match(await warning.innerText(), /其他成员的单行文字.*冷却期.*跳过/)
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+    await skip.uncheck()
+    assert.equal(await trigger.inputValue(), '交接助手')
+    await skip.check()
+    await save.click()
+    await state.getByText(/仅生成草稿.*无需触发词/).waitFor()
+    assert.equal(rules.length, 1)
+    assert.equal(rules[0].rule.trigger, '')
+    assert.equal(rules[0].rule.chat, primary)
+    assert.equal(rules[0].rule.mode, 'draft')
+    assert.equal(rules[0].rule.strategy, 'simple')
+    assert.equal(rules[0].confirm_chat, undefined)
+    await page.reload()
+    await warning.waitFor()
+    assert.ok(await skip.isChecked())
+    await skip.uncheck()
+    assert.equal(await trigger.inputValue(), '小助手')
+    await trigger.fill('')
+    assert.ok(await save.isDisabled())
+    await button('取消编辑').click()
+    assert.ok(await skip.isChecked())
+    await button('自动发送').click()
+    await button('核对并开启').click()
+    await page.locator('dialog .au-caution').waitFor()
+    const confirmGroup = page.getByLabel('请输入完整群名')
+    const enable = button('确认开启自动发送')
+    assert.ok(await enable.isDisabled())
+    await confirmGroup.fill(primary + ' ')
+    assert.ok(await enable.isDisabled())
+    assert.equal(rules.length, 1)
+    await confirmGroup.fill(primary)
+    await enable.click()
+    await state.getByText(/自动发送.*无需触发词/).waitFor()
+    assert.deepEqual(rules[1], { rule: { ...rules[0].rule, mode: 'auto' }, confirm_chat: primary })
+    await button('立即停止').click()
+    await state.getByText('接话已关闭').waitFor()
+    assert.deepEqual(rules[2], { rule: { ...rules[0].rule, mode: 'off' } })
+    console.log('PASS  兼容旧规则、触发词校验、无需触发词显式选择与恢复、群名复核和急停')
+
+    // A partial simple-rule edit must neither block a persona rule nor widen
+    // the scope of the original simple rule if the user switches back later.
+    overview.rule = { ...overview.rule, trigger: '交接助手' }
+    overview.monitor.last_decision = {
+      chat: primary,
+      time: '2026-06-15T01:01:00Z',
+      decision: 'silent',
+      reason: 'score_below_threshold',
+      score: 22,
+      threshold: 38,
+      mode_label: '正常',
+      hits: [
+        { name: '群内提问', score: 30 },
+        { name: '上次无人回应', score: -8 },
+      ],
+    }
+    await page.reload()
+    await trigger.waitFor()
+    await button('仅生成草稿').click()
+    await trigger.fill('')
+    await page.getByLabel('冷却时间（秒）').fill('')
+    assert.ok(await save.isDisabled())
+    await button('人格与评分').click()
+    const details = page.locator('.au-policy')
+    const decision = page.locator('.au-decision')
+    await details.getByText(policy.personality).waitFor()
+    assert.equal(await trigger.count(), 0)
+    assert.equal(await skip.count(), 0)
+    assert.equal(await page.getByLabel('冷却时间（秒）').count(), 0)
+    assert.equal(await page.locator('.au-instruction').count(), 0)
+    const detailsText = await details.innerText()
+    for (const item of [
+      '交接小助理',
+      '单群评分策略',
+      '小禾、值班助手',
+      '正常 · 38 分',
+      '提及或评分达标',
+      '1.2–3.5 秒',
+      '5 秒',
+      '12 次',
+      '3 次',
+    ]) {
+      assert.ok(detailsText.includes(item), 'Missing policy detail ' + item)
+    }
+    assert.ok(!detailsText.includes('最小回复间隔'))
+    assert.equal(await details.getByText('人格设置').getAttribute('href'), '/classic#persona')
+    assert.equal(await details.getByText('接话策略').getAttribute('href'), '/classic#talk')
+    assert.match(await decision.innerText(), /得分 22 \/ 门槛 38[\s\S]*评分未达门槛[\s\S]*\+30[\s\S]*-8/)
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+    await save.click()
+    await state.getByText(/仅生成草稿.*人格与评分/).waitFor()
+    assert.deepEqual(rules[3], {
+      rule: { ...rules[0].rule, trigger: '交接助手', strategy: 'persona' },
+    })
+    await page.reload()
+    await details.getByText(policy.personality).waitFor()
+    assert.equal(await button('人格与评分').getAttribute('aria-pressed'), 'true')
+    await button('自动发送').click()
+    const verify = button('核对并开启')
+    await verify.click()
+    assert.ok(await enable.isDisabled())
+    assert.match(await page.locator('.au-summary').innerText(), /门槛 38 分/)
+    assert.doesNotMatch(await page.locator('.au-summary').innerText(), /冷却/)
+    await confirmGroup.fill(primary)
+    policy.paused = true
+    await refresh()
+    await details.getByText(/接话已暂停/).waitFor()
+    await page.locator('dialog.au-dialog').waitFor({ state: 'hidden' })
+    assert.ok(await verify.isDisabled())
+    assert.equal(rules.length, 4)
+    policy.paused = false
+    policy.allowed = false
+    await refresh()
+    await details.getByText(/此群不在允许范围内/).waitFor()
+    assert.ok(await verify.isDisabled())
+    policy.allowed = true
+    policy.enabled = false
+    policy.use_global = true
+    policy.min_interval_seconds = 10
+    overview.monitor.last_decision = { ...overview.monitor.last_decision, chat: other }
+    await refresh()
+    await details.getByText('仅被提及时').waitFor()
+    await details.getByText('沿用全局评分').waitFor()
+    await details.getByText('10 秒').waitFor()
+    await decision.getByText('这个群暂无判定记录').waitFor()
+    policy.auto_reply_enabled = false
+    policy.enabled = true
+    overview.monitor.last_decision = {
+      ...overview.monitor.last_decision,
+      chat: primary,
+      score: null,
+      reason: '已达到本群每小时回复上限',
+      hits: [],
+    }
+    await refresh()
+    await decision.getByText(/未评分/).waitFor()
+    await details.getByText('仅被提及时').waitFor()
+    await verify.click()
+    assert.equal(await confirmGroup.inputValue(), '')
+    await confirmGroup.fill(primary)
+    await enable.click()
+    await state.getByText(/自动发送.*人格与评分/).waitFor()
+    assert.deepEqual(rules[4], { rule: { ...rules[3].rule, mode: 'auto' }, confirm_chat: primary })
+    policy.sender_enabled = true
+    await refresh()
+    await details.getByText(/请先在「接话策略」中关闭/).waitFor()
+    await button('立即停止').click()
+    await state.getByText('接话已关闭').waitFor()
+    assert.deepEqual(rules[5], { rule: { ...rules[3].rule, mode: 'off' } })
+    assert.equal(sends.length, 2)
     assert.deepEqual(errors, [])
-    console.log('PASS  手机布局、已有草稿保护、回显不明时禁止重发。所有请求均由本地模拟接口处理。')
+    console.log('PASS  人格与评分、历史判定、频控、策略变更保护和急停。所有请求均由本地模拟接口处理。')
   } finally {
     await browser.close()
   }

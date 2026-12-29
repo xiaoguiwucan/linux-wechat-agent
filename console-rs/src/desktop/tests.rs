@@ -100,6 +100,54 @@ fn projection_respects_bounds_timestamps_and_unknown_direction() {
 }
 
 #[test]
+fn only_one_strict_unread_badge_may_precede_an_exact_sender_and_body() {
+    for badge in [
+        "[1条] \n",
+        "[2条未读消息]\n",
+        "[3条]\t \r\n",
+        "[4条] ",
+        "[5条未读消息]  ",
+    ] {
+        let mut data = payload();
+        data["tree"]["children"][3]["children"][0]["name"] =
+            json!(format!("演练甲群\n{badge}小禾: 好的\n09:18"));
+        let frame = read(&data).summary();
+        let last = &frame["messages"][2];
+        assert_eq!(last["sender"], "小禾", "{badge:?}");
+        assert_eq!(last["time"], "09:18");
+        assert!(last["own"].is_null());
+        assert!(frame["sessions"][0]["unread"].as_u64().unwrap() > 0);
+    }
+}
+
+#[test]
+fn ambiguous_or_spoofed_previews_never_identify_a_sender() {
+    for preview in [
+        "[0条] 小禾: 好的",
+        "[01条] 小禾: 好的",
+        "[1条]小禾: 好的",
+        "[提醒]\n小禾: 好的",
+        "转发\n小禾: 好的",
+        "[1条]\n\n小禾: 好的",
+        "[1条] [2条] 小禾: 好的",
+        "[1条]\n小禾: \n好的",
+        "[1条]\n小禾:\u{2028}好的",
+        "[1条]\n小禾: 小雨: 好的",
+        "[1条]\n小禾: 好的…",
+        "[1条]\n好的",
+    ] {
+        let mut data = payload();
+        data["tree"]["children"][3]["children"][0]["name"] =
+            json!(format!("演练甲群\n{preview}\n09:18"));
+        assert_eq!(
+            read(&data).summary()["messages"][2]["sender"],
+            "",
+            "{preview:?}"
+        );
+    }
+}
+
+#[test]
 fn duplicate_or_disputed_recipient_blocks_write() {
     for i in 0..5 {
         let mut data = payload();
@@ -349,13 +397,50 @@ async fn ambiguous_result_is_not_retried_or_leaked() {
     assert_eq!(shared.lock().unwrap().actions.len(), 2);
 }
 
-/// Exercise one real monitoring cycle at a time, without timers or a real
-/// desktop. Both the model and legacy settings endpoint are loopback fixtures.
-async fn monitor_flow(mode: &str) {
-    use crate::{archive::Archive, models::tests::model_fixture, store::Store, workspace, App};
-    type Requests = Arc<Mutex<Vec<Value>>>;
+type Requests = Arc<Mutex<Vec<Value>>>;
+
+struct MonitorFixture {
+    app: Arc<crate::App>,
+    shared: Shared,
+    requests: Requests,
+    plans: Requests,
+    server: tokio::task::JoinHandle<()>,
+    _tmp: tempfile::TempDir,
+}
+
+async fn persona_plan(State(plans): State<Requests>, Json(input): Json<Value>) -> Json<Value> {
+    let Some(body) = input["text"].as_str() else {
+        // The monitor may recheck the current strategy before each delivery.
+        return Json(json!({
+            "ok":true,"mode":"normal","mode_label":"正常","threshold":38,
+            "agent_name":"模拟","personality":"谨慎","aliases":["小风"],
+            "auto_reply_enabled":true,"agent_enabled":true,"paused":false,
+            "style_enabled":false,"send_delay_min_seconds":0,"send_delay_max_seconds":0,
+            "poll_interval_seconds":5,"allowed":true,"configured":false
+        }));
+    };
+    let reply = body == "小风";
+    plans.lock().unwrap().push(input);
+    Json(json!({
+        "ok":true,"decision":if reply {"reply"} else {"silent"},
+        "reason":if reply {"提到机器人昵称"} else {"未达门槛"},
+        "score":if reply {45} else {0},"threshold":38,"mode":"normal","mode_label":"正常",
+        "hits":[],"reply":if reply {"模拟答复"} else {""},
+        "send_delay_seconds":0,"poll_interval_seconds":5
+    }))
+}
+
+/// Exercise one monitoring cycle at a time. The desktop, model and policy
+/// endpoints are loopback fixtures and each test has a fresh temporary store.
+async fn monitor_fixture() -> MonitorFixture {
+    use crate::{archive::Archive, models::tests::model_fixture, store::Store, App};
     let requests = Requests::default();
+    let plans = Requests::default();
     let provider = Router::new()
+        .route(
+            "/internal/workspace/plan",
+            post(persona_plan).with_state(plans.clone()),
+        )
         .route(
             "/api/status-lite",
             get(|| async { Json(json!({"config":{"reply_sender":{"enabled":false}}})) }),
@@ -389,8 +474,28 @@ async fn monitor_flow(mode: &str) {
         write: tokio::sync::Mutex::new(()),
         monitor: Default::default(),
     });
+    MonitorFixture {
+        app,
+        shared,
+        requests,
+        plans,
+        server,
+        _tmp: tmp,
+    }
+}
+
+async fn monitor_flow(mode: &str, trigger: &str, delayed_preview: bool) {
+    use crate::workspace;
+    let MonitorFixture {
+        app,
+        shared,
+        requests,
+        plans,
+        server,
+        _tmp,
+    } = monitor_fixture().await;
     let chat = "演练甲群";
-    let rule = json!({"rule":{"mode":mode,"chat":chat,"trigger":"小助手","cooldown":30},
+    let rule = json!({"rule":{"mode":mode,"chat":chat,"trigger":trigger,"cooldown":30},
                         "confirm_chat":chat});
     // A triggering message is already on screen when the operator enables
     // the rule. It establishes a baseline and must not invoke the model.
@@ -404,21 +509,42 @@ async fn monitor_flow(mode: &str) {
     workspace::poll(&app).await.unwrap();
     assert!(requests.lock().unwrap().is_empty());
     assert!(shared.lock().unwrap().actions.is_empty());
+    let body = if trigger.is_empty() {
+        "新问题"
+    } else {
+        "小助手：新问题"
+    };
     {
         let mut state = shared.lock().unwrap();
         let controls = &mut state.tree["tree"]["children"];
-        controls[3]["children"][0]["name"] = json!("演练甲群\n小禾：小助手：新问题\n09:19");
         controls[4]["children"]
             .as_array_mut()
             .unwrap()
-            .push(item("小助手：新问题", 411, 80));
+            .push(item(body, 411, 80));
+    }
+    if delayed_preview {
+        // Pelorus may expose the new message before the session row refreshes.
+        // The stale preview must never be used to attribute this message.
+        workspace::poll(&app).await.unwrap();
+        assert!(requests.lock().unwrap().is_empty());
+        assert!(shared.lock().unwrap().actions.is_empty());
+    }
+    {
+        let mut state = shared.lock().unwrap();
+        state.tree["tree"]["children"][3]["children"][0]["name"] =
+            json!(format!("演练甲群\n[1条] \n小禾: {body}\n09:19"));
     }
     workspace::poll(&app).await.unwrap();
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    if mode == "auto" {
+        assert_eq!(shared.lock().unwrap().actions.len(), 2);
+    }
     // Repeated polls and re-enabling the same rule must not replay history.
     workspace::poll(&app).await.unwrap();
     workspace::configure(&app, rule).await.unwrap();
     workspace::poll(&app).await.unwrap();
     server.abort();
+    assert!(plans.lock().unwrap().is_empty());
     let records = app
         .store
         .recent(chat.into(), String::new(), 10)
@@ -430,7 +556,7 @@ async fn monitor_flow(mode: &str) {
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0]["messages"][1]["content"], "新问题");
     assert!(!calls[0].to_string().contains("旧问题"));
-    let mut expected = vec![("received", "小助手：新问题"), ("draft", "模拟答复")];
+    let mut expected = vec![("received", body), ("draft", "模拟答复")];
     let state = shared.lock().unwrap();
     if mode == "auto" {
         expected.push(("sent", "模拟答复"));
@@ -463,10 +589,84 @@ async fn monitor_flow(mode: &str) {
 
 #[tokio::test]
 async fn monitor_generates_one_draft_and_never_touches_the_editor() {
-    monitor_flow("draft").await;
+    monitor_flow("draft", "小助手", false).await;
 }
 
 #[tokio::test]
 async fn monitor_auto_submits_once_and_does_not_reply_to_its_own_echo() {
-    monitor_flow("auto").await;
+    monitor_flow("auto", "小助手", false).await;
+}
+
+#[tokio::test]
+async fn monitor_without_trigger_waits_for_sender_then_submits_only_once() {
+    monitor_flow("auto", "", true).await;
+}
+
+#[tokio::test]
+async fn persona_silence_leaves_next_alias_eligible_and_uses_only_the_planned_reply() {
+    use crate::workspace;
+    let MonitorFixture {
+        app,
+        shared,
+        requests,
+        plans,
+        server,
+        _tmp,
+    } = monitor_fixture().await;
+    let chat = "演练甲群";
+    let rule = json!({
+        "rule":{"strategy":"persona","mode":"auto","chat":chat,"trigger":"小助手","cooldown":120},
+        "confirm_chat":chat
+    });
+    workspace::configure(&app, rule).await.unwrap();
+    workspace::poll(&app).await.unwrap();
+    assert!(plans.lock().unwrap().is_empty());
+    let incoming = |body: &str, y| {
+        let mut state = shared.lock().unwrap();
+        let controls = &mut state.tree["tree"]["children"];
+        controls[3]["children"][0]["name"] = json!(format!("{chat}\n[1条] \n小禾: {body}\n09:19"));
+        controls[4]["children"]
+            .as_array_mut()
+            .unwrap()
+            .push(item(body, y, 56));
+    };
+    incoming("普通文字", 411);
+    workspace::poll(&app).await.unwrap();
+    let info = app.monitor.lock().await.info();
+    assert_eq!(info["last_decision"]["decision"], "silent");
+    assert_eq!(info["last_decision"]["score"], 0);
+    assert_eq!(plans.lock().unwrap().len(), 1);
+    assert!(shared.lock().unwrap().actions.is_empty());
+    assert_eq!(app.store.summary().await.unwrap()["items"], json!([]));
+
+    // No prefix and no wait for the keyword strategy's 120-second cooldown.
+    incoming("小风", 467);
+    workspace::poll(&app).await.unwrap();
+    let info = app.monitor.lock().await.info();
+    assert_eq!(info["last_decision"]["decision"], "reply");
+    assert_eq!(info["last_decision"]["score"], 45);
+    assert_eq!(shared.lock().unwrap().actions.len(), 2);
+    // Neither the local echo nor the subsequent unchanged frame can trigger a plan.
+    workspace::poll(&app).await.unwrap();
+    workspace::poll(&app).await.unwrap();
+    server.abort();
+    let deliveries = app.store.summary().await.unwrap();
+    assert_eq!(deliveries["items"].as_array().unwrap().len(), 1);
+    assert_eq!(deliveries["items"][0]["state"], "confirmed");
+    assert!(requests.lock().unwrap().is_empty());
+    let calls = plans.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    for (call, body) in calls.iter().zip(["普通文字", "小风"]) {
+        assert_eq!(call["chat"], chat);
+        assert_eq!(call["sender"], "小禾");
+        assert_eq!(call["text"], body);
+        assert!(call["recent"].is_array());
+    }
+    assert_eq!(
+        shared.lock().unwrap().actions,
+        vec![
+            json!({"name":"type","arguments":{"text":"模拟答复","replace":false}}),
+            json!({"name":"key","arguments":{"keys":"Return"}})
+        ]
+    );
 }

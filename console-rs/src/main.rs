@@ -4,6 +4,7 @@ mod guard;
 #[cfg(test)]
 mod http_tests;
 mod models;
+mod policy;
 mod store;
 mod workspace;
 use axum::{
@@ -52,6 +53,7 @@ async fn view(
         "live" => s.desktop.snapshot().await.map(workspace::annotated),
         "models" => s.models.list().await,
         "rule" => s.store.rule().await.map(|r| json!({"rule":r})),
+        "policy" => policy::settings(&s, text(&params, "chat")).await,
         "overview" => {
             let (a, d, r, models) = tokio::join!(
                 s.archive.overview(),
@@ -152,6 +154,13 @@ async fn compat(State(s): State<Shared>, req: Request) -> Response {
     let mut request = s
         .http
         .request(req.method().clone(), format!("{}{}", s.legacy, resource));
+    let _config_lock = if req.method() == Method::POST
+        && matches!(path.as_str(), "/api/config" | "/api/reply/auto-run-once")
+    {
+        Some(s.write.lock().await)
+    } else {
+        None
+    };
     if req.method() == Method::POST {
         let Ok(data) = to_bytes(req.into_body(), 12_000_000).await else {
             return error(StatusCode::PAYLOAD_TOO_LARGE, "提交内容过大");
@@ -183,8 +192,8 @@ async fn compat(State(s): State<Shared>, req: Request) -> Response {
                 );
             }
         }
-        if cfg["reply_sender"]["enabled"] == true
-            && s.store.rule().await.is_ok_and(|r| r.mode != "off")
+        if (path == "/api/reply/auto-run-once" || cfg["reply_sender"]["enabled"] == true)
+            && !s.store.rule().await.is_ok_and(|r| r.mode == "off")
         {
             return error(StatusCode::CONFLICT, "请先关闭工作台自动接话");
         }

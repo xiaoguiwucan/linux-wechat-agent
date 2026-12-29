@@ -11848,14 +11848,16 @@ def local_wechat_account_username() -> str:
     return ""
 
 
-def bot_aliases(config: dict | None = None, chat_username: str = "") -> list[str]:
-    config = config or read_config()
+DEFAULT_BOT_ALIASES = ["小风二代", "小风", "机器人", "agent", "AI"]
+
+
+def configured_bot_names(config: dict) -> list[str]:
     agent = config.get("agent") or {}
-    aliases = []
-    for value in [agent.get("name"), *(agent.get("aliases") or [])]:
-        text = clean_contact_text(value)
-        if text:
-            aliases.append(text)
+    return unique_texts([clean_contact_text(v) for v in [agent.get("name"), *(agent.get("aliases") or [])]])
+
+
+def bot_aliases(config: dict | None = None, chat_username: str = "") -> list[str]:
+    aliases = configured_bot_names(config or read_config())
     self_username = local_wechat_account_username()
     if self_username:
         contacts = contact_directory(chat_username)
@@ -11870,7 +11872,7 @@ def bot_aliases(config: dict | None = None, chat_username: str = "") -> list[str
             )
             if clean_contact_text(value)
         )
-    aliases.extend(["小风二代", "小风", "机器人", "agent", "AI"])
+    aliases.extend(DEFAULT_BOT_ALIASES)
     return unique_texts(aliases)
 
 
@@ -11893,7 +11895,10 @@ def alias_matches_loose_text(alias_key: str, normalized_text: str, original_text
 
 
 def detect_bot_mention(text: str, config: dict | None = None, chat_username: str = "") -> dict:
-    aliases = bot_aliases(config, chat_username)
+    return match_bot_mention(text, bot_aliases(config, chat_username))
+
+
+def match_bot_mention(text: str, aliases: list[str]) -> dict:
     normalized = normalize_alias_match_text(text)
     if not normalized:
         return {"mentions_bot": False, "mentions_bot_explicit": False, "bot_alias": "", "aliases": aliases}
@@ -14189,7 +14194,7 @@ def suite_status() -> dict:
     return STATUS_API.api_status()
 
 
-def evaluate_talk(payload: dict, config: dict | None = None) -> dict:
+def evaluate_talk(payload: dict, config: dict | None = None, *, known_mention: dict | None = None) -> dict:
     config = config or read_config()
     mode_key = payload.get("mode") or config.get("agent", {}).get("reply_mode", "normal")
     mode = config.get("talk_modes", {}).get(mode_key) or config.get("talk_modes", {}).get("normal", {})
@@ -14204,7 +14209,9 @@ def evaluate_talk(payload: dict, config: dict | None = None) -> dict:
         "mentions_bot_explicit": bool(context.get("mentions_bot_explicit")),
         "bot_alias": context.get("bot_alias") or "",
     }
-    if not mention_info["mentions_bot"]:
+    if known_mention is not None:
+        mention_info = known_mention
+    elif not mention_info["mentions_bot"]:
         mention_info = detect_bot_mention(text, config, str(context.get("chat_username") or ""))
 
     def add(name: str, value: int | float, kind: str = "positive") -> None:
@@ -14253,7 +14260,9 @@ def evaluate_talk(payload: dict, config: dict | None = None) -> dict:
         add("破冰/求回应/叫大家说话", 32)
     if is_daily_report_request(text):
         add("群聊日报/总结明确任务", 65)
-    if is_image_understanding_request(text, str(context.get("type_label") or ""), config):
+    if any(word in text for word in IMAGE_UNDERSTANDING_REQUEST_WORDS) and is_image_understanding_request(
+        text, str(context.get("type_label") or ""), config
+    ):
         add("图片理解明确任务", 55)
     elif context.get("image_analysis_requested"):
         add("图片消息匹配到近邻图片理解请求", 80)
@@ -14305,22 +14314,25 @@ def evaluate_talk(payload: dict, config: dict | None = None) -> dict:
     }
 
 
-def infer_talk_context(message: dict | None, recent: list[dict], explicit: dict | None = None) -> dict:
+def infer_talk_context(
+    message: dict | None, recent: list[dict], explicit: dict | None = None, *,
+    config: dict | None = None, known_mention: dict | None = None,
+) -> dict:
     explicit = explicit or {}
     text = (message or {}).get("text") or ""
     if not text and message:
         _, text = message_index_text(message)
     chat_username = str((message or {}).get("chat_username") or explicit.get("chat_username") or "").strip()
-    config = read_config()
-    mention_info = detect_bot_mention(text, config, chat_username)
+    config = config or read_config()
+    mention_info = known_mention if known_mention is not None else detect_bot_mention(text, config, chat_username)
     sender_key = clean_contact_text(explicit.get("sender_key") or (message or {}).get("sender_hint") or "")
     sender_name = clean_contact_text(explicit.get("sender_name") or sender_key)
     group_nickname = clean_contact_text(explicit.get("group_nickname") or "")
-    if sender_key and chat_username:
+    if known_mention is None and sender_key and chat_username:
         contact = contact_directory(chat_username).get(sender_key, {})
         group_nickname = group_display_name(sender_key, contact) or group_nickname
         sender_name = group_nickname or sender_name
-    explicit_mention = explicit_reply_mention_request(text, chat_username, config)
+    explicit_mention = {} if known_mention is not None else explicit_reply_mention_request(text, chat_username, config)
     reply_target_name = (
         clean_contact_text(explicit.get("reply_target_name"))
         or clean_contact_text(explicit_mention.get("group_nickname") or explicit_mention.get("display"))
@@ -16445,6 +16457,11 @@ def memory_task_evidence_status(message: dict, query: str, memory: dict, timelin
 def preview_reply(payload: dict, config: dict | None = None) -> dict:
     config = config or read_config()
     debug = debug_talk(payload, config=config)
+    return render_scored_reply(debug, config)
+
+
+def render_scored_reply(debug: dict, config: dict, *, use_memory: bool = True) -> dict:
+    """Generate once from the exact context that passed scoring. No desktop writes."""
     profile = {**active_profile(config)}
     message = {
         **debug["message"],
@@ -16467,10 +16484,10 @@ def preview_reply(payload: dict, config: dict | None = None) -> dict:
             before_time=int(message.get("create_time") or 0) if message.get("message_uid") else None,
             limit=timeline_limit_for_query(query),
         )
-        if is_memory_task_text(query)
+        if use_memory and is_memory_task_text(query)
         else []
     )
-    memory = active_semantic_context(debug.get("chat") or "", query, limit=8)
+    memory = active_semantic_context(debug.get("chat") or "", query, limit=8) if use_memory else {}
     evidence_status = memory_task_evidence_status(message, query, memory, timeline)
     if not evidence_status.get("ok"):
         error = f"真实记忆证据不足: {evidence_status.get('reason') or 'unknown'}"
@@ -16579,6 +16596,249 @@ def preview_reply(payload: dict, config: dict | None = None) -> dict:
         "style_clone": style_result,
         "error": error,
     }
+
+
+def workspace_group_id(title: str) -> str:
+    """Only an exact, unique indexed group may contribute stored context."""
+    if not MEMORY_DB.exists():
+        return ""
+    with closing(db_connect(MEMORY_DB, readonly=True)) as conn:
+        if not table_exists(conn, "chats"):
+            return ""
+        rows = conn.execute(
+            "SELECT username,is_group FROM chats WHERE trim(display_name)=? LIMIT 2", (title,)
+        ).fetchall()
+    if not rows:
+        return ""
+    if len(rows) != 1 or rows[0]["is_group"] != 1 or not rows[0]["username"]:
+        raise ValueError("ambiguous group")
+    return str(rows[0]["username"])
+
+
+def workspace_policy(title: str, group_id: str, config: dict) -> tuple[dict, dict]:
+    # Missing sync is normal on a fresh installation. The title is verified by
+    # Rust but must never serve as a database ID or an unscoped memory selector.
+    policy_key = group_id if group_id and chat_reply_setting(config, group_id) else title
+    effective = effective_reply_config(config, policy_key)
+    scoped = effective_config_for_chat(config, policy_key)
+    activation = auto_reply_activation_state(scoped)
+    agent = scoped.get("agent") or {}
+    sender = scoped.get("reply_sender") or {}
+    mode = effective["mode"]
+
+    def limit(field: str) -> int:
+        values = [int(source.get(field) or 0) for source in (mode, sender)]
+        positive = [v for v in values if v > 0]
+        return (max if field == "min_interval_seconds" else min)(positive, default=0)
+
+    # Legacy style_clone can point at a persona from a different group. Only
+    # enable rewrites for a card bound to this exact indexed group.
+    personas = style_personas_settings(scoped)
+    legacy = style_clone_settings(scoped)
+    selected = selected_style_persona(group_id, scoped)
+    style = bool(group_id and agent.get("style_rewrite_enabled", True) and (
+        (selected and personas["enabled"] and personas["rewrite_enabled"])
+        or (legacy["chat_username"] == group_id and legacy["enabled"] and legacy["rewrite_enabled"])
+    ))
+    if not style:
+        scoped = {**scoped, "agent": {**agent, "style_rewrite_enabled": False}}
+    allowed = is_auto_reply_allowed_chat(
+        {"chat_username": group_id, "chat_display_name": title}, allowed_auto_reply_chats(config)
+    )
+    if not group_id:
+        # An unresolved ID-based deny or override must never be bypassed by a
+        # title-only match. A default, unconfigured installation remains usable.
+        overrides = config.get("chat_reply_settings") or {}
+        exclusions = sender.get("excluded_members_by_chat") or {}
+        if any(k.endswith("@chatroom") for k in (*overrides, *exclusions)):
+            allowed = False
+    summary = {
+        "ok": True, "mode": effective["reply_mode"], "mode_label": mode.get("label", effective["reply_mode"]),
+        "threshold": int(mode.get("threshold", 50)), "enabled": effective["enabled"],
+        "configured": effective["configured"], "use_global": effective["use_global"], "allowed": allowed,
+        "agent_name": agent.get("name") or "", "personality": agent.get("personality") or "",
+        "aliases": configured_bot_names(scoped), "style_enabled": style,
+        "agent_enabled": activation["agent_enabled"], "auto_reply_enabled": activation["agent_auto_reply_enabled"],
+        "sender_enabled": activation["sender_enabled"], "paused": activation["maintenance_paused"],
+        "send_delay_min_seconds": clamp_float(sender.get("send_delay_min_seconds"), 1.2, 0, 30),
+        "send_delay_max_seconds": clamp_float(sender.get("send_delay_max_seconds"), 4.8, 0, 120),
+        "poll_interval_seconds": clamp_float(sender.get("poll_interval_seconds"), 5, 1, 300),
+        "min_interval_seconds": limit("min_interval_seconds"),
+        "hourly_limit": limit("hourly_limit"), "streak_limit": limit("streak_limit"),
+    }
+    # Re-check policy changes during model generation and the randomized wait.
+    # No credentials, timestamps, health probes or sampled delays enter this ID.
+    profile = active_profile(scoped)
+    revision = [
+        group_id, sorted(excluded_members_for_chat(config, group_id, title)), agent.get("safety_policy"),
+        [profile.get(k) for k in ("id", "model", "base_url", "temperature", "max_tokens")],
+        [selected, personas["strength"], personas["max_reply_chars"]] if style else [],
+        [legacy["person_key"], legacy["strength"]] if style and not selected else [],
+    ]
+    summary["policy_revision"] = hashlib.sha256(json.dumps(revision, sort_keys=True).encode()).hexdigest()
+    return summary, scoped
+
+
+def workspace_sender(group_id: str, title: str, sender: str, config: dict) -> tuple[str, str]:
+    """Resolve only within the bound group. Never use a first fuzzy contact match."""
+    aliases = unique_texts(["我", "自己", "Me", "You", *configured_bot_names(config)])
+    own = {normalize_alias_match_text(v) for v in aliases}
+    excluded = {normalize_alias_match_text(v) for v in excluded_members_for_chat(config, group_id, title)}
+    names = {normalize_alias_match_text(sender)}
+    if not all(names) or own & names:
+        return "", "本人或无法识别的发言者"
+    if excluded & names:
+        return "", "已排除该成员"
+    matches = []
+    if group_id and AI_DB.exists():
+        with closing(db_connect(AI_DB, readonly=True)) as conn:
+            if table_exists(conn, "chat_member_identity_map"):
+                matches = conn.execute(
+                    """SELECT member_username,group_nickname,nickname,remark,alias
+                       FROM chat_member_identity_map WHERE chat_username=?
+                       AND ? IN (group_nickname,nickname,remark,alias,member_username) LIMIT 2""",
+                    (group_id, sender),
+                ).fetchall()
+    if len(matches) > 1 or (excluded and not matches):
+        return "", "无法唯一核对群成员"
+    if not matches:
+        return "", ""
+    names.update(normalize_alias_match_text(v) for v in matches[0] if v)
+    if own & names:
+        return "", "跳过本人消息"
+    if excluded & names:
+        return "", "已排除该成员"
+    return matches[0]["member_username"], ""
+
+
+def workspace_recent(items: list, now: int) -> list[dict]:
+    rows = []
+    for item in items[-16:]:
+        if not isinstance(item, dict) or not isinstance(item.get("text"), str) or not item["text"].strip():
+            continue
+        age = item.get("age_seconds")
+        timestamp = now - int(age) if type(age) in (int, float) and 0 <= age <= now else None
+        name = item.get("sender")
+        rows.append({
+            "text": item["text"][:2000], "sender_hint": name[:128] if isinstance(name, str) else "",
+            "is_self_message": item.get("is_self_message") is True, "create_time": timestamp,
+        })
+    return rows
+
+
+def workspace_text_only(text: str, aliases: list[str]) -> bool:
+    if is_daily_report_request(text) or extract_first_url(text):
+        return False
+    if any(w in text for w in IMAGE_UNDERSTANDING_REQUEST_WORDS):
+        return False
+    if any(w in text for w in IMAGE_SEND_REQUEST_MARKERS) and any(w in text for w in IMAGE_SEND_TYPE_WORDS):
+        return False
+    if any(w in text.lower() for w in WEB_SEARCH_INTENT_WORDS if w != "安排"):
+        return False
+    if re.fullmatch(r"\[(?:图片|文件|视频|语音|动画表情|表情|Image|Video|Voice|Sticker)\]", text):
+        return False
+    # Existing blue mention handling belongs to the classic sender. Only an
+    # incoming mention of the bot itself may be answered as plain text.
+    for alias in sorted(aliases, key=len, reverse=True):
+        text = re.sub(r"[@＠]\s*" + re.escape(alias) + r"(?=[\s,，:：?？!！]|$)", "", text, flags=re.I)
+    return not re.search(r"[@＠]|(?:帮我|请|给我)(?:转发|发文件|提醒|艾特)", text)
+
+
+def workspace_plan(payload: dict, config: dict | None = None) -> dict:
+    """Internal planning endpoint. All desktop effects remain in Rust."""
+    title = payload.get("chat") if isinstance(payload, dict) else None
+    if (not isinstance(title, str) or not title.strip() or title != title.strip()
+            or len(title) > 128 or any(not ch.isprintable() for ch in title)):
+        return {"ok": False, "decision": "ignore", "reason": "请核对目标群名", "reply": ""}
+    try:
+        group_id = workspace_group_id(title)
+        policy, scoped = workspace_policy(title, group_id, config or read_config())
+    except (ValueError, OSError, sqlite3.Error):
+        return {"ok": False, "decision": "ignore", "reason": "无法唯一核对群名及策略", "reply": ""}
+    if set(payload) == {"chat"}:
+        return policy
+    result = {k: policy[k] for k in (
+        "mode", "mode_label", "threshold", "poll_interval_seconds", "min_interval_seconds", "hourly_limit", "streak_limit"
+    )}
+    result.update(ok=True, decision="ignore", score=0, hits=[], reply="", send_delay_seconds=0)
+
+    def skip(reason: str) -> dict:
+        return {**result, "reason": reason}
+
+    text = payload.get("text")
+    sender = payload.get("sender")
+    evaluate_only = payload.get("evaluate_only", False)
+    recent = payload.get("recent", [])
+    if (not isinstance(text, str) or not text.strip() or len(text) > 2000 or len(text.splitlines()) != 1
+            or not isinstance(sender, str) or not sender.strip() or len(sender) > 128 or len(sender.splitlines()) != 1
+            or type(evaluate_only) is not bool or not isinstance(recent, list)):
+        return skip("仅处理可辨认发言者的单行文字")
+    if payload.get("is_self_message") or not policy["agent_enabled"]:
+        return skip("本人消息或助手已关闭")
+    if policy["paused"]:
+        return skip("维护中，接话已暂停")
+    if policy["sender_enabled"]:
+        return skip("经典发送器已启用")
+    if not policy["allowed"]:
+        return skip("当前群不在允许范围或缺少群标识")
+    sender, text = sender.strip(), text.strip()
+    sender_id, blocked = workspace_sender(group_id, title, sender, scoped)
+    if blocked:
+        return skip(blocked)
+    aliases = unique_texts(policy["aliases"] + DEFAULT_BOT_ALIASES)
+    mention = match_bot_mention(text, aliases)
+    if not mention["mentions_bot"] and not (policy["enabled"] and policy["auto_reply_enabled"]):
+        return skip("仅回应提及助手的消息")
+    if not workspace_text_only(text, aliases):
+        return skip("需要经典技能或原生提及，已跳过")
+    if not group_id and is_memory_task_text(text):
+        return skip("缺少本群历史证据")
+    now = int(time.time())
+    rows = workspace_recent(recent, now)
+    if any(row["is_self_message"] and row["text"] == text for row in rows):
+        return skip("与近期本人发言重复")
+    if "recent" not in payload and group_id:
+        with closing(db_connect(MEMORY_DB, readonly=True)) as conn:
+            has_history = table_exists(conn, "messages")
+        if has_history:
+            rows = recent_context(group_id, before_time=now, limit=16)
+            if rows and rows[-1]["text"] == text and rows[-1]["sender_hint"] == sender:
+                rows.pop()
+    message = {
+        "chat_username": group_id, "chat_display_name": title, "type_label": "text", "text": text,
+        "sender_hint": sender, "sender_key": sender_id,
+    }
+    context = infer_talk_context(
+        message, rows, {
+            "sender_key": sender_id, "sender_name": sender, "group_nickname": sender,
+            "group_auto_reply_enabled": policy["enabled"] and policy["auto_reply_enabled"],
+            "is_self_message": False, "reply_to_sender": False, "reply_mention_required": False,
+        }, config=scoped, known_mention=mention,
+    )
+    scoring = evaluate_talk(
+        {"text": text, "mode": policy["mode"], "context": context}, config=scoped, known_mention=mention,
+    )
+    result.update(
+        decision=scoring["decision"], score=scoring["score"], threshold=scoring["threshold"],
+        hits=[{"name": hit["name"], "score": hit["score"]} for hit in scoring["hits"]],
+    )
+    if result["decision"] != "reply":
+        return skip("评分低于当前阈值" if result["decision"] == "silent" else "当前策略不接话")
+    result["reason"] = "提及助手" if mention["mentions_bot"] else "达到接话阈值"
+    if evaluate_only:
+        return result
+    debug = {
+        "chat": group_id, "text": text, "message": message, "context": context, "recent": rows, "scoring": scoring,
+    }
+    preview = render_scored_reply(debug, scoped, use_memory=bool(group_id and AI_DB.exists()))
+    reply = str(preview.get("reply") or "").strip()
+    if not preview.get("ok") or not reply:
+        return {**result, "ok": False, "decision": "silent", "reason": "无法生成有依据的回复"}
+    result.update(
+        reply=reply, send_delay_seconds=reply_sender_delays(scoped)["send_delay_seconds"],
+        style_applied=bool((preview.get("style_clone") or {}).get("applied")),
+    )
+    return result
 
 
 def semantic_extract_loop() -> None:
@@ -16955,6 +17215,24 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802
         parsed = urlparse(self.path)
         length = clamp_int(self.headers.get("Content-Length"), 0, 0, 12_000_000)
+        if parsed.path == "/internal/workspace/plan":
+            # Keep chat payloads out of the generic API error logger. The Rust
+            # service exposes neither this path nor its raw internal inputs.
+            if length > 256 * 1024:
+                self.close_connection = True
+                json_response(self, {"ok": False, "reason": "上下文过长"}, 413)
+                return
+            try:
+                data = json.loads(self.rfile.read(length))
+            except (ValueError, RecursionError):
+                json_response(self, {"ok": False, "reason": "消息格式无效"}, 400)
+                return
+            try:
+                result = workspace_plan(data)
+            except Exception:
+                result = {"ok": False, "decision": "ignore", "reason": "无法核对接话策略或生成回复", "reply": ""}
+            json_response(self, result, 200)
+            return
         body = self.rfile.read(length) if length else b"{}"
         try:
             payload = json.loads(body.decode("utf-8") or "{}")
