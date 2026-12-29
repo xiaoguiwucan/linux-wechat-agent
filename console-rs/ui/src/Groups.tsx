@@ -29,6 +29,8 @@ type Group = {
   source: Source
   captured_at: string | null
   member_count: number | null
+  auto_status?: 'waiting' | 'reading' | 'failed' | 'ready' | 'partial'
+  auto_error?: string | null
 }
 type Member = {
   name: string
@@ -40,7 +42,7 @@ type Member = {
 }
 type Directory = { groups: Group[]; warnings: string[] }
 type Profile = { group: Group; members: Member[]; warnings: string[] }
-type Selection = { id: string; missing?: boolean }
+type Selection = { id: string; missing?: boolean; pinned?: boolean }
 const source = { snapshot: '微信群资料', archive: '本地归档', observed: '近期发言记录', none: '暂无名单' }
 const mode = (g: Group) =>
   g.configured ? { auto: '自动回复', draft: '仅草稿', off: '接话已关' }[g.mode] : '未设接话'
@@ -101,7 +103,7 @@ function Refresh({ reload, busy }: { reload: () => void; busy: boolean }) {
   )
 }
 
-function Members({ profile }: { profile: Profile }) {
+function Members({ profile, pin }: { profile: Profile; pin: () => void }) {
   const [query, setQuery] = useState('')
   const { group, members } = profile
   const needle = key(query)
@@ -113,6 +115,11 @@ function Members({ profile }: { profile: Profile }) {
   const observed = group.source === 'observed'
   const complete =
     !observed && group.complete && (group.member_count == null || group.member_count === members.length)
+  const partial = !complete && !observed && group.member_count != null && group.member_count >= members.length
+  const reading = group.auto_status === 'reading'
+  const failed = group.auto_status === 'failed'
+  const waiting = group.active && !group.ambiguous && !failed && !reading
+  const count = partial ? members.length + ' / ' + group.member_count : members.length
   const stamp =
     group.captured_at && Number.isFinite(Date.parse(group.captured_at)) ? timeLabel(group.captured_at) : null
   const tail = stamp ? ' · ' + stamp : ''
@@ -121,9 +128,22 @@ function Members({ profile }: { profile: Profile }) {
       <div className="gd-members-head">
         <h3 id="gd-members-heading">
           {observed ? '近期发言人' : '群成员'}
-          <small aria-live="polite">{needle ? '匹配 ' + matches.length : members.length}</small>
+          {!!members.length && (
+            <small aria-live="polite" className={partial && !needle ? 'gd-progress' : undefined}>
+              {needle ? '匹配 ' + matches.length : count}
+            </small>
+          )}
         </h3>
-        {!!members.length && <SearchBox name="搜索成员或备注" value={query} set={setQuery} />}
+        {!!members.length && (
+          <SearchBox
+            name="搜索成员或备注"
+            value={query}
+            set={(s) => {
+              pin()
+              setQuery(s)
+            }}
+          />
+        )}
       </div>
       {!!members.length && (
         <>
@@ -132,7 +152,15 @@ function Members({ profile }: { profile: Profile }) {
             <span>
               {source[group.source]}
               {tail} ·{' '}
-              {observed ? '仅含发过消息的昵称，无法核对全员' : complete ? '名单已齐' : '仅有部分名单'}
+              {observed
+                ? '仅含发过消息的昵称，无法核对全员'
+                : failed
+                  ? '上次名单'
+                  : complete
+                    ? '名单已齐'
+                    : '仅有部分名单'}
+              {reading && ' · 正在自动同步'}
+              {group.active && group.auto_status === 'waiting' && ' · 等待自动同步'}
             </span>
           </div>
           {matches.length ? (
@@ -169,14 +197,32 @@ function Members({ profile }: { profile: Profile }) {
         </>
       )}
       {!members.length && (
-        <div className="gd-empty">
-          <ContactRound size={30} aria-hidden />
-          <b>尚未读取成员名单</b>
+        <div className="gd-empty" role="status">
+          {reading ? (
+            <RefreshCw className="spin" size={26} aria-hidden />
+          ) : (
+            <ContactRound size={30} aria-hidden />
+          )}
+          <b>
+            {reading
+              ? '正在自动同步成员'
+              : failed
+                ? '自动同步未完成'
+                : waiting
+                  ? '等待自动同步成员'
+                  : '尚未读取成员名单'}
+          </b>
           {!group.ambiguous && (
             <span>
-              {group.can_refresh
-                ? '点击「同步本群成员」，从微信读取可见群成员。'
-                : '在微信打开这个群，清空输入框并关闭弹窗后，刷新目录。'}
+              {reading
+                ? '名单将自动显示，请稍候。'
+                : !group.active
+                  ? '在微信打开这个群，工作台会自动识别并读取名单。'
+                  : !group.can_refresh
+                    ? '请先结束搜索、处理草稿或弹窗，让微信保持在当前群。'
+                    : failed
+                      ? '请保持微信停留在当前群，也可以手动重试。'
+                      : '请保持微信停留在当前群，名单会自动显示。'}
             </span>
           )}
         </div>
@@ -187,12 +233,18 @@ function Members({ profile }: { profile: Profile }) {
 
 function GroupDetail({
   group,
+  revision,
+  pin,
+  directoryError,
   goBack,
   reload,
   busy,
   setBusy,
 }: {
   group: Group
+  revision: number
+  pin: () => void
+  directoryError: boolean
   goBack: () => void
   reload: () => void
   busy: boolean
@@ -202,13 +254,17 @@ function GroupDetail({
   // result authorize an action after the user has refreshed the list.
   const [profile, setProfile] = useState<Profile & { entry: Group }>()
   const [problem, setProblem] = useState('')
+  const [readFailed, setReadFailed] = useState(false)
   const [notice, setNotice] = useState('')
   const [retry, setRetry] = useState(0)
   const confirm = useRef<HTMLDialogElement>(null)
   const syncing = useRef(false)
-  const verified = profile?.entry === group
+  const latest = useRef(0)
+  const verified = profile?.entry === group && !readFailed && !directoryError
   const g = verified ? profile.group : group
-  const allowed = verified && g.active && !g.ambiguous && g.can_refresh
+  const reading = g.auto_status === 'reading'
+  const failed = g.auto_status === 'failed'
+  const allowed = verified && g.active && !g.ambiguous && g.can_refresh && !reading
   const read = async () => {
     const result = await api<Profile>('/v1/groups?id=' + encodeURIComponent(group.id))
     if (result.group?.id !== group.id || result.group.name !== group.name || !Array.isArray(result.members))
@@ -216,23 +272,43 @@ function GroupDetail({
     return { ...result, entry: group }
   }
   useEffect(() => {
-    let keep = true
-    setProblem('')
-    setNotice('')
+    const ticket = ++latest.current
     read()
       .then((data) => {
-        if (keep) setProfile(data)
+        if (ticket !== latest.current || syncing.current) return
+        setProfile((last) => {
+          if (
+            data.group.auto_status !== 'failed' ||
+            data.members.length ||
+            !last?.members.length ||
+            data.group.ambiguous
+          )
+            return data
+          const { source, captured_at } = last.group
+          return {
+            ...data,
+            members: last.members,
+            group: { ...data.group, source, captured_at, complete: false },
+          }
+        })
+        setReadFailed(false)
+        setProblem('')
+        setNotice('')
       })
       .catch((e) => {
-        if (keep) setProblem(error(e))
+        if (ticket === latest.current && !syncing.current) {
+          setReadFailed(true)
+          setProblem(error(e))
+        }
       })
     return () => {
-      keep = false
+      ++latest.current
     }
-  }, [group, retry])
+  }, [group, revision, retry])
   const sync = async () => {
     confirm.current?.close()
     if (syncing.current || !allowed || busy) return
+    ++latest.current
     syncing.current = true
     setBusy(true)
     setProblem('')
@@ -241,6 +317,7 @@ function GroupDetail({
       await api('/v1/refresh-members', { chat: g.name })
       const data = await read()
       setProfile(data)
+      setReadFailed(false)
       setNotice('已读取 ' + data.members.length + ' 条成员记录')
     } catch (e) {
       setProblem(error(e))
@@ -280,24 +357,36 @@ function GroupDetail({
               <ArrowUpRight size={14} />
             </a>
           )}
-          {allowed && (
+          {(allowed || syncing.current) && (
             <button
-              className="btn primary"
+              className={'btn' + (failed || g.auto_status === 'partial' ? ' primary' : '')}
               disabled={busy || !profile}
               onClick={() => confirm.current?.showModal()}
             >
               <RefreshCw className={syncing.current ? 'spin' : ''} size={14} />
-              {syncing.current ? '正在读取…' : '同步本群成员'}
+              {syncing.current ? '正在读取…' : failed ? '重试同步' : '同步本群成员'}
             </button>
           )}
         </div>
       </div>
       {g.ambiguous && <p className="gd-warning">存在同名群，暂不能同步或定位接话规则。请在微信核对群名。</p>}
-      {verified && !g.ambiguous && !allowed && !!profile?.members.length && (
-        <p className="gd-hint">
-          {g.active
-            ? '请先结束搜索、处理草稿或弹窗，再刷新目录同步成员。'
-            : '要同步成员，请先在微信打开这个群，再刷新目录。'}
+      {verified &&
+        !g.ambiguous &&
+        !reading &&
+        !failed &&
+        !allowed &&
+        (g.active || !g.complete) &&
+        !!profile?.members.length && (
+          <p className="gd-hint">
+            {g.active
+              ? '请先结束搜索、处理草稿或弹窗，微信空闲后可重新同步。'
+              : '在微信打开这个群，工作台会自动检查名单。'}
+          </p>
+        )}
+      {verified && !g.ambiguous && failed && !problem && (
+        <p className="gd-warning" role="status">
+          {g.auto_error || '本次未能从微信读取成员。'}
+          {!!profile.members.length && ' 仍显示上次读取的资料。'}
         </p>
       )}
       {profile?.warnings?.length ? <p className="gd-warning">{profile.warnings.join(' ')}</p> : null}
@@ -315,7 +404,7 @@ function GroupDetail({
         </p>
       )}
       {profile ? (
-        <Members profile={profile} />
+        <Members profile={profile} pin={pin} />
       ) : (
         !problem && (
           <div className="gd-empty" role="status">
@@ -346,13 +435,16 @@ function GroupDetail({
   )
 }
 
-function select(groups: Group[], requested: string, previous?: string): Selection {
+function select(groups: Group[], requested: string, previous?: Selection): Selection {
+  // Keep explicit selections even while WeChat is briefly unavailable.
+  if (previous?.pinned)
+    return { id: previous.id, pinned: true, missing: !groups.some((g) => g.id === previous.id) }
   if (requested) {
     const entries = groups.filter((g) => g.name === requested)
     if (entries.length === 1 && !entries[0].ambiguous) return { id: entries[0].id }
     return { id: '', missing: true }
   }
-  const item = groups.find((g) => g.id === previous) || groups.find((g) => g.active) || groups[0]
+  const item = groups.find((g) => g.active) || groups.find((g) => g.id === previous?.id) || groups[0]
   return { id: item?.id || '' }
 }
 
@@ -361,8 +453,14 @@ export function Groups() {
   const [selected, setSelected] = useState<Selection>({ id: '' })
   const [showList, setShowList] = useState(false)
   const [refresh, setRefresh] = useState(0)
+  const [revision, setRevision] = useState(0)
   const [query, setQuery] = useState('')
-  const [busy, setBusy] = useState(false)
+  const [busy, setSyncing] = useState(false)
+  const syncing = useRef(false)
+  const setBusy = (value: boolean) => {
+    syncing.current = value
+    setSyncing(value)
+  }
   const [problem, setProblem] = useState('')
   const [loading, setLoading] = useState(true)
   const outer = useRef<HTMLDivElement>(null)
@@ -392,28 +490,65 @@ export function Groups() {
   }, [])
   useEffect(() => {
     let keep = true
-    setLoading(true)
-    setProblem('')
-    api<Directory>('/v1/groups')
-      .then((res) => {
-        if (!keep) return
+    let timer = 0
+    let checking = false
+    let ticks = 0
+    const paused = () => document.hidden || syncing.current || !!outer.current?.querySelector('dialog[open]')
+    // The server discovers the active group and reads members. Poll GET
+    // only; viewing this page must never click a WeChat control.
+    async function check(manual = false) {
+      if (!keep || checking) return
+      window.clearTimeout(timer)
+      let delay = 4000
+      checking = true
+      try {
+        if (!manual && paused()) return
+        const res = await api<Directory>('/v1/groups')
+        if (!keep || (!manual && paused())) return
         if (!Array.isArray(res.groups)) throw new Error('目录不完整，请重试。')
-        setData(res)
-        setSelected((prev) => select(res.groups, prev.id ? '' : chatParam(), prev.id))
-      })
-      .catch((e) => {
+        if (res.groups.some((g) => g.active && (g.auto_status === 'reading' || g.auto_status === 'waiting')))
+          delay = 2000
+        setData((last) => {
+          if (!last || manual) return res
+          // Reuse unchanged entries so polling doesn't blank the roster,
+          // reset search fields, or repeatedly fetch an unchanged snapshot.
+          const map = new Map(last.groups.map((g) => [g.id, g]))
+          return {
+            ...res,
+            groups: res.groups.map((g) => {
+              const prev = map.get(g.id)
+              return prev && JSON.stringify(prev) === JSON.stringify(g) ? prev : g
+            }),
+          }
+        })
+        const requested = chatParam()
+        setSelected((prev) => select(res.groups, requested, prev))
+        if (++ticks % 5 === 0) setRevision((n) => n + 1)
+        setProblem('')
+      } catch (e) {
         if (keep) setProblem(error(e))
-      })
-      .finally(() => {
-        if (keep) setLoading(false)
-      })
+      } finally {
+        checking = false
+        if (keep) {
+          setLoading(false)
+          if (!document.hidden) timer = window.setTimeout(check, delay)
+        }
+      }
+    }
+    const resume = () => {
+      if (!document.hidden) void check()
+    }
+    void check(true)
+    document.addEventListener('visibilitychange', resume)
     return () => {
       keep = false
+      document.removeEventListener('visibilitychange', resume)
+      window.clearTimeout(timer)
     }
   }, [refresh])
   useEffect(() => {
     const navigate = () => {
-      if (!data || !chatParam() || busy) return
+      if (!data || busy) return
       setQuery('')
       setSelected(select(data.groups, chatParam()))
       setShowList(false)
@@ -425,10 +560,13 @@ export function Groups() {
   const needle = key(query)
   const filtered = groups.filter((g) => key(g.name).includes(needle))
   const current = groups.find((g) => g.id === selected.id)
-  const reload = () => setRefresh((prev) => prev + 1)
+  const reload = () => {
+    setLoading(true)
+    setRefresh((prev) => prev + 1)
+  }
   const blocked = busy || loading
   const open = (g: Group) => {
-    setSelected({ id: g.id })
+    setSelected({ id: g.id, pinned: true })
     setShowList(false)
     if (window.matchMedia('(max-width: 760px)').matches)
       window.requestAnimationFrame(() =>
@@ -478,17 +616,20 @@ export function Groups() {
               {needle ? (
                 <button onClick={() => setQuery('')}>清空搜索</button>
               ) : (
-                !loading && <span>在微信打开一个群，再刷新目录。</span>
+                !loading && <span>在微信打开一个群，工作台会自动识别。</span>
               )}
             </div>
           )}
         </div>
-        <p className="gd-index-foot">显示当前群、已设规则和已归档的群。查看资料不会切换微信。</p>
+        <p className="gd-index-foot">自动识别微信当前群并同步成员。查看其他群的资料不会切换微信。</p>
       </section>
       {current ? (
         <GroupDetail
           key={JSON.stringify([current.id, current.name])}
           group={current}
+          revision={revision}
+          directoryError={!!problem}
+          pin={() => setSelected({ id: current.id, pinned: true })}
           goBack={goBack}
           reload={reload}
           busy={blocked}

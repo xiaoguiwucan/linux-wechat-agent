@@ -126,14 +126,11 @@ async fn update(
     Json(v): Json<Value>,
 ) -> Response {
     result(match page.as_str() {
-        "refresh-members" => tokio::spawn(async move {
-            let _lock = s.write.lock().await;
-            let chat = text(&v, "chat");
-            let (members, count) = s.desktop.roster(chat).await?;
-            directory::save_roster(chat, members, count).await
-        })
-        .await
-        .unwrap_or_else(|_| Err("读取群成员时中断，请核对微信窗口".into())),
+        "refresh-members" => {
+            tokio::spawn(async move { directory::refresh(&s, text(&v, "chat")).await })
+                .await
+                .unwrap_or_else(|_| Err("读取群成员时中断，请核对微信窗口".into()))
+        }
         "open" => workspace::open(&s, &v).await,
         "generate" => {
             let mut v = v;
@@ -356,6 +353,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     if env::var("WORKSPACE_READ_ONLY_TEST").as_deref() != Ok("1") {
         native_admin::start(state.clone());
         tokio::spawn(maintenance::scheduled(state.clone()));
+        tokio::spawn(directory::watch(state.clone()));
         tokio::spawn(workspace::watcher(state.clone()));
     }
     axum::serve(listener, app(state, public.into())).await?;

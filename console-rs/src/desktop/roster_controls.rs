@@ -1,7 +1,7 @@
 //! Only accept a labelled chat-member list. Hidden nodes and controls inside
 //! conversations, messages and embedded documents are excluded by Controls.
 use super::{children, name, role, visible, Controls, Frame, Rect, Value};
-use crate::desktop::roster::Pane;
+use crate::desktop::roster::{Page, Pane};
 use serde_json::json;
 
 impl Frame {
@@ -31,9 +31,21 @@ impl Frame {
             None if button["bounds"].is_null() => None,
             _ => return Err("微信聊天信息按钮在窗口外".into()),
         };
+        let center = |ctrl: &&Value| {
+            Rect::parse(&ctrl["bounds"])
+                .filter(|b| b.intersect(root) == Some(*b))
+                .map(|b| [b.x + b.w / 2, b.y + b.h / 2])
+        };
+        let scroll = controls.roster.first().and_then(center);
+        let expand = match controls.expand.as_slice() {
+            [b] if b["states"]["enabled"] == true => center(b),
+            _ => None,
+        };
         let w = self.window.rect;
         Ok(Pane {
             group,
+            expand,
+            scroll,
             count,
             query,
             logical,
@@ -43,7 +55,7 @@ impl Frame {
     }
 }
 
-fn member_rows(list: &Value, count: usize) -> Result<Vec<String>, String> {
+fn member_rows(list: &Value, count: usize) -> Result<Page, String> {
     let mut rows = children(list)
         .filter(|n| visible(n))
         .map(|n| {
@@ -54,29 +66,34 @@ fn member_rows(list: &Value, count: usize) -> Result<Vec<String>, String> {
             Ok(name(n).to_owned())
         })
         .collect::<Result<Vec<_>, String>>()?;
-    // Control items come after the members. Never drop a matching display
-    // name in the middle of the roster or silently include the invite tile.
-    let tile = |s: &str| {
-        matches!(
-            s,
-            "添加"
-                | "删除"
-                | "移出"
-                | "添加成员"
-                | "移除成员"
-                | "Add"
-                | "Remove"
-                | "查看更多群成员"
-                | "View All"
-        )
-    };
-    while rows.last().is_some_and(|n| tile(n)) && rows.len() > count {
+    // The last row of a collapsed grid includes an invite control even
+    // though the visible count is much smaller than the group size.
+    let mut actions = 0;
+    if matches!(
+        rows.last().map(String::as_str),
+        Some("查看更多群成员" | "View All" | "View All Members")
+    ) {
         rows.pop();
+        actions += 1;
     }
-    if rows.is_empty() || rows.len() > count || rows.last().is_some_and(|n| tile(n)) {
-        return Err("成员列表不完整或末项无法确认，请在微信中核对".into());
+    if matches!(
+        rows.last().map(String::as_str),
+        Some("删除" | "移出" | "移除成员" | "Remove")
+    ) {
+        rows.pop();
+        actions += 1;
     }
-    Ok(rows)
+    if matches!(
+        rows.last().map(String::as_str),
+        Some("添加" | "添加成员" | "Add")
+    ) {
+        rows.pop();
+        actions += 1;
+    }
+    if rows.is_empty() || rows.len() > count {
+        return Err("成员列表暂未载入或人数不符，已保留原名单".into());
+    }
+    Ok(Page { rows, actions })
 }
 
 #[cfg(test)]
@@ -88,10 +105,19 @@ mod tests {
     #[test]
     fn keeps_duplicate_names_and_strips_only_extra_actions() {
         assert_eq!(
-            member_rows(&list(&["张", "张", "李", "添加", "删除"]), 3).unwrap(),
+            member_rows(&list(&["张", "张", "李", "添加", "删除"]), 3)
+                .unwrap()
+                .rows,
             ["张", "张", "李"]
         );
-        assert!(member_rows(&list(&["赵", "添加"]), 2).is_err());
+        let page = member_rows(&list(&["赵", "添加"]), 53).unwrap();
+        assert_eq!(page.rows, ["赵"]);
+        assert_eq!(page.actions, 1);
+        assert_eq!(
+            member_rows(&list(&["添加", "张", "添加"]), 2).unwrap().rows,
+            ["添加", "张"]
+        );
+        assert!(member_rows(&list(&["添加"]), 53).is_err());
         assert!(member_rows(&list(&["赵", "钱", "孙"]), 2).is_err());
         assert!(member_rows(&list(&[]), 2).is_err());
     }

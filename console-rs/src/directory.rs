@@ -25,6 +25,9 @@ const LIMIT: usize = 5000;
 const DB: &str = "memory/wechat_memory.sqlite";
 static ROSTER_LOCK: Mutex<()> = Mutex::new(());
 
+mod automatic;
+pub(crate) use automatic::{refresh, watch};
+
 fn workspace() -> PathBuf {
     std::env::var_os("WORKSPACE_DATA")
         .map(PathBuf::from)
@@ -61,6 +64,10 @@ struct Snapshot {
 #[derive(Deserialize, Serialize, Default)]
 struct Snapshots {
     groups: Vec<Snapshot>,
+    // A verified room remains in the directory even if the panel is not
+    // available yet. Do not mark a previous roster current on a count change.
+    #[serde(default)]
+    known: BTreeMap<String, usize>,
 }
 
 fn read_snapshots(path: &Path) -> R<Snapshots> {
@@ -74,6 +81,13 @@ fn read_snapshots(path: &Path) -> R<Snapshots> {
     }
     let value = native_admin::load_json(path).map_err(|_| BROKEN)?;
     let snapshots: Snapshots = serde_json::from_value(value).map_err(|_| BROKEN)?;
+    if snapshots
+        .known
+        .iter()
+        .any(|(chat, count)| !valid(chat) || !(1..=LIMIT).contains(count))
+    {
+        return Err(BROKEN.into());
+    }
     let mut names = HashSet::new();
     for row in &snapshots.groups {
         if !names.insert(&row.chat)
@@ -88,6 +102,31 @@ fn read_snapshots(path: &Path) -> R<Snapshots> {
         }
     }
     Ok(snapshots)
+}
+
+fn unique(root: &Path, chat: &str) -> R<()> {
+    if let Some(db) = archive::open(root, DB)? {
+        if has_chats(&db)? {
+            let (same,private): (usize,usize) = db
+                .query_row(
+                    "SELECT count(*), count(*) FILTER (WHERE coalesce(is_group,0)<>1 AND
+                     coalesce(username,'') NOT LIKE '%@chatroom') FROM chats WHERE trim(display_name)=?1",
+                    [chat],
+                    |r| Ok((r.get(0)?,r.get(1)?)),
+                )
+                .map_err(|_| "无法核对同名群")?;
+            if same > 1 || private > 0 {
+                return Err(AMBIGUOUS.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn persist(path: &Path, all: &Snapshots) -> R<()> {
+    let data = serde_json::to_value(all).map_err(|_| "无法序列化成员名单")?;
+    native_admin::atomic_save(path, &data)
+        .map_err(|_| "群成员名单保存失败，请检查工作台数据目录".into())
 }
 
 // No two overlapping Pelorus captures may lose each other's saved group.
@@ -108,25 +147,23 @@ fn save_at(
     {
         return Err("群名、成员或人数不一致，原名单未更新".into());
     }
-    if let Some(db) = archive::open(root, DB)? {
-        if has_chats(&db)? {
-            let same: usize = db
-                .query_row(
-                    "SELECT count(*) FROM chats WHERE trim(display_name)=?1",
-                    [chat],
-                    |r| r.get(0),
-                )
-                .map_err(|_| "无法核对同名群")?;
-            if same > 1 {
-                return Err(AMBIGUOUS.into());
-            }
-        }
-    }
+    unique(root, chat)?;
     let _guard = ROSTER_LOCK.lock().map_err(|_| "名单保存中断")?;
     let path = dir.join("rosters.json");
     let mut all = read_snapshots(&path)?;
     let complete = loaded == member_count;
+    if !complete
+        && all.groups.iter().any(|g| {
+            g.chat == chat
+                && (g.complete || (g.member_count == member_count && g.members.len() > loaded))
+        })
+    {
+        return Err(format!(
+            "微信只载入 {loaded}/{member_count} 位成员，已保留上次名单"
+        ));
+    }
     let captured_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+    all.known.insert(chat.into(), member_count);
     all.groups.retain(|g| g.chat != chat);
     all.groups.push(Snapshot {
         chat: chat.into(),
@@ -138,16 +175,14 @@ fn save_at(
             .map(|name| Label::Named { name })
             .collect(),
     });
-    let data = serde_json::to_value(all).map_err(|_| "无法序列化成员名单")?;
-    native_admin::atomic_save(&path, &data)
-        .map_err(|_| "群成员名单保存失败，请检查工作台数据目录")?;
+    persist(&path, &all)?;
     Ok(
         json!({"ok":true,"member_count":member_count,"loaded_count":loaded,
         "complete":complete,"captured_at":captured_at}),
     )
 }
 
-pub(crate) async fn save_roster(chat: &str, members: Vec<String>, member_count: usize) -> R<Value> {
+async fn save_roster(chat: &str, members: Vec<String>, member_count: usize) -> R<Value> {
     let name = chat.to_owned();
     tokio::task::spawn_blocking(move || {
         save_at(
@@ -335,16 +370,17 @@ fn directory(root: &Path, dir: &Path, rules: &[Rule], live: &Value, id: Option<&
         }
         ""
     };
-    for name in modes.keys().chain(snapshots.keys()) {
-        if !chats.private.contains(*name) || snapshots.contains_key(name) {
-            chats.groups.entry((*name).to_owned()).or_default();
+    for name in modes
+        .keys()
+        .chain(snapshots.keys())
+        .copied()
+        .chain(saved.known.keys().map(String::as_str))
+    {
+        if !chats.private.contains(name) || snapshots.contains_key(name) {
+            chats.groups.entry(name.to_owned()).or_default();
         }
     }
-    let can_refresh = live["focused"] == true
-        && live["editable"] == true
-        && live["draft"] == false
-        && live["popup"] == false
-        && live["searching"] == false;
+    let can_refresh = automatic::can_refresh(live);
     let mut groups = vec![];
     for (name, ids) in &chats.groups {
         let current = name == active;
@@ -369,8 +405,14 @@ fn directory(root: &Path, dir: &Path, rules: &[Rule], live: &Value, id: Option<&
             let here = current && is_local;
             let count = if here {
                 live["members"].as_u64().map(|n| n as usize)
+            } else if !conflict {
+                saved
+                    .known
+                    .get(name)
+                    .copied()
+                    .or_else(|| snapshot.map(|s| s.member_count))
             } else {
-                snapshot.map(|s| s.member_count)
+                None
             };
             let complete = snapshot.is_some_and(|s| {
                 s.complete && Some(s.members.len()) == count && s.members.len() == s.member_count
@@ -391,6 +433,9 @@ fn directory(root: &Path, dir: &Path, rules: &[Rule], live: &Value, id: Option<&
                 "archived":archive_id.is_some(),"active":here,"can_refresh":here&&can_refresh&&!conflict,
                 "ambiguous":conflict,"member_count":count,"complete":complete,"source":source,
                 "captured_at":snapshot.map(|s|&s.captured_at)});
+            if !conflict {
+                automatic::annotate(&mut group, name, count, complete, snapshot.is_some());
+            }
             if id.is_none() {
                 groups.push(group);
                 continue;
@@ -400,7 +445,7 @@ fn directory(root: &Path, dir: &Path, rules: &[Rule], live: &Value, id: Option<&
             }
             let mut members = if let Some(s) = snapshot {
                 if count != Some(s.member_count) {
-                    warnings.push("微信显示的人数已变化，请重新读取当前群名单。");
+                    warnings.push("微信群人数有变化，当前显示上次名单。");
                 }
                 s.members
                     .iter()

@@ -235,9 +235,9 @@ impl Reader {
         app.ok_or("application")
     }
 
-    // Deep Qt buttons can lack geometry in Pelorus 1.0.6. Resolve only
-    // the named header button of this exact visible frame, never chat rows.
-    fn chat_info(&self, pid: u32, rect: Rect) -> R<[i64; 2]> {
+    // Pelorus 1.0.6 omits bounds for deep Qt nodes. Only inspect the
+    // header or a named member list inside this exact application frame.
+    fn group_point(&self, pid: u32, rect: Rect, kind: &str) -> R<[i64; 2]> {
         let mut frame = None;
         for node in self.children(self.application(pid)?)? {
             if self.label(node, true)? == "frame"
@@ -259,24 +259,55 @@ impl Reader {
             }
             match self.label(node, true)?.as_str() {
                 "button" | "push button" | "toggle button" => {
-                    if matches!(self.label(node, false)?.as_str(), "聊天信息" | "Chat Info")
+                    if kind == "chat-info"
+                        && matches!(self.label(node, false)?.as_str(), "聊天信息" | "Chat Info")
                         && self.showing(node, true)?
                         && found.replace(node).is_some()
                     {
                         return Err("ambiguous");
                     }
                 }
-                "list" | "list box" | "list item" | "tree" | "table" | "log" | "document web"
-                | "document text" | "text" | "label" | "menu" => (),
+                "list" | "list box" => {
+                    if kind != "chat-info"
+                        && matches!(
+                            self.label(node, false)?.as_str(),
+                            "聊天成员" | "Chat Members"
+                        )
+                        && found.replace(node).is_some()
+                    {
+                        return Err("ambiguous");
+                    }
+                }
+                "list item" | "tree" | "table" | "log" | "document web" | "document text"
+                | "text" | "label" | "menu" => (),
                 _ => todo.extend(self.children(node)?),
             }
         }
-        let button = found.ok_or("not_found")?;
-        let bounds = self.rect(button)?;
-        if !bounds.inside(rect) || !self.showing(button, true)? || self.rect(frame)? != rect {
+        let node = found.ok_or("not_found")?;
+        let bounds = self.rect(node)?;
+        if !bounds.inside(rect) || !self.showing(node, true)? || self.rect(frame)? != rect {
             return Err("stale");
         }
-        Ok(bounds.center())
+        if kind != "roster-more" {
+            return Ok(bounds.center());
+        }
+        let children = self.children(node)?;
+        if children.len() != 16
+            || !matches!(self.label(children[15], false)?.as_str(), "添加" | "Add")
+        {
+            return Err("layout");
+        }
+        let mut tiles = Vec::with_capacity(16);
+        for row in children {
+            if !self.showing(row, false)? || self.label(row, true)? != "list item" {
+                return Err("layout");
+            }
+            tiles.push(self.rect(row)?);
+        }
+        if self.rect(node)? != bounds || self.rect(frame)? != rect {
+            return Err("stale");
+        }
+        collapsed_grid(bounds, &tiles).ok_or("layout")
     }
 
     fn snapshot(&self, pid: u32, rect: Rect) -> R<Vec<Candidate>> {
@@ -317,6 +348,44 @@ impl Reader {
     }
 }
 
+// In this Qt layout the expand link is painted, without its own AT-SPI
+// node. Accept only the verified four-by-four collapsed layout ending in
+// an invite tile. The target lies BELOW every tile, inside the list.
+fn collapsed_grid(list: Rect, tiles: &[Rect]) -> Option<[i64; 2]> {
+    if tiles.len() != 16 || !list.valid() {
+        return None;
+    }
+    let first = tiles[0];
+    let dx = i64::from(tiles[1].x) - i64::from(first.x);
+    if dx < i64::from(first.w)
+        || first.h < 30
+        || first.w < 20
+        || i64::from(first.y) - i64::from(list.y) > i64::from(first.h)
+    {
+        return None;
+    }
+    for (i, tile) in tiles.iter().enumerate() {
+        if !tile.inside(list)
+            || tile.w != first.w
+            || tile.h != first.h
+            || i64::from(tile.x) != i64::from(first.x) + dx * (i % 4) as i64
+            || i64::from(tile.y) != i64::from(first.y) + i64::from(first.h) * (i / 4) as i64
+        {
+            return None;
+        }
+    }
+    let center = list.center()[0];
+    let end = i64::from(tiles[15].y) + i64::from(first.h);
+    let y = end + i64::from(first.h) / 3;
+    if center < i64::from(tiles[1].x)
+        || center > i64::from(tiles[3].x)
+        || y >= i64::from(list.y) + i64::from(list.h)
+    {
+        return None;
+    }
+    Some([center, y])
+}
+
 fn display() -> R<String> {
     let mut candidates = std::fs::read_dir("/tmp/.X11-unix")
         .map_err(|_| ACCESS)?
@@ -343,6 +412,7 @@ pub(super) fn lookup(raw: &str) -> R<Option<[i64; 2]>> {
     let name = q["name"].as_str().ok_or("request")?;
     let kind = match q["kind"].as_str() {
         Some("chat-info") if name == "聊天信息" => None,
+        Some("roster-more" | "roster-scroll") if name == "聊天成员" => None,
         Some("search") if q["group"] == true => {
             single_name(name).map_err(|_| "request")?;
             Some(Kind::Search)
@@ -391,7 +461,9 @@ pub(super) fn lookup(raw: &str) -> R<Option<[i64; 2]>> {
     }
     let reader = Reader::new()?;
     let Some(kind) = kind else {
-        return reader.chat_info(pid, bounds).map(Some);
+        return reader
+            .group_point(pid, bounds, q["kind"].as_str().ok_or("request")?)
+            .map(Some);
     };
     let first = reader.snapshot(pid, bounds)?;
     let point = Query { kind, name }
@@ -406,6 +478,28 @@ pub(super) fn lookup(raw: &str) -> R<Option<[i64; 2]>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn expansion_is_below_the_grid_and_only_on_a_verified_layout() {
+        let list = Rect {
+            x: 300,
+            y: 120,
+            w: 250,
+            h: 460,
+        };
+        let mut cells = (0..16)
+            .map(|i| Rect {
+                x: 323 + 53 * (i % 4),
+                y: 136 + 66 * (i / 4),
+                w: 45,
+                h: 66,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(collapsed_grid(list, &cells), Some([425, 422]));
+        assert_eq!(collapsed_grid(list, &cells[..15]), None);
+        assert_eq!(collapsed_grid(Rect { h: 291, ..list }, &cells), None);
+        cells[8].y += 5;
+        assert_eq!(collapsed_grid(list, &cells), None);
+    }
     #[test]
     fn boundaries_are_fully_inside_including_extreme_coordinates() {
         let source = Rect {

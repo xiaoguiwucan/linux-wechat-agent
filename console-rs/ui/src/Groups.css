@@ -251,6 +251,11 @@
   white-space: nowrap;
   font-size: 15px;
 }
+.wd-groups .gd-members-head .gd-progress {
+  font-variant-numeric: tabular-nums;
+  color: #86530c;
+  background: #fff3dc;
+}
 .wd-groups .gd-members-head .gd-search {
   width: min(220px, 100%);
   flex: 0 1 220px;

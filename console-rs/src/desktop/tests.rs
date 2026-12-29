@@ -9,6 +9,7 @@ use axum::{
 use std::sync::Mutex;
 
 mod multichat;
+mod roster;
 
 fn desktop() -> Value {
     json!({"wm":true, "windows":[{

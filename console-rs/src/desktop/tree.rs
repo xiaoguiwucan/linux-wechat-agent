@@ -206,6 +206,7 @@ fn group_title(n: &Value) -> Option<(&str, u32)> {
 struct Controls<'a> {
     info: Vec<&'a Value>,
     roster: Vec<&'a Value>,
+    expand: Vec<&'a Value>,
     sessions: Vec<&'a Value>,
     transcripts: Vec<&'a Value>,
     editors: Vec<&'a Value>,
@@ -238,6 +239,9 @@ impl<'a> Controls<'a> {
             | "menu item" | "log" | "document web" | "document text" => return,
             "button" | "push button" | "toggle button" | "image" => {
                 match name(n) {
+                    "查看更多群成员" | "View All Members" if role(n) != "image" => {
+                        self.expand.push(n)
+                    }
                     "聊天信息" | "Chat Info" if role(n) != "image" => self.info.push(n),
                     "二维码" | "登录" | "重新登录" | "进入微信" | "扫码登录" | "Log in"
                     | "Log In" | "QR Code" => self.login = true,

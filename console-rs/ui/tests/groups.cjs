@@ -281,9 +281,99 @@ async function main() {
     await goto('讨论组')
     await directory.getByText(/无法唯一定位/).waitFor()
     assert.equal(await view.count(), 0)
+
+    // Let the normal foreground timer discover a new room while the page
+    // stays open. Subsequent visibility changes exercise the resume path.
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await goto()
+    await find('小岚').waitFor()
+    const discovered = {
+      ...active,
+      name: '公园写生团',
+      id: 'park',
+      mode: 'off',
+      configured: false,
+      member_count: 53,
+      source: 'none',
+      complete: false,
+      auto_status: 'waiting',
+      captured_at: null,
+    }
+    active.active = false
+    active.can_refresh = false
+    groups.push(discovered)
+    profiles.park = []
+    await find('等待自动同步成员').waitFor({ timeout: 8500 })
+    assert.equal(await view.locator('h2').innerText(), discovered.name)
+    assert.doesNotMatch(await view.locator('h3').first().innerText(), /0/)
+    assert.equal(await link.count(), 0)
+    const resume = () => page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+    discovered.auto_status = 'reading'
+    await resume()
+    await find('正在自动同步成员').waitFor()
+    assert.equal(await sync.count(), 0)
+    await shot('auto-reading')
+    const roster53 = Array.from({ length: 53 }, (_, i) => member('画友 ' + (i + 1)))
+    profiles.park = roster53.slice(0, 15)
+    Object.assign(discovered, {
+      source: 'snapshot',
+      auto_status: 'partial',
+      captured_at: '2026-07-01T01:00:00Z',
+    })
+    await resume()
+    await find('15 / 53').waitFor()
+    assert.equal(await roster.count(), 15)
+    await page.setViewportSize({ width: 320, height: 700 })
+    await checkWidth()
+    await shot('partial-phone')
+    await search.fill('画友 5')
+    assert.equal(await roster.count(), 1)
+    await sync.click()
+    profiles.park = roster53
+    Object.assign(discovered, { complete: true, auto_status: 'ready', captured_at: '2026-07-01T01:00:09Z' })
+    await resume()
+    await button('取消').click()
+    // The automatic read must arrive without clicking refresh or posting.
+    await find('画友 53').waitFor({ timeout: 8500 })
+    assert.equal(await search.inputValue(), '画友 5')
+    await button('清空搜索成员或备注').click()
+    assert.equal(await roster.count(), 53)
+    await checkWidth()
+    assert.equal(requests, 2)
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await shot('auto-complete')
+    profiles.park = []
+    Object.assign(discovered, {
+      auto_status: 'failed',
+      auto_error: '读取超时',
+      source: 'none',
+      complete: false,
+    })
+    await resume()
+    await view.getByText(/读取超时/).waitFor()
+    assert.equal(await roster.count(), 53)
+    await button('重试同步').click()
+    await button('取消').click()
+    assert.equal(requests, 2)
+    await group('城市摄影社').click()
+    await find('阿北').waitFor()
+    await filter.fill('摄影')
+    await search.fill('小北')
+    active.active = true
+    active.can_refresh = true
+    discovered.active = false
+    groups[1].member_count = 27
+    await resume()
+    await find('27 人').waitFor()
+    assert.equal(await filter.inputValue(), '摄影')
+    assert.equal(await view.locator('h2').innerText(), '城市摄影社')
+    assert.equal(await search.inputValue(), '小北')
+    assert.equal(await roster.count(), 1)
     assert.equal(requests, 2)
     assert.deepEqual(errors, [])
-    console.log('PASS  群组目录、成员搜索、来源区分、切换隔离、同名群保护、同步确认与原名单保留、手机布局。')
+    console.log(
+      'PASS  群组自动发现、等待读取、部分 15/53 → 完整 53、手选与搜索保留、同名群保护、弹窗隔离、失败保留旧名单与重试、手机布局。',
+    )
   } finally {
     await browser.close()
   }
