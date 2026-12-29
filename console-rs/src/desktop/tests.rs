@@ -386,6 +386,24 @@ fn native_image_paste_can_clip_only_the_top_of_the_same_transcript() {
         crate::workspace::revision(&clipped.summary())
     );
     assert!(clipped.image_reflow(&before));
+    // Pelorus drops one leading off-screen row as the editor grows (8 to
+    // 7 observed on Linux). The full six-row tail must still be identical.
+    let mut full = payload();
+    let list = full["tree"]["children"][4]["children"]
+        .as_array_mut()
+        .unwrap();
+    for label in ["old-a", "old-b", "old-c"] {
+        list.insert(0, item(label, 0, 20));
+    }
+    let prior = read(&full);
+    let list = full["tree"]["children"][4]["children"]
+        .as_array_mut()
+        .unwrap();
+    list.remove(0);
+    list[4]["bounds"] = Value::Null;
+    assert!(read(&full).image_reflow(&prior));
+    full["tree"]["children"][4]["children"][1]["name"] = json!("changed");
+    assert!(!read(&full).image_reflow(&prior));
     assert!(!before.image_reflow(&before));
     for (ptr, new) in [
         ("/tree/children/4/children/2/name", "不可见行被编辑"),

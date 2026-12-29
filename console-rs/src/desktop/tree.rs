@@ -763,8 +763,7 @@ impl Frame {
                             .flatten()
                     })
                     .collect::<Option<Vec<_>>>()?;
-                (names.len() >= 3)
-                    .then(|| crate::store::hash(&json!([rows.len(), names]).to_string()))
+                (names.len() >= 3).then(|| crate::store::hash(&json!(names).to_string()))
             }),
             _ => None,
         };
