@@ -122,7 +122,17 @@ pub fn validate_policy(value: &Value) -> R<()> {
         let valid = match key.as_str() {
             "mode" => matches!(v.as_str(), Some("quiet" | "normal" | "active" | "wild")),
             "session_enabled" | "cross_topic" | "merge_enabled" | "dynamic_cooldown"
-            | "natural_voice" | "avoid_service_tone" => v.is_boolean(),
+            | "natural_voice" | "avoid_service_tone" | "adaptive_merge" | "learn_intervals"
+            | "task_enabled" | "implicit_semantic" | "style_memory" | "avoid_repeat" => {
+                v.is_boolean()
+            }
+            "merge_direct_ms" => v.as_u64().is_some_and(|n| (200..=2000).contains(&n)),
+            "merge_mention_ms" => v.as_u64().is_some_and(|n| (500..=8000).contains(&n)),
+            "merge_task_ms" => v.as_u64().is_some_and(|n| (1000..=10000).contains(&n)),
+            "task_seconds" => v.as_u64().is_some_and(|n| (30..=3600).contains(&n)),
+            "style_history_count" => v.as_u64().is_some_and(|n| (1..=12).contains(&n)),
+            "greeting_timeout_ms" => v.as_u64().is_some_and(|n| n <= 8000),
+            "greeting_max_chars" => v.as_u64().is_some_and(|n| (4..=60).contains(&n)),
             "session_seconds" => v.as_u64().is_some_and(|n| (5..=3600).contains(&n)),
             "pending_seconds" => v.as_u64().is_some_and(|n| n <= 600),
             "casual_max_chars" => v.as_u64().is_some_and(|n| (8..=200).contains(&n)),
@@ -182,7 +192,7 @@ pub fn validate_policy(value: &Value) -> R<()> {
         }
     }
     if value["merge_wait_ms"].as_u64().unwrap_or(1800)
-        > value["merge_max_wait_ms"].as_u64().unwrap_or(5000)
+        > value["merge_max_wait_ms"].as_u64().unwrap_or(15000)
     {
         return Err("合并静默等待不能超过最长等待时间".into());
     }
@@ -630,7 +640,7 @@ impl Store {
                 });
                 if let Some(raw)=r.get::<_,Option<String>>(6)?{
                     if let Ok(detail)=serde_json::from_str::<Value>(&raw){
-                        for key in ["lane","decision","addressee","topic","session_state","limited","parts","help_request"] {
+                        for key in ["lane","decision","addressee","topic","session_state","limited","parts","help_request","task_topic","task_goal","task_constraints"] {
                             if let Some(value)=detail.get(key){row[key]=value.clone();}
                         }
                     }

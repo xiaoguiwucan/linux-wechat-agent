@@ -550,15 +550,21 @@ struct MonitorFixture {
 /// Exercise one monitoring cycle at a time. The desktop, model and policy
 /// endpoints are loopback fixtures and each test has a fresh temporary store.
 async fn monitor_fixture() -> MonitorFixture {
+    monitor_with_responder(|_, _| "模拟答复".into()).await
+}
+
+async fn monitor_with_responder(respond: fn(&Value, usize) -> String) -> MonitorFixture {
     use crate::{archive::Archive, models::tests::model_fixture, store::Store, App};
     let requests = Requests::default();
     let provider = Router::new()
         .route(
             "/v1/chat/completions",
             post(
-                |State(calls): State<Requests>, Json(request): Json<Value>| async move {
-                    calls.lock().unwrap().push(request);
-                    Json(json!({"choices":[{"message":{"content":"模拟答复"}}]}))
+                move |State(calls): State<Requests>, Json(request): Json<Value>| async move {
+                    let mut calls = calls.lock().unwrap();
+                    let answer = respond(&request, calls.len());
+                    calls.push(request);
+                    Json(json!({"choices":[{"message":{"content":answer}}]}))
                 },
             ),
         )

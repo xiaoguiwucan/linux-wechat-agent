@@ -273,7 +273,9 @@ export function GroupPolicy({
           </label>
           {toggle('semantic', '语义判断')}
         </div>
-        <small>开启后，评分区间内的普通消息可交给当前模型判断。明确 @ 本人时优先回复。</small>
+        <small>
+          开启后，评分区间内的普通消息可交给当前模型判断。含蓄的追问还能在「会话衔接」里单独开启语义判断。
+        </small>
         <div className="au-fields">
           {numeric('semantic_low')}
           {numeric('semantic_high')}
@@ -288,7 +290,7 @@ export function GroupPolicy({
               <input
                 type="checkbox"
                 checked={followup}
-                onChange={(e) => put({ followup_seconds: e.target.checked ? 120 : 0 })}
+                onChange={(e) => put({ followup_seconds: e.target.checked ? 180 : 0 })}
               />
               <MessagesSquare size={16} />
               连续对话
@@ -313,7 +315,7 @@ export function GroupPolicy({
           <label htmlFor="au-time_decay">根据消息间隔调整上下文</label>
           {toggle('time_decay', '时间衰减')}
         </div>
-        <small>决定多久以前的内容还会影响回答。连续对话时长单独决定追问资格。</small>
+        <small>启用后，到达话题重置时间就不再接续上轮。下方时限也约束未答补充和任务跟进。</small>
         <div className="au-fields">{decayKeys.map(numeric)}</div>
         {value.time_decay !== false &&
           cuts.every((v, i) => v > 0 && v <= 86400 && (!i || v > cuts[i - 1])) && (

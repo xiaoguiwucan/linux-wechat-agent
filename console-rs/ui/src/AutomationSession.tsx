@@ -19,13 +19,23 @@ import {
 } from 'lucide-react'
 import { api, timeLabel } from './api'
 import type { Decision } from './Automation'
+import { LiveMerge, SessionClock, TaskSummary, TurnAnalysis, useMergeFeed } from './AutomationLive'
 import './automation-session.css'
 
 export type DecisionDetails = {
   sender?: string
   message?: string
   parts?: string[]
+  greeting_fallback?: boolean
   merge_wait_ms?: number
+  merge_target_ms?: number
+  merge_reason?: string
+  task_topic?: string
+  task_goal?: string
+  task_constraints?: string[]
+  semantic_candidate?: boolean
+  semantic_reason?: string
+  session_ttl?: number
   session_state?: 'idle' | 'started' | 'engaged' | 'pending' | 'closed' | 'interrupted' | 'expired'
   session_reason?: string
   session_expires_at?: string
@@ -87,6 +97,8 @@ function action(d: Decision, simulation = false) {
 }
 type Feed = { chat: string; items?: Decision[]; error?: string }
 export function useDecisions(chat: string, update?: string) {
+  const queue = useMergeFeed(chat)
+  const version = queue?.version ?? update
   const [data, setData] = useState<Feed>({ chat: '' })
   const [retry, attempt] = useState(0)
   useEffect(() => {
@@ -102,8 +114,8 @@ export function useDecisions(chat: string, update?: string) {
     return () => {
       live = false
     }
-  }, [chat, update, retry])
-  return { ...(data.chat === chat ? data : { chat }), retry: () => attempt((n) => n + 1) }
+  }, [chat, version, retry])
+  return { queue, ...(data.chat === chat ? data : { chat }), retry: () => attempt((n) => n + 1) }
 }
 export type FeedState = ReturnType<typeof useDecisions>
 
@@ -126,8 +138,10 @@ function Originals({ decision: d }: { decision: Decision }) {
 export function SessionPath({
   decision: d,
   simulation = false,
+  current = false,
 }: {
   decision: Decision
+  current?: boolean
   simulation?: boolean
 }) {
   const n = count(d)
@@ -136,7 +150,7 @@ export function SessionPath({
   const cd = d.cooldown_kind && kinds[d.cooldown_kind]
   const remaining = typeof d.cooldown_remaining === 'number' && d.cooldown_remaining > 0
   const phase = d.session_state && states[d.session_state]
-  const enriched = !!(phase || cd || n || d.delivery)
+  const enriched = !!(phase || cd || n || d.delivery || d.task_goal || d.semantic_candidate || d.merge_reason)
   if (!enriched && simulation) return null
   const steps = [
     {
@@ -144,7 +158,7 @@ export function SessionPath({
       icon: n > 1 ? Layers3 : ArrowDownToLine,
       sub:
         typeof d.merge_wait_ms === 'number' && d.merge_wait_ms > 0
-          ? '等了 ' + fmt(d.merge_wait_ms)
+          ? (simulation ? '预计 ' : '等了 ') + fmt(d.merge_wait_ms)
           : n > 1
             ? '一起判断'
             : '输入',
@@ -202,17 +216,25 @@ export function SessionPath({
           </li>
         ))}
       </ol>
-      {(d.session_reason || d.session_expires_at || d.limited || remaining || d.delivery === 'uncertain') && (
+      <TurnAnalysis decision={d} simulation={simulation} />
+      {(d.greeting_fallback ||
+        d.session_reason ||
+        d.session_expires_at ||
+        d.session_ttl ||
+        d.limited ||
+        remaining ||
+        d.delivery === 'uncertain') && (
         <div className="as-why">
-          {d.session_reason && <p>{d.session_reason}</p>}
-          {d.session_expires_at && stamp(d.session_expires_at) !== '—' && (
-            <p>本轮预计保留至 {timeLabel(d.session_expires_at)}</p>
-          )}
+          <div className="al-session">
+            {d.session_reason && <p>{d.session_reason}</p>}
+            <SessionClock decision={d} current={current} simulation={simulation} />
+          </div>
           {remaining ? (
             <p className="as-attention">判定时还需等待 {d.cooldown_remaining} 秒</p>
           ) : d.limited ? (
             <p className="as-attention">本轮触发频率限制</p>
           ) : null}
+          {d.greeting_fallback && <p className="as-attention">模型未及时回复，已用简短招呼</p>}
           {d.delivery === 'uncertain' && <p className="as-attention">请先查看原群回显，避免重复发送。</p>}
         </div>
       )}
@@ -227,7 +249,8 @@ function jump(id: string) {
 }
 
 export function SessionPanel({ feed, describe }: { feed: FeedState; describe: (row: Decision) => string }) {
-  const { chat, items, error, retry } = feed
+  const { chat, items, error, retry, queue } = feed
+  const item = queue?.item
   const [pin, setPin] = useState<string>()
   const timeline = useRef<HTMLOListElement>(null)
   const rounds = items?.slice(0, 12) ?? []
@@ -257,6 +280,14 @@ export function SessionPanel({ feed, describe }: { feed: FeedState; describe: (r
           </button>
         </div>
       </div>
+      {queue?.failed && (
+        <p className="as-empty" role="status">
+          实时状态暂不可用，正在重连。下方仍可查看已记录的判定。
+        </p>
+      )}
+      {item && (
+        <LiveMerge key={[item.chat, item.parts, item.elapsed_ms, item.remaining_ms].join('|')} item={item} />
+      )}
       {error ? (
         <div className="as-notice" role="alert">
           {error}
@@ -315,6 +346,7 @@ export function SessionPanel({ feed, describe }: { feed: FeedState; describe: (r
                 )
               })}
             </ol>
+            <TaskSummary decision={current} key={current.time} />
           </div>
           <div className="as-picked">
             <div className="as-caption">
@@ -324,7 +356,7 @@ export function SessionPanel({ feed, describe }: { feed: FeedState; describe: (r
               </span>
               <span>回复路径</span>
             </div>
-            <SessionPath decision={current} />
+            <SessionPath decision={current} current={index === 0} />
             <p className="as-reason">{describe(current)}</p>
             <Originals decision={current} key={current.time} />
           </div>

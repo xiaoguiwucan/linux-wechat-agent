@@ -50,6 +50,7 @@ const group = helpers(
   'overrides,overrideError',
   { ...rhythm, ...validation },
 )
+const analysis = helpers('AutomationLive.tsx', 'export function percentage', 'export function TurnAnalysis', 'percentage')
 const delivery = helpers('ReplyLab.tsx', 'const memberName =', 'const warning =', 'unique,uniqueMember')
 
 test('either saved desktop mechanism prevents assuming the old guard can run', () => {
@@ -161,9 +162,51 @@ test('session overrides keep switches, enforce wait bounds and respect conversat
   }
   assert.ok(group.overrideError({ merge_wait_ms: 2300, merge_max_wait_ms: 2200 }))
   assert.deepEqual({ ...validation.windows({ followup_seconds: 120, decay_reset_seconds: 60 }) }, {
-    same: 60, across: 60, pending: 60,
+    same: 60, across: 60, pending: 60, task: 60,
   })
-  assert.deepEqual({ ...validation.windows({ followup_seconds: 0 }) }, { same: 0, across: 0, pending: 0 })
+  assert.deepEqual({ ...validation.windows({ followup_seconds: 0 }) }, { same: 0, across: 0, pending: 0, task: 0 })
+})
+
+test('task and pending windows are independent, never wider than context reset', () => {
+  const windows = settings => ({ ...validation.windows({ followup_seconds: 120, ...settings }) })
+  assert.deepEqual(windows({}), { same: 120, across: 180, pending: 300, task: 600 })
+  assert.deepEqual(windows({ cross_topic: false, task_enabled: false }), {
+    same: 120, across: 0, pending: 300, task: 0,
+  })
+  assert.deepEqual(windows({ session_enabled: false }), { same: 120, across: 0, pending: 0, task: 0 })
+  assert.deepEqual(windows({ pending_seconds: 0, decay_reset_seconds: 210 }), {
+    same: 120, across: 180, pending: 0, task: 210,
+  })
+  assert.deepEqual(windows({ time_decay: false, decay_reset_seconds: 100, session_seconds: 150 }), {
+    same: 120, across: 150, pending: 300, task: 600,
+  })
+})
+
+test('new group controls preserve explicit off and respect the server ranges', () => {
+  const expected = {
+    merge_direct_ms: 800, merge_mention_ms: 4000, merge_task_ms: 5000, merge_max_wait_ms: 15000,
+    merge_max_messages: 8, session_seconds: 180, pending_seconds: 300, task_seconds: 600,
+    greeting_max_chars: 16, greeting_timeout_ms: 3500, style_history_count: 6,
+  }
+  for (const [key, value] of Object.entries(expected)) assert.equal(rhythm.sessionFields[key][3], value)
+  const edited = { ...expected, adaptive_merge: false, learn_intervals: false, task_enabled: false,
+    implicit_semantic: false, style_memory: false, avoid_repeat: false, followup_seconds: 120 }
+  assert.deepEqual({ ...group.overrides(edited) }, edited)
+  assert.equal(group.overrideError({ ...edited, merge_max_wait_ms: 2300 }), '')
+  assert.ok(group.overrideError({ style_history_count: 1.5 }))
+  assert.equal(group.overrides({ greeting_timeout_ms: 0 }).greeting_timeout_ms, 0)
+  assert.deepEqual({ ...group.overrides({}) }, {})
+})
+
+test('semantic confidence excludes unavailable and non-semantic zero defaults', () => {
+  const pct = (confidence, source = 'semantic', reason = '') => analysis.percentage({ confidence, source, reason })
+  assert.equal(pct(0.932), 93)
+  assert.equal(pct(75), 75)
+  assert.equal(pct(1), 100)
+  assert.equal(pct(0), 0)
+  assert.equal(pct(0, 'rule'), undefined)
+  assert.equal(pct(0, 'semantic', '语义判断不可用，本次保持安静'), undefined)
+  for (const n of [-1, undefined, null, NaN, 101]) assert.equal(pct(n), undefined)
 })
 
 test('manual delivery rejects ambiguous chats, changed contacts and ambiguous blue mentions', () => {

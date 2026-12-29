@@ -58,6 +58,12 @@ pub(super) fn apply(
     out["message"] = input["text"].clone();
     out["parts"] = json!(parts);
     out["merge_wait_ms"] = json!(input["merge_wait_ms"].as_u64().unwrap_or(0));
+    for k in ["merge_reason", "merge_target_ms"] {
+        if !input[k].is_null() {
+            out[k] = input[k].clone();
+        }
+    }
+    let task = cfg["task_enabled"] != false && !text(out, "task_goal").is_empty();
     out["cooldown_kind"] = json!(kind);
     out["cooldown_seconds"] = json!(required);
     out["cooldown_remaining"] = json!(remaining);
@@ -70,8 +76,7 @@ pub(super) fn apply(
         } else {
             json!(reason)
         };
-        if out["help_request"] == true
-            && number("pending_seconds", 90) > 0
+        if (task || (out["help_request"] == true && number("pending_seconds", 300) > 0))
             && cfg["session_enabled"] == true
             && number("followup_seconds", 0) > 0
         {
@@ -80,21 +85,23 @@ pub(super) fn apply(
         }
     }
     let follow = number("followup_seconds", 0);
-    let social = number("session_seconds", 150);
+    let social = number("session_seconds", 180);
     let reset = if cfg["time_decay"] == true {
         number("decay_reset_seconds", 1800)
     } else {
         86400
     };
     let timeout = match text(out, "session_state") {
-        "started" | "engaged" if cfg["session_enabled"] == true && follow > 0 => {
+        _ if cfg["session_enabled"] != true || follow <= 0 => 0,
+        "started" | "engaged" | "pending" if task => number("task_seconds", 600),
+        "started" | "engaged" => {
             if cfg["cross_topic"] == true {
                 social.max(follow)
             } else {
                 follow
             }
         }
-        "pending" => number("pending_seconds", 90).min(follow).min(social),
+        "pending" => number("pending_seconds", 300),
         _ => 0,
     }
     .min(reset);
@@ -182,5 +189,28 @@ mod tests {
         cfg["dynamic_cooldown"] = json!(true);
         cfg["min_interval_seconds"] = json!(1);
         assert_eq!(run(&cfg, query(), (1, 1, 1), 3)["cooldown_seconds"], 1);
+    }
+}
+
+#[cfg(test)]
+mod clocks {
+    use super::*;
+    #[test]
+    fn independent_task_and_pending_timers_obey_session_and_reset() {
+        let mut cfg = json!({"session_enabled":true,"task_enabled":true,"followup_seconds":120,
+            "task_seconds":660,"pending_seconds":300,"time_decay":true,"decay_reset_seconds":610});
+        let ttl = |cfg: &Value, state: &str, task: &str| {
+            let mut d =
+                json!({"lane":"passive","decision":"reply","session_state":state,"task_goal":task});
+            apply(cfg, &json!({"text":"继续"}), &mut d, (150, 0, 0), 1);
+            d["session_ttl"].as_i64().unwrap_or(0)
+        };
+        assert_eq!(ttl(&cfg, "pending", ""), 300);
+        assert_eq!(ttl(&cfg, "engaged", "编写文档"), 610);
+        assert_eq!(ttl(&cfg, "closed", "编写文档"), 0);
+        cfg["time_decay"] = json!(false);
+        assert_eq!(ttl(&cfg, "pending", "编写文档"), 660);
+        cfg["followup_seconds"] = json!(0);
+        assert_eq!(ttl(&cfg, "pending", "编写文档"), 0);
     }
 }

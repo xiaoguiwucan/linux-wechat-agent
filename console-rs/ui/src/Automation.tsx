@@ -32,6 +32,7 @@ import {
   type FeedState,
 } from './AutomationSession'
 import { SavedRhythm, setting } from './AutomationRhythm'
+import { percentage } from './AutomationLive'
 
 type Rule = {
   strategy: 'persona' | 'simple'
@@ -405,14 +406,13 @@ const sources: Record<string, string> = {
   safety: '安全检查',
 }
 function DecisionTags({ decision }: { decision: Decision }) {
-  const confidence = decision.confidence
+  const confidence = percentage(decision)
   const tags = [
     decision.lane && decision.source !== 'ignore' && lanes[decision.lane],
     decision.source && (sources[decision.source] || decision.source),
-    typeof confidence === 'number' &&
-      (confidence > 0 || decision.source === 'semantic') &&
-      '置信度 ' + Math.round(confidence <= 1 ? confidence * 100 : confidence) + '%',
+    confidence != null && '置信度 ' + confidence + '%',
     decision.followup && '连续对话',
+    decision.greeting_fallback && '模型未及时回复，已用简短招呼',
     decision.addressee && addressees[decision.addressee],
     decision.topic && topics[decision.topic],
     decision.context_stage && stages[decision.context_stage],
@@ -539,7 +539,17 @@ function LastDecision({
   )
 }
 
-const scenes = ['分条追问', '换个话题', '转问他人', '公开求助', '群聊繁忙', '明确 @ 我'] as const
+const scenes = [
+  '分条追问',
+  '换个话题',
+  '转问他人',
+  '公开求助',
+  '群聊繁忙',
+  '明确 @ 我',
+  '补充任务条件',
+  '含蓄追问',
+  '先 @ 后提问',
+] as const
 type Scene = (typeof scenes)[number]
 type Sample = {
   sender: string
@@ -603,8 +613,13 @@ function Simulator({ rule, blocked }: { rule: Rule; blocked: boolean }) {
       转问他人: '@小陈\u2005明天开会的材料准备好了吗？',
       公开求助: question,
       群聊繁忙: question,
+      补充任务条件: '一共 12 个人\n每组至少 3 人',
+      含蓄追问: '我还想把周末也算进去',
+      '先 @ 后提问': '@' + rule.self_name + '\n明天的分组表怎么排？',
       '明确 @ 我': '@' + rule.self_name + '\u2005现在方便帮我看下表格吗？',
     }
+    const task = key === '补充任务条件' || key === '含蓄追问'
+    const direct = key === '先 @ 后提问' || key === '明确 @ 我'
     const group = key === '公开求助' || key === '群聊繁忙'
     const busyAt = setting(rule.policy ?? {}, 'busy_messages_per_minute')
     setScene(key)
@@ -612,13 +627,13 @@ function Simulator({ rule, blocked }: { rule: Rule; blocked: boolean }) {
       sender: '小夏',
       text: phrases[key],
       recent: false,
-      custom: !group && key !== '明确 @ 我',
-      before: '表格里两列数据怎么合并？',
-      answer: '可以用 & 把两列内容连起来。',
+      custom: !group && !direct,
+      before: task ? '帮我做一张活动分组表' : '表格里两列数据怎么合并？',
+      answer: task ? '有多少人，每组有什么要求？' : '可以用 & 把两列内容连起来。',
       beforeSender: '小夏',
       age: '12',
-      multi: key === '分条追问',
-      elapsed: group ? '8' : key === '明确 @ 我' ? '0' : '',
+      multi: phrases[key].includes('\n'),
+      elapsed: group ? '8' : direct ? '0' : '',
       volume: group ? String(key === '群聊繁忙' ? busyAt + 2 : 2) : '',
     })
   }
@@ -713,7 +728,12 @@ function Simulator({ rule, blocked }: { rule: Rule; blocked: boolean }) {
           <button
             type="button"
             key={name}
-            disabled={busy || (name === '明确 @ 我' && !rule.self_name) || (name === '分条追问' && !canMerge)}
+            aria-pressed={scene === name}
+            disabled={
+              busy ||
+              ((name === '明确 @ 我' || name === '先 @ 后提问') && !rule.self_name) ||
+              ((name === '分条追问' || name === '先 @ 后提问' || name === '补充任务条件') && !canMerge)
+            }
             onClick={() => choose(name)}
           >
             {name}
@@ -721,6 +741,14 @@ function Simulator({ rule, blocked }: { rule: Rule; blocked: boolean }) {
         ))}
       </div>
       {!rule.self_name && <small>填写本群昵称后可模拟明确 @ 本人。</small>}
+      {!canMerge && <small>开启「连发合并」后可模拟多条消息。</small>}
+      {(scene === '含蓄追问' || scene === '补充任务条件') &&
+        (!rule.policy?.followup_seconds || rule.policy.session_enabled === false) && (
+          <small>当前未启用会话衔接。开启连续对话和「记住同一人的对话」后可对比效果。</small>
+        )}
+      {scene === '含蓄追问' && (
+        <small>要让模型判断含蓄追问，需启用本群语义判断、含蓄追问开关，并在下方勾选允许本次调用模型。</small>
+      )}
       {original && (
         <div className="as-restore">
           <span role="status">已填入「{scene}」</span>
@@ -1029,6 +1057,11 @@ export function Automation({ live, overview, onChange, notify }: Props) {
       ? [latest.time, latest.delivery, latest.decision].join('|')
       : monitor?.checked
   const feed = useDecisions(persona && known && !isNew ? edit.chat : '', update)
+  const newest = feed.items?.[0]
+  const recorded =
+    newest && [newest.time, newest.delivery, newest.decision].join('|') === feed.queue?.version
+      ? newest
+      : monitor?.last_decision
   const groupError = checkGroup(live)
   const targetReady = !groupError && live?.active === edit.chat
   const models = overview?.models
@@ -1532,7 +1565,7 @@ export function Automation({ live, overview, onChange, notify }: Props) {
               />
             </>
           )}
-          {persona && <LastDecision decision={monitor?.last_decision} chat={edit.chat} />}
+          {persona && <LastDecision decision={recorded} chat={edit.chat} />}
           {persona && <History key={edit.chat} feed={feed} />}
           <section className="panel au-card au-guide">
             <div className="au-head">

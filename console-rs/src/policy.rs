@@ -86,7 +86,7 @@ fn history_for(chat: &str, recent: &Value) -> Vec<Value> {
     let now = chrono::Utc::now().timestamp();
     let mut history:Vec<_>=recent["items"].as_array().into_iter().flatten()
         .filter(|item|item["chat"]==chat && matches!(text(item,"kind"),"received"|"sent"))
-        .take(16)
+        .take(40)
         .filter_map(|item|{
             let age=now-chrono::DateTime::parse_from_rfc3339(text(item,"time")).ok()?.timestamp();
             if !(0..=86400).contains(&age){return None;}
@@ -100,6 +100,24 @@ fn history_for(chat: &str, recent: &Value) -> Vec<Value> {
 }
 
 fn inherit_turn(row: &mut Value, src: &Value) {
+    // History can also come from the simulator. Apply the same limits used by
+    // the task extractor before the next turn reaches a model.
+    for (k, n) in [("task_topic", 80), ("task_goal", 180)] {
+        if let Some(t) = src[k].as_str().filter(|s| !s.trim().is_empty()) {
+            row[k] = json!(t.chars().take(n).collect::<String>());
+        }
+    }
+    if let Some(items) = src["task_constraints"].as_array() {
+        let mut values = items
+            .iter()
+            .rev()
+            .filter_map(Value::as_str)
+            .take(10)
+            .map(|v| v.chars().take(140).collect::<String>())
+            .collect::<Vec<_>>();
+        values.reverse();
+        row["task_constraints"] = json!(values);
+    }
     for key in [
         "lane",
         "decision",
@@ -157,7 +175,8 @@ fn live_policy(rule: &crate::store::Rule, recent: &Value, transcript: &[Value]) 
     let adjacent = match (turns.next(), transcript.split_last()) {
         (Some(last), Some((current, prior))) if last["kind"] == "received" => {
             policy["session_enabled"] != false
-                && policy["pending_seconds"] != 0
+                && (policy["pending_seconds"] != 0
+                    || (policy["task_enabled"] != false && !text(last, "task_goal").is_empty()))
                 && !text(current, "sender").is_empty()
                 && current["sender"] == last["sender"]
                 && matches_inbound(last, prior)
@@ -179,6 +198,36 @@ fn live_policy(rule: &crate::store::Rule, recent: &Value, transcript: &[Value]) 
         policy["followup_seconds"] = json!(0);
     }
     policy
+}
+
+async fn compose(s: &App, cfg: &Value, input: &Value, d: &Value) -> R<Value> {
+    let generating = conversation::generate(&s.models, cfg, input, d);
+    let Some(brief) = conversation::quick_greeting(cfg, input, d) else {
+        return generating.await;
+    };
+    let ms = cfg["greeting_timeout_ms"]
+        .as_u64()
+        .unwrap_or(3500)
+        .min(8000);
+    match tokio::time::timeout(std::time::Duration::from_millis(ms), generating).await {
+        Ok(result) => result,
+        Err(_) => {
+            let low = cfg["send_delay_min_seconds"]
+                .as_f64()
+                .unwrap_or(1.2)
+                .clamp(0., 120.);
+            let high = cfg["send_delay_max_seconds"]
+                .as_f64()
+                .unwrap_or(4.8)
+                .clamp(low, 120.);
+            let typing = brief.chars().count() as f64
+                * cfg["typing_ms_per_char"].as_f64().unwrap_or(90.)
+                / 1000.;
+            Ok(
+                json!({"reply":brief,"send_delay_seconds":typing.clamp(low,high),"greeting_fallback":true}),
+            )
+        }
+    }
 }
 
 pub async fn plan(
@@ -209,7 +258,8 @@ pub async fn plan(
         history.clear();
     }
     let input = json!({"chat":chat,"text":body,"sender":sender,"recent":history,"self_mention":binding,
-        "policy":policy,"interrupted":interrupted,"parts":newest["parts"],"merge_wait_ms":newest["merge_wait_ms"]});
+        "policy":policy,"interrupted":interrupted,"parts":newest["parts"],"merge_wait_ms":newest["merge_wait_ms"],
+        "merge_reason":newest["merge_reason"],"merge_target_ms":newest["merge_target_ms"]});
     let mut scoped = cfg.clone();
     scope::enrich(&mut scoped, &config(s)?, chat, sender, binding, body)?;
     if policy.get("followup_seconds").is_some() {
@@ -234,16 +284,24 @@ pub async fn plan(
     };
     let traffic = (counts.recent_per_minute + added)
         .max(newest["recent_per_minute"].as_i64().unwrap_or_default());
-    pacing::apply(&scoped, &input, &mut output, lane_counts, traffic);
+    // Screen adjacency controls how we read the past, never the lifespan of
+    // a newly confirmed answer. Use the saved group limits for the new turn.
+    pacing::apply(&cfg, &input, &mut output, lane_counts, traffic);
     if output["decision"] == "reply" {
-        match conversation::generate(&s.models, &scoped, &input, &output).await {
+        match compose(s, &scoped, &input, &output).await {
             Ok(v) => {
+                output["greeting_fallback"] = json!(v["greeting_fallback"] == true);
                 output["reply"] = v["reply"].clone();
                 output["send_delay_seconds"] = v["send_delay_seconds"].clone();
             }
             Err(reason) => {
                 output["decision"] = json!("silent");
                 output["reason"] = json!(format!("生成失败，已停止投递。{reason}"));
+                if !text(&output, "task_goal").is_empty() && output["session_ttl"].is_number() {
+                    output["session_state"] = json!("pending");
+                    output["session_reason"] =
+                        json!("生成未完成，等待同一成员补充任务，不自动重发");
+                }
             }
         }
     }
@@ -330,13 +388,11 @@ pub async fn simulate(s: &App, v: &Value) -> R<Value> {
     let combined = parts.join(" ");
     scope::enrich(&mut cfg, &config(s)?, chat, sender, binding, &combined)?;
     let preview = v["preview"] == true;
-    let expected_wait = if cfg["merge_enabled"] == true
-        && parts.len() < cfg["merge_max_messages"].as_u64().unwrap_or(5) as usize
-    {
-        cfg["merge_wait_ms"].as_u64().unwrap_or(1800)
-    } else {
-        0
-    };
+    let direct = !binding.is_empty()
+        && parts
+            .iter()
+            .any(|p| conversation::bound_mention(p, binding));
+    let (expected_wait, merge_reason) = crate::burst::estimate(&cfg, &parts, direct);
     let number = |key: &str, default: i64, cap: i64| match v.get(key) {
         Some(x) => x
             .as_i64()
@@ -347,13 +403,15 @@ pub async fn simulate(s: &App, v: &Value) -> R<Value> {
     let elapsed = number("elapsed_seconds", 86400, 86400)?;
     let traffic = number("recent_per_minute", parts.len() as i64, 1000)?.max(parts.len() as i64);
     let mut input = json!({"chat":chat,"sender":sender,"text":combined,"parts":parts,"merge_wait_ms":expected_wait,
+        "merge_reason":merge_reason,"merge_target_ms":expected_wait,
         "recent":recent,"self_mention":binding,"evaluate_only":v["semantic"]!=true,"classify_only":!preview});
     let mut judged = conversation::classify(&s.models, &cfg, &input).await;
     pacing::apply(&cfg, &input, &mut judged, (elapsed, 0, 0), traffic);
     input["evaluate_only"] = json!(false);
     let mut result = decision(&judged, chat);
     if preview && judged["decision"] == "reply" {
-        let reply = conversation::generate(&s.models, &cfg, &input, &judged).await?;
+        let reply = compose(s, &cfg, &input, &judged).await?;
+        result["greeting_fallback"] = json!(reply["greeting_fallback"] == true);
         result["preview_reply"] = reply["reply"].clone();
         result["send_delay_seconds"] = reply["send_delay_seconds"].clone();
     }
@@ -362,7 +420,7 @@ pub async fn simulate(s: &App, v: &Value) -> R<Value> {
 
 fn simulated_parts(cfg: &Value, v: &Value, body: &str) -> R<Vec<String>> {
     let max = if cfg["merge_enabled"] == true {
-        cfg["merge_max_messages"].as_u64().unwrap_or(5) as usize
+        cfg["merge_max_messages"].as_u64().unwrap_or(8) as usize
     } else {
         1
     };
@@ -407,6 +465,14 @@ pub fn decision(v: &Value, chat: &str) -> Value {
         "message",
         "parts",
         "merge_wait_ms",
+        "merge_target_ms",
+        "greeting_fallback",
+        "merge_reason",
+        "task_topic",
+        "task_goal",
+        "task_constraints",
+        "semantic_candidate",
+        "semantic_reason",
         "session_state",
         "session_reason",
         "help_request",

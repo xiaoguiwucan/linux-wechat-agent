@@ -170,7 +170,13 @@ fn client() -> reqwest::ClientBuilder {
 
 async fn response_json(mut response: Response) -> Output {
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| "未完整收到服务响应")? {
+    while let Some(chunk) = response.chunk().await.map_err(|err| {
+        if err.is_timeout() {
+            "模型响应超时，未收到完整内容"
+        } else {
+            "未完整收到服务响应"
+        }
+    })? {
         if bytes.len() + chunk.len() > 3_000_000 {
             return Err("服务响应过大".into());
         }

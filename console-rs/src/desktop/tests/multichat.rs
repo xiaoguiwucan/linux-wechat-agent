@@ -661,3 +661,231 @@ async fn two_observed_mentions_bind_different_senders_to_two_confirmed_echoes_on
     );
     f.server.abort();
 }
+
+// A virtual monotonic clock drives the real scheduler. Age only this fixture's
+// temporary SQLite records so the planner also sees realistic turn intervals.
+struct Timeline {
+    start: std::time::Instant,
+    at_ms: u64,
+}
+impl Timeline {
+    async fn poll(&mut self, f: &MonitorFixture, at_ms: u64, line: Option<&str>) -> Value {
+        let advance = at_ms / 1000 - self.at_ms / 1000;
+        if advance > 0 {
+            let path = f._tmp.path().join("workspace/workspace.sqlite3");
+            let db = rusqlite::Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+            )
+            .unwrap();
+            for table in ["records", "deliveries", "decisions"] {
+                db.execute(&format!("UPDATE {table} SET at=at-?1"), [advance])
+                    .unwrap();
+            }
+        }
+        self.at_ms = at_ms;
+        if let Some(body) = line {
+            let previous = f.app.desktop.snapshot().await.unwrap();
+            let mut rows = previous["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["text"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            rows.push(body);
+            display(
+                &f.shared,
+                screen(
+                    A,
+                    &format!("松: {body}"),
+                    SECOND,
+                    &rows[rows.len().saturating_sub(6)..],
+                ),
+                None,
+            );
+        }
+        f.app
+            .monitor
+            .lock()
+            .await
+            .set_clock(self.start + std::time::Duration::from_millis(at_ms));
+        crate::workspace::poll(&f.app).await.unwrap();
+        f.app.monitor.lock().await.merge_feed()
+    }
+}
+
+#[tokio::test]
+async fn adaptive_timeline_at_task_in_four_parts_followup_then_close() {
+    let f = monitor_with_responder(|request, n| {
+        let system = request["messages"][0]["content"].as_str().unwrap_or_default();
+        if system.contains("只判断") || system.contains("addressee") {
+            return json!({"decision":"reply","confidence":0.96,"topic":"new","addressee":"assistant"}).to_string();
+        }
+        match n {
+            0 => "刚才在看书",
+            1 => "四组每组两人，可以让各组依次轮换。",
+            _ => "周末跳过，只在工作日轮换。",
+        }.into()
+    }).await;
+    let rule = Rule {
+        self_name: "林苇".into(),
+        policy: json!({
+            "merge_enabled":true,"adaptive_merge":true,"learn_intervals":true,
+            "merge_max_wait_ms":15000,"merge_max_messages":8,
+            "merge_wait_ms":1800,"merge_direct_ms":800,"merge_mention_ms":4000,"merge_task_ms":5000,
+            "session_enabled":true,"task_enabled":true,"cross_topic":true,"implicit_semantic":true,
+            "followup_seconds":120,"session_seconds":180,"pending_seconds":300,"task_seconds":600,
+            "send_delay_min_seconds":0,"send_delay_max_seconds":0,"dynamic_delay":false
+        }),
+        ..merging(A, 1800, 8)
+    };
+    f.app.store.save_rules(&[rule]).await.unwrap();
+    display(&f.shared, screen(A, FIRST, SECOND, &["好的"]), None);
+    crate::workspace::poll(&f.app).await.unwrap();
+    let mut t = Timeline {
+        start: std::time::Instant::now(),
+        at_ms: 0,
+    };
+    let direct = "@林苇\u{2005}最近怎么样";
+    let feed = t.poll(&f, 0, Some(direct)).await;
+    assert_eq!(feed["items"][0]["remaining_ms"], 800, "{feed}");
+    assert!(!feed.to_string().contains("林苇"));
+    t.poll(&f, 799, None).await;
+    assert!(f.requests.lock().unwrap().is_empty());
+    let feed = t.poll(&f, 800, None).await;
+    assert!(
+        feed["versions"][A]
+            .as_str()
+            .is_some_and(|v| v.ends_with("|confirmed|reply")),
+        "{feed}"
+    );
+    let parts = [
+        "我想制作一份轮转任务表",
+        "我们一共有四组",
+        "每组两名",
+        "还要尽量公平轮换",
+    ];
+    for (i, at) in [10000, 13000, 17000, 20000].into_iter().enumerate() {
+        let feed = t.poll(&f, at, Some(parts[i])).await;
+        let item = &feed["items"][0];
+        assert_eq!(item["chat"], A, "{feed}");
+        assert_eq!(item["parts"], i + 1, "{feed}");
+        assert_eq!(item["remaining_ms"], 5000, "{feed}");
+        assert_eq!(item["elapsed_ms"], at - 10000);
+        assert!(!feed.to_string().contains(parts[i]));
+    }
+    t.poll(&f, 24999, None).await;
+    assert_eq!(f.requests.lock().unwrap().len(), 1);
+    let feed = t.poll(&f, 25000, None).await;
+    assert!(feed["items"].as_array().unwrap().is_empty());
+    assert_eq!(
+        f.app.store.summary().await.unwrap()["sent"],
+        2,
+        "{}",
+        f.app.store.decisions(A.into()).await.unwrap()
+    );
+    for (at, line) in [(120000, "那如果周末休息呢？"), (142000, "知道了，谢谢")] {
+        let feed = t.poll(&f, at, Some(line)).await;
+        let wait = feed["items"][0]["remaining_ms"].as_u64().unwrap();
+        assert!((1800..=5000).contains(&wait), "{feed}");
+        t.poll(&f, at + wait, None).await;
+    }
+    t.poll(&f, 150000, None).await;
+    let decisions = f.app.store.decisions(A.into()).await.unwrap();
+    let rows = decisions["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 4, "{decisions}");
+    assert_eq!(rows[3]["lane"], "direct");
+    assert_eq!(rows[3]["merge_target_ms"], 800);
+    assert_eq!(rows[2]["parts"], json!(parts));
+    assert_eq!(rows[2]["merge_wait_ms"], 15000);
+    assert_eq!(rows[2]["merge_target_ms"], 5000);
+    assert_eq!(rows[2]["lane"], "passive", "{decisions}");
+    assert_eq!(rows[2]["task_goal"], parts[0], "{decisions}");
+    assert_eq!(
+        rows[2]["task_constraints"],
+        json!(&parts[1..]),
+        "{decisions}"
+    );
+    assert_eq!(rows[1]["task_goal"], parts[0], "{decisions}");
+    assert_eq!(rows[1]["task_topic"], rows[2]["task_topic"]);
+    assert_eq!(
+        rows[1]["task_constraints"],
+        json!([parts[1], parts[2], parts[3], "那如果周末休息呢？"]),
+        "{decisions}"
+    );
+    assert_eq!(rows[1]["lane"], "passive", "{decisions}");
+    assert_eq!(rows[0]["delivery"], "skipped", "{decisions}");
+    assert!(
+        rows[1..].iter().all(|r| r["delivery"] == "confirmed"),
+        "{decisions}"
+    );
+    let totals = f.app.store.summary().await.unwrap();
+    assert_eq!(totals["received"], 4);
+    assert_eq!(totals["sent"], 3);
+    assert_eq!(totals["drafts"], 3);
+    assert_eq!(f.shared.lock().unwrap().actions.len(), 6);
+    f.server.abort();
+}
+
+#[tokio::test]
+async fn bare_address_waits_for_body_then_advances_only_its_own_room() {
+    let (desktop, shared) = local().await;
+    let rules = [merging(A, 1800, 8), merging(B, 1800, 8)];
+    let mut scheduler = Scheduler::default();
+    display(&shared, screen(A, FIRST, SECOND, &["好的"]), None);
+    assert!(scheduler
+        .next_turn(&desktop, &rules)
+        .await
+        .unwrap()
+        .is_none());
+    let start = std::time::Instant::now();
+    let at = |ms| Some(start + std::time::Duration::from_millis(ms));
+    scheduler.clock = at(0);
+    let task = "[1条] \n松: 我想设计一份阅读计划";
+    let bare = "@小风";
+    display(
+        &shared,
+        screen(A, &format!("松: {bare}"), task, &["好的", bare]),
+        None,
+    );
+    assert!(scheduler
+        .next_turn(&desktop, &rules)
+        .await
+        .unwrap()
+        .is_none());
+    let remaining = |s: &Scheduler, chat: &str| {
+        s.queue().iter().find(|v| v["chat"] == chat).unwrap()["remaining_ms"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!(remaining(&scheduler, A), 4000);
+    assert_eq!(remaining(&scheduler, B), 5000);
+    scheduler.clock = at(2900);
+    let body = "读到哪里啦";
+    display(
+        &shared,
+        screen(A, &format!("松: {body}"), task, &["好的", bare, body]),
+        None,
+    );
+    assert!(scheduler
+        .next_turn(&desktop, &rules)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(remaining(&scheduler, A), 800);
+    assert_eq!(remaining(&scheduler, B), 2100);
+    scheduler.clock = at(3700);
+    let (rule, _, turns) = scheduler
+        .next_turn(&desktop, &rules)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rule.chat, A);
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].newest["parts"], json!([bare, body]));
+    assert_eq!(turns[0].newest["self_mention"], "小风");
+    assert_eq!(turns[0].newest["merge_wait_ms"], 3700);
+    assert_eq!(turns[0].newest["merge_target_ms"], 800);
+    assert_eq!(remaining(&scheduler, B), 1300);
+    assert!(shared.lock().unwrap().actions.is_empty());
+}

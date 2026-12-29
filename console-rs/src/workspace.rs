@@ -286,8 +286,13 @@ impl Monitor {
         self.last_chat.clear();
         self.status = "等待核对当前群".into();
     }
+    #[cfg(test)]
+    pub(crate) fn set_clock(&mut self, now: Instant) {
+        self.scheduler.clock = Some(now);
+    }
     pub fn groups(&self, rules: &[Rule]) -> Value {
         let scheduler = self.scheduler.info();
+        let queue = self.scheduler.queue();
         let mut out = json!({});
         for r in rules {
             if r.chat.is_empty() {
@@ -300,7 +305,7 @@ impl Monitor {
                     .as_str()
                     .unwrap_or(&self.status)
             };
-            out[&r.chat] = json!({"status":status,"checked":self.checked,"last_decision":self.decisions.get(&r.chat),"visible":scheduler[&r.chat]["visible"],"active":scheduler[&r.chat]["active"],"pending":scheduler[&r.chat]["pending"]});
+            out[&r.chat] = json!({"status":status,"checked":self.checked,"last_decision":self.decisions.get(&r.chat),"visible":scheduler[&r.chat]["visible"],"active":scheduler[&r.chat]["active"],"pending":scheduler[&r.chat]["pending"],"merge_queue":queue.iter().filter(|entry|entry["chat"]==r.chat).collect::<Vec<_>>()});
         }
         out
     }
@@ -308,8 +313,24 @@ impl Monitor {
         let base = self.next_poll.unwrap_or(4.);
         self.scheduler.delay().map_or(base, |d| base.min(d))
     }
+    pub fn merge_feed(&self) -> Value {
+        let versions = self
+            .decisions
+            .iter()
+            .map(|(name, decision)| {
+                let value = format!(
+                    "{}|{}|{}",
+                    text(decision, "time"),
+                    text(decision, "delivery"),
+                    text(decision, "decision")
+                );
+                (name.clone(), value)
+            })
+            .collect::<std::collections::BTreeMap<String, String>>();
+        json!({"items":self.scheduler.queue(),"versions":versions})
+    }
     pub fn info(&self) -> Value {
-        json!({"status":self.status,"checked":self.checked,"last_decision":self.last_decision,"poll_interval_seconds":self.delay()})
+        json!({"status":self.status,"checked":self.checked,"last_decision":self.last_decision,"poll_interval_seconds":self.delay(),"merge_queue":self.scheduler.queue()})
     }
 }
 fn appended(old: &[String], new: &[String]) -> usize {
@@ -398,11 +419,12 @@ pub(crate) async fn poll(s: &Arc<App>) -> R<()> {
     let (rule, frame, mut turns) = if scheduled {
         let _write = s.write.lock().await;
         let mut scheduler = {
-            let mut m = s.monitor.lock().await;
+            let m = s.monitor.lock().await;
             if m.epoch != epoch {
                 return Ok(());
             }
-            std::mem::take(&mut m.scheduler)
+            // Readers still see the timer while Pelorus is preparing a frame.
+            m.scheduler.clone()
         };
         let result = scheduler.next_turn(&s.desktop, &rules).await;
         let mut m = s.monitor.lock().await;
@@ -640,7 +662,7 @@ async fn reply_one(
         return Ok(None);
     }
     let chat = rule.chat.clone();
-    let mut recent = s.store.recent(chat.clone(), "".into(), 30).await?;
+    let mut recent = s.store.recent(chat.clone(), "".into(), 60).await?;
     if let Some(id) = &recheck {
         if !matches_received(&recent["items"][0], newest, *id) {
             return Ok(None);

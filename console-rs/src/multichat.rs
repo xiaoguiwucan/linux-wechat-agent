@@ -2,7 +2,7 @@
 //! single visible-row inspection. Nothing here types, submits or searches.
 
 use crate::{
-    burst::{Batch, Options, Turn},
+    burst::{Batch, Intervals, Options, Turn},
     desktop::{session_hint, Desktop, Hint},
     store::Rule,
     workspace::text,
@@ -33,6 +33,7 @@ struct Chat {
     displayed: Option<Hint>,
     unread: u64,
     pending: Option<Pending>,
+    intervals: Intervals,
     activity: VecDeque<Instant>,
     ahead: VecDeque<(Hint, Instant)>,
 }
@@ -47,6 +48,8 @@ pub(crate) struct Scheduler {
     late_rows: usize,
     cadence: Option<Duration>,
     idle: u32,
+    #[cfg(test)]
+    pub(crate) clock: Option<Instant>,
     // Independent cursors prevent a noisy high-priority group from starving
     // normal groups, even when the sidebar reorders itself on each message.
     cursor: [usize; 2],
@@ -95,13 +98,27 @@ fn matches_tail(frame: &Value, hint: &Hint) -> bool {
 }
 
 impl Scheduler {
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(at) = self.clock {
+            return at;
+        }
+        Instant::now()
+    }
+    pub(crate) fn queue(&self) -> Vec<Value> {
+        let now = self.now();
+        self.chats
+            .iter()
+            .filter_map(|(name, slot)| slot.pending.as_ref().map(|p| p.batch.queue_item(name, now)))
+            .collect()
+    }
     pub(crate) fn forget(&mut self, chat: &str) {
         self.chats.remove(chat);
     }
 
     pub(crate) fn delay(&self) -> Option<f64> {
         let cadence = self.cadence?;
-        let now = Instant::now();
+        let now = self.now();
         let deadline = self
             .chats
             .values()
@@ -202,7 +219,7 @@ impl Scheduler {
                 .as_array()
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            let now = Instant::now();
+            let now = self.now();
             let rate = self.chats[&rule.chat]
                 .activity
                 .iter()
@@ -243,6 +260,7 @@ impl Scheduler {
         }
         self.chats
             .retain(|name, _| rules.iter().any(|r| &r.chat == name));
+        let instant = self.now();
         let active = text(frame, "active");
         let now = lines(frame);
         let same = active == self.active;
@@ -302,6 +320,7 @@ impl Scheduler {
             if !known || (foreground && !same) {
                 // First sight, return from off-screen, or a manual chat change.
                 slot.displayed = slot.previous.clone();
+                slot.intervals.boundary();
                 slot.pending = None;
                 slot.ahead.clear();
                 continue;
@@ -332,12 +351,14 @@ impl Scheduler {
                 }
             }
             let Some((hint, unread, priority)) = hint else {
+                slot.intervals.boundary();
                 slot.pending = None;
                 continue;
             };
             if matches!(hint.sender.as_str(), "我" | "自己" | "Me" | "You")
                 || (!rule.self_name.is_empty() && hint.sender.eq_ignore_ascii_case(&rule.self_name))
             {
+                slot.intervals.boundary();
                 slot.pending = None;
                 continue;
             }
@@ -345,7 +366,7 @@ impl Scheduler {
             // corroboration only. A preview alone never starts a foreground
             // turn; its exact text must subsequently appear as a new row.
             slot.ahead
-                .retain(|(_, at)| at.elapsed() < Duration::from_secs(2));
+                .retain(|(_, at)| instant.saturating_duration_since(*at) < Duration::from_secs(2));
             if foreground
                 && Options::enabled(rule)
                 && !new_tail
@@ -357,7 +378,7 @@ impl Scheduler {
                 if slot.ahead.len() >= 12 {
                     slot.ahead.pop_front();
                 }
-                slot.ahead.push_back((hint, Instant::now()));
+                slot.ahead.push_back((hint, instant));
                 slot.status = "等待聊天记录同步";
                 continue;
             }
@@ -380,7 +401,6 @@ impl Scheduler {
                     && (previous.is_some() || slot.unread > old_unread)
             };
             if incoming {
-                let instant = Instant::now();
                 let rows = if foreground {
                     frame["messages"]
                         .as_array()
@@ -428,6 +448,9 @@ impl Scheduler {
                 let n = pending
                     .batch
                     .observe(rule, &hint, priority, rows, added, instant);
+                pending
+                    .batch
+                    .adapt(&mut slot.intervals, &hint.sender, added == 1);
                 pending.hint = hint;
                 pending.foreground |= foreground;
                 if foreground {
@@ -453,7 +476,7 @@ impl Scheduler {
                 slot.pending = None;
             }
             if let Some(p) = &slot.pending {
-                slot.status = if p.batch.remaining(Instant::now()).is_zero() {
+                slot.status = if p.batch.remaining(instant).is_zero() {
                     "等待核对新消息"
                 } else {
                     "等待同一位群友说完"
@@ -463,6 +486,7 @@ impl Scheduler {
     }
 
     fn choose(&mut self, rules: &[Rule]) -> Option<usize> {
+        let instant = self.now();
         // Do not abandon a just-observed message while its preview catches up.
         if self.late > 0 {
             return None;
@@ -476,7 +500,7 @@ impl Scheduler {
                     continue;
                 }
                 if slot.pending.as_ref().is_some_and(|p| {
-                    p.batch.priority() == priority && p.batch.remaining(Instant::now()).is_zero()
+                    p.batch.priority() == priority && p.batch.remaining(instant).is_zero()
                 }) {
                     *cursor = index + 1;
                     self.last_priority = priority;

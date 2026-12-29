@@ -3,13 +3,22 @@
 //! older line merely because it happened to arrive in the same polling cycle.
 use crate::{desktop::Hint, store::Rule, workspace::text};
 use serde_json::{json, Value};
-use std::time::{Duration, Instant};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Options {
     quiet: Duration,
     maximum: Duration,
     count: usize,
+    direct: Duration,
+    mention: Duration,
+    task: Duration,
+    adaptive: bool,
+    learn: bool,
 }
 impl Options {
     pub(crate) fn enabled(r: &Rule) -> bool {
@@ -17,26 +26,159 @@ impl Options {
     }
     pub(crate) fn from_rule(r: &Rule) -> Self {
         if !Self::enabled(r) {
-            return Self {
-                quiet: Duration::ZERO,
-                maximum: Duration::ZERO,
-                count: 1,
-            };
+            return Self::from_policy(&json!({"merge_enabled":false}));
         }
+        Self::from_policy(&r.policy)
+    }
+    fn from_policy(policy: &Value) -> Self {
         let ms = |key: &str, default: u64, min: u64, max: u64| {
-            Duration::from_millis(r.policy[key].as_u64().unwrap_or(default).clamp(min, max))
+            Duration::from_millis(policy[key].as_u64().unwrap_or(default).clamp(min, max))
         };
+        let enabled = policy["merge_enabled"] != false;
+        let adaptive = enabled && policy["adaptive_merge"] != false;
         Self {
             quiet: ms("merge_wait_ms", 1800, 200, 8000),
-            maximum: ms("merge_max_wait_ms", 5000, 500, 15000),
-            count: r.policy["merge_max_messages"]
-                .as_u64()
-                .unwrap_or(5)
-                .clamp(2, 12) as usize,
+            maximum: if enabled {
+                ms("merge_max_wait_ms", 15000, 500, 15000)
+            } else {
+                Duration::ZERO
+            },
+            count: if enabled {
+                policy["merge_max_messages"]
+                    .as_u64()
+                    .unwrap_or(8)
+                    .clamp(2, 12) as usize
+            } else {
+                1
+            },
+            direct: ms("merge_direct_ms", 800, 200, 2000),
+            mention: ms("merge_mention_ms", 4000, 500, 8000),
+            task: ms("merge_task_ms", 5000, 1000, 10000),
+            adaptive,
+            learn: adaptive && policy["learn_intervals"] != false,
+        }
+    }
+    fn wait(self, parts: &[&str], direct: bool, binding: &str) -> (Duration, &'static str) {
+        if self.count == 1 {
+            return (Duration::ZERO, "未开启消息合并");
+        }
+        if parts.len() >= self.count {
+            return (Duration::ZERO, "达到合并条数上限");
+        }
+        let (wait, reason) = if !self.adaptive {
+            (self.quiet, "固定静默等待")
+        } else if direct {
+            if parts.iter().all(|line| bare_mention(line, binding)) {
+                (self.mention, "仅 @ 本人，等对方补充正文")
+            } else {
+                (self.direct, "明确 @ 本人且已有正文，快速回应")
+            }
+        } else {
+            // Share the parser with the conversation policy. Only the timer
+            // changes here, adding a task signal cannot authorize a reply.
+            let mut goal = false;
+            let mut details = false;
+            for line in parts {
+                let (task, extra) = crate::conversation::task_signal(line);
+                goal |= task;
+                details |= extra;
+                if goal {
+                    break;
+                }
+            }
+            match (goal, details) {
+                (true, _) if parts.len() > 1 => (self.task, "任务条件仍在补充，等待说完"),
+                (true, _) => (self.task, "提出任务需求，等待补充条件"),
+                (false, true) => (self.task, "补充条件，等待说完"),
+                _ => (self.quiet, "普通消息，短暂等待"),
+            }
+        };
+        if wait > self.maximum {
+            (self.maximum, "按本轮最长等待时间截断")
+        } else {
+            (wait, reason)
         }
     }
     pub(crate) fn cadence(self) -> Duration {
         (self.quiet / 3).clamp(Duration::from_millis(150), Duration::from_millis(650))
+    }
+}
+
+fn bare_mention(body: &str, binding: &str) -> bool {
+    let Some(name) = body.trim().strip_prefix(['@', '＠']) else {
+        return false;
+    };
+    let name = name
+        .trim_start()
+        .trim_end_matches(|c: char| c.is_whitespace() || "：:,，".contains(c));
+    if !binding.is_empty() {
+        name.eq_ignore_ascii_case(binding)
+    } else {
+        !name.is_empty()
+            && !name.chars().any(char::is_whitespace)
+            && !name.contains(['@', '＠', '：', ':', '，', ',', '？', '?', '！', '!'])
+    }
+}
+pub(crate) fn estimate(policy: &Value, parts: &[String], direct: bool) -> (u64, String) {
+    let options = Options::from_policy(policy);
+    let words = parts.iter().map(String::as_str).collect::<Vec<_>>();
+    let (delay, reason) = options.wait(&words, direct, "");
+    (delay.as_millis() as u64, reason.into())
+}
+
+// A separate in-memory learner lives in each chat. Only adjacent observations
+// from the same verified author train it; a clock gap or a coalesced poll is
+// not a measurement of typing speed. Retain no message bodies in the learner.
+type Members = BTreeMap<String, (Instant, VecDeque<u64>)>;
+#[derive(Clone, Default)]
+pub(crate) struct Intervals {
+    // Scheduler snapshots on idle polls share the history without copying
+    // up to 128 deques per room. Only a fresh observation mutates it.
+    people: Arc<Members>,
+    previous: Option<(String, Instant)>,
+}
+impl Intervals {
+    pub(crate) fn boundary(&mut self) {
+        self.previous = None;
+    }
+    pub(crate) fn sample(&mut self, sender: &str, at: Instant, one_row: bool) -> Option<Duration> {
+        let people = Arc::make_mut(&mut self.people);
+        people
+            .retain(|_, (seen, _)| at.saturating_duration_since(*seen) < Duration::from_secs(1800));
+        if people.len() >= 128 && !people.contains_key(sender) {
+            if let Some(name) = people
+                .iter()
+                .min_by_key(|(_, entry)| entry.0)
+                .map(|(k, _)| k.clone())
+            {
+                people.remove(&name);
+            }
+        }
+        let (last, samples) = people
+            .entry(sender.to_owned())
+            .or_insert_with(|| (at, VecDeque::new()));
+        *last = at;
+        if let Some((prev, time)) = self.previous.take() {
+            let gap = at.saturating_duration_since(time).as_millis() as u64;
+            if one_row && prev == sender && (200..=8000).contains(&gap) {
+                if samples.len() == 8 {
+                    samples.pop_front();
+                }
+                samples.push_back(gap);
+            }
+        }
+        if one_row {
+            self.previous = Some((sender.to_owned(), at));
+        }
+        if samples.len() < 2 {
+            return None;
+        }
+        let mut gaps = samples.iter().copied().collect::<Vec<_>>();
+        gaps.sort_unstable();
+        // Cover most observed pauses plus one poll. Ignore isolated outliers
+        // after the initial learning phase. Never lower the configured floor.
+        let upper = gaps[(3 * gaps.len() - 1) / 4];
+        Some(Duration::from_millis(upper + 400))
     }
 }
 
@@ -99,6 +241,8 @@ pub(crate) struct Batch {
     // None is a real boundary, not evidence that the next speaker owns it.
     evidence: Vec<Option<Proof>>,
     interrupted: bool,
+    wait: Duration,
+    reason: String,
 }
 
 pub(crate) struct Turn {
@@ -115,6 +259,8 @@ impl Batch {
             last: now,
             evidence: vec![],
             interrupted: false,
+            wait: Duration::ZERO,
+            reason: String::new(),
         }
     }
     pub(crate) fn priority(&self) -> bool {
@@ -125,7 +271,7 @@ impl Batch {
             return Duration::ZERO;
         }
         (self.first + self.options.maximum)
-            .min(self.last + self.options.quiet)
+            .min(self.last + self.wait)
             .saturating_duration_since(now)
     }
     pub(crate) fn observe(
@@ -167,7 +313,47 @@ impl Batch {
         let direct = priority
             || (!binding.is_empty() && crate::conversation::bound_mention(&hint.body, binding));
         self.push(Some(Proof::from_hint(hint, binding, direct)));
+        let parts = self
+            .evidence
+            .iter()
+            .flatten()
+            .map(|p| p.body.as_str())
+            .collect::<Vec<_>>();
+        let (wait, reason) = self.options.wait(&parts, self.priority(), binding);
+        self.reason = reason.into();
+        self.wait = wait;
+        if self.interrupted {
+            self.reason = "有人插话，优先处理已确认的 @".into();
+            self.wait = Duration::ZERO;
+        } else if self.evidence.len() >= self.options.count {
+            self.reason = "达到合并条数上限".into();
+            self.wait = Duration::ZERO;
+        }
         observed + 1
+    }
+    pub(crate) fn adapt(&mut self, history: &mut Intervals, sender: &str, single: bool) {
+        if !self.options.learn {
+            history.boundary();
+        } else if let Some(learned) = history.sample(sender, self.last, single) {
+            if !self.priority() && !self.wait.is_zero() && learned > self.wait {
+                self.wait = learned.min(self.wait + Duration::from_millis(2500));
+                self.reason = "根据这位成员近期的发言间隔延长等待".into();
+            }
+        }
+        let budget = self
+            .options
+            .maximum
+            .saturating_sub(self.last.saturating_duration_since(self.first));
+        if self.wait > budget {
+            self.wait = budget;
+            self.reason = "按本轮最长等待时间截断".into();
+        }
+    }
+    pub(crate) fn queue_item(&self, chat: &str, now: Instant) -> Value {
+        json!({"chat":chat,"parts":self.evidence.iter().flatten().count(),
+            "remaining_ms":self.remaining(now).as_millis() as u64,
+            "elapsed_ms":now.saturating_duration_since(self.first).as_millis() as u64,
+            "wait_ms":self.wait.as_millis() as u64,"reason":self.reason})
     }
     fn push(&mut self, item: Option<Proof>) {
         if let Some(prev) = self.evidence.last().and_then(Option::as_ref) {
@@ -277,6 +463,8 @@ impl Batch {
             newest["merge_wait_ms"] =
                 json!(now.saturating_duration_since(self.first).as_millis() as u64);
             newest["recent_per_minute"] = json!(rate);
+            newest["merge_reason"] = json!(self.reason);
+            newest["merge_target_ms"] = json!(self.wait.as_millis() as u64);
             let mut transcript = rows[..offset + start].to_vec();
             transcript.push(newest.clone());
             turns.push(Turn {
@@ -379,7 +567,7 @@ mod tests {
             self_name: "小风".into(),
             mode: "auto".into(),
             strategy: "persona".into(),
-            policy: json!({"merge_enabled":true,"merge_wait_ms":500,"merge_max_wait_ms":900,"merge_max_messages":4}),
+            policy: json!({"merge_enabled":true,"adaptive_merge":false,"merge_wait_ms":500,"merge_max_wait_ms":900,"merge_max_messages":4}),
             ..Default::default()
         }
     }
@@ -477,5 +665,129 @@ mod tests {
             align(&c,"G",&rows,&mut unknown,&r).unwrap();
             assert!(unknown[0].is_none());
         }
+    }
+
+    #[test]
+    fn simulation_and_runtime_respect_adaptive_modes_and_caps() {
+        let policy = json!({});
+        let ms = |policy: &Value, parts: &[&str], direct| {
+            estimate(
+                policy,
+                &parts.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                direct,
+            )
+            .0
+        };
+        assert_eq!(ms(&policy, &["我想制作一份轮转任务表"], false), 5000);
+        assert_eq!(ms(&policy, &["我们一共有四组"], false), 5000);
+        assert_eq!(ms(&policy, &["每组两名"], false), 5000);
+        assert_eq!(ms(&policy, &["刚到"], false), 1800);
+        assert_eq!(ms(&policy, &["@林苇\u{2005}"], true), 4000);
+        assert_eq!(ms(&policy, &["＠林苇\u{2005}", "最近怎么样"], true), 800);
+        assert_eq!(ms(&policy, &["@林苇 帮我做份表格"], true), 800);
+        assert_eq!(ms(&json!({"merge_enabled":false}), &["刚到"], false), 0);
+        assert_eq!(
+            ms(
+                &json!({"merge_max_messages":2}),
+                &["我想制作一份轮转任务表", "还有个条件"],
+                false
+            ),
+            0
+        );
+        assert_eq!(
+            ms(
+                &json!({"merge_max_wait_ms":2500}),
+                &["我们一共有四组"],
+                false
+            ),
+            2500
+        );
+        assert_eq!(
+            ms(
+                &json!({"adaptive_merge":false,"merge_wait_ms":600}),
+                &["@林苇"],
+                true
+            ),
+            600
+        );
+        assert_eq!(
+            ms(&json!({"merge_direct_ms":300}), &["@林苇 好久不见"], true),
+            300
+        );
+    }
+
+    #[test]
+    fn interval_samples_are_bounded_ephemeral_and_scoped_to_an_adjacent_speaker() {
+        let mut left = Intervals::default();
+        let mut right = Intervals::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert!(left.sample("甲", at(0), true).is_none());
+        assert!(left.sample("甲", at(3000), true).is_none());
+        assert!(left.sample("甲", at(6000), false).is_none());
+        assert!(left.sample("甲", at(7000), true).is_none());
+        assert!(left.sample("乙", at(8000), true).is_none());
+        assert!(left.sample("甲", at(9000), true).is_none());
+        assert!(right.sample("甲", at(10000), true).is_none());
+        assert_eq!(
+            left.sample("甲", at(13000), true),
+            Some(Duration::from_millis(4400))
+        );
+        assert!(left.sample("乙", at(15000), true).is_none());
+        assert!(right.sample("甲", at(17000), true).is_none());
+        left.boundary();
+        for i in 0..9 {
+            left.sample("甲", at(18000 + i * 2000), true);
+        }
+        assert_eq!(left.people["甲"].1.len(), 8);
+        assert_eq!(
+            left.sample("甲", at(41000), true),
+            Some(Duration::from_millis(2400))
+        );
+        assert!(left.sample("甲", at(1900000), true).is_none());
+        assert_eq!(left.people.len(), 1);
+    }
+
+    #[test]
+    fn learned_quiet_time_never_delays_direct_mentions_or_crosses_deadline() {
+        let mut intervals = Intervals::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for t in [0, 4000, 8000] {
+            intervals.sample("甲", at(t), true);
+        }
+        let mut r = rule();
+        r.policy = json!({"merge_max_wait_ms":6000});
+        let mut b = Batch::new(&r, at(12000));
+        feed(&mut b, &r, &[msg("甲", "早")], 1, at(12000));
+        b.adapt(&mut intervals, "甲", true);
+        // The learned 4400ms is capped at configured quiet + 2500ms.
+        assert_eq!(b.queue_item("本群", at(12000))["wait_ms"], 4300);
+        assert_eq!(b.queue_item("本群", at(13000))["remaining_ms"], 3300);
+        feed(
+            &mut b,
+            &r,
+            &[msg("甲", "早"), msg("甲", "刚才没看见")],
+            1,
+            at(16000),
+        );
+        b.adapt(&mut intervals, "甲", true);
+        assert_eq!(b.queue_item("本群", at(16000))["wait_ms"], 2000);
+        assert!(b.remaining(at(18000)).is_zero());
+        for (body, expected) in [("@小风\u{2005}", 4000), ("@小风\u{2005}下午好", 800)] {
+            let mut b = Batch::new(&r, at(20000));
+            feed(&mut b, &r, &[msg("甲", body)], 1, at(20000));
+            b.adapt(&mut intervals, "甲", true);
+            assert_eq!(b.queue_item("本群", at(20000))["wait_ms"], expected);
+        }
+        r.policy["learn_intervals"] = json!(false);
+        let mut b = Batch::new(&r, at(24000));
+        feed(&mut b, &r, &[msg("甲", "刚才没看见")], 1, at(24000));
+        b.adapt(&mut intervals, "甲", true);
+        assert_eq!(b.queue_item("本群", at(24000))["wait_ms"], 1800);
+        assert!(!b
+            .queue_item("本群", at(24000))
+            .to_string()
+            .contains("没看见"));
     }
 }

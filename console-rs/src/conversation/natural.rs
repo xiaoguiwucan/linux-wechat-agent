@@ -59,7 +59,8 @@ fn task(message: &str) -> bool {
 }
 fn max_chars(cfg: &Value, input: &Value, d: &Value) -> (bool, usize) {
     let current = text(input, "text");
-    let detailed = d["help_request"] == true
+    let detailed = !text(d, "task_goal").is_empty()
+        || d["help_request"] == true
         || task(current)
         || (d["topic"] == "same"
             && !language::social_question(current)
@@ -74,10 +75,13 @@ fn max_chars(cfg: &Value, input: &Value, d: &Value) -> (bool, usize) {
             number(cfg, "technical_max_chars", 180).clamp(30, 1000) as usize,
         )
     } else {
-        (
-            false,
-            number(cfg, "casual_max_chars", 36).clamp(8, 200) as usize,
-        )
+        let limit = number(cfg, "casual_max_chars", 36).clamp(8, 200);
+        let limit = if short_salutation(cfg, input, d) {
+            limit.min(number(cfg, "greeting_max_chars", 16).clamp(4, 60))
+        } else {
+            limit
+        };
+        (false, limit as usize)
     }
 }
 
@@ -95,7 +99,14 @@ pub(super) fn instruction(cfg: &Value, input: &Value, d: &Value) -> String {
         line.push_str("像平等的群友接话，省略客服式开场、自我介绍、敬语套话和邀约式结尾。不要反复叫名字或用固定的招呼。");
     }
     if small_talk(cfg, input, d) {
-        line.push_str("对方在随口寒暄。只回一个轻松的短句，像‘这会儿倒挺闲的’这样的语气。说完近况就停，别补充日常职责或解释自己平时如何回复。按当下语境变化措辞，不照抄示例。");
+        line.push_str("对方在随口寒暄，只说当下有没有空，简短自然。省略对方言、拟人动作、工作职责、等人聊天的表演性描写。");
+    } else if short_salutation(cfg, input, d) {
+        line.push_str("对方只是在打招呼，简短应声就好，避免刻意热情。");
+    } else if detailed {
+        line.push_str("像熟悉这件事的同事，给出能立刻用的做法。涉及数字、分组和轮换时先核算，保持人数和次数准确，不重复罗列已知条件。");
+    }
+    if enabled(cfg, "style_memory", true) {
+        line.push_str(&style_notes(cfg, input));
     }
     if d["session_state"] == "pending" {
         line.push_str("把前一条未答的问题和当前补充一起回应，不假设自己已经回答过。");
@@ -106,6 +117,172 @@ pub(super) fn instruction(cfg: &Value, input: &Value, d: &Value) -> String {
         );
     }
     line
+}
+
+// A stalled provider must not occupy the whole desktop polling loop for
+// an explicit ping. Only answer a bare call or a conventional greeting.
+// No local answer to a substantive question, forwarded text or group call.
+pub(super) fn quick_greeting(cfg: &Value, input: &Value, d: &Value) -> Option<String> {
+    if d["lane"] != "direct"
+        || d["self_mention"] != true
+        || d["decision"] != "reply"
+        || !enabled(cfg, "natural_voice", true)
+        || !short_salutation(cfg, input, d)
+        || number(cfg, "greeting_timeout_ms", 3500) == 0
+    {
+        return None;
+    }
+    let body = language::addressed_text(cfg, input);
+    let key = body.trim_end_matches(['！', '!', '?', '？', '。', '~', '～', '呀', '啊', '呢']);
+    let text = if matches!(
+        key,
+        "在干嘛"
+            | "忙啥"
+            | "在忙啥"
+            | "在忙什么"
+            | "你在干嘛"
+            | "你忙啥"
+            | "你在忙什么"
+            | "干嘛"
+            | "你在做什么"
+    ) {
+        "没忙啥"
+    } else if language::greeting(&body) || body == "[群友刚点名叫你]" {
+        "在呢"
+    } else {
+        return None;
+    };
+    Some(fit(text, cfg, input, d))
+}
+
+fn short_salutation(cfg: &Value, input: &Value, d: &Value) -> bool {
+    if !text(d, "task_goal").is_empty() || d["help_request"] == true {
+        return false;
+    }
+    let line = language::addressed_text(cfg, input);
+    matches!(
+        line.as_str(),
+        "[群友刚点名叫你]" | "在干嘛呢" | "在干嘛呢？" | "忙啥呢" | "干嘛呢"
+    ) || language::greeting(&line)
+        || language::social_question(&line)
+}
+
+// Only confirmed outgoing messages from this group contribute to style.
+// Never send a quote, sender, or fragment from an unrelated turn to the model.
+fn replies<'a>(cfg: &Value, input: &'a Value) -> impl Iterator<Item = &'a str> {
+    let count = number(cfg, "style_history_count", 6).clamp(1, 12) as usize;
+    recent(input)
+        .iter()
+        .rev()
+        .filter(|r| {
+            r["is_self_message"] == true
+                && r["age_seconds"].as_u64().is_some_and(|age| age <= 86400)
+                && (text(r, "chat").is_empty() || r["chat"] == input["chat"])
+                && !matches!(text(r, "decision"), "failed" | "draft" | "uncertain")
+        })
+        .map(|r| text(r, "text").trim())
+        .filter(|s| !s.is_empty())
+        .take(count)
+}
+
+fn style_notes(cfg: &Value, input: &Value) -> String {
+    let history: Vec<_> = replies(cfg, input).collect();
+    if history.is_empty() {
+        return String::new();
+    }
+    let mut line = String::from("沿用本群口吻。");
+    if history.iter().filter(|s| s.chars().count() < 24).count() * 2 > history.len() {
+        line.push_str("最近多用短句，继续简洁，有具体条件时仍需把方法说清。");
+    }
+    if !enabled(cfg, "avoid_repeat", true) {
+        return line;
+    }
+    let mut openings = vec![];
+    for prefix in [
+        "在呢",
+        "在的",
+        "在啊",
+        "在呀",
+        "可以",
+        "没问题",
+        "好的",
+        "当然",
+        "其实",
+        "直接",
+        "先把",
+        "哈哈",
+        "这会儿",
+        "没忙",
+        "刚好",
+        "建议",
+        "这个",
+    ] {
+        if history.iter().any(|s| s.starts_with(prefix)) {
+            openings.push(prefix);
+        }
+    }
+    if !openings.is_empty() {
+        line.push_str(&format!(
+            "最近用过这些开头「{}」，这次尽量直接换种表达。",
+            openings.join("、")
+        ));
+    }
+    if history.iter().take(2).any(|s| s.ends_with(['?', '？'])) {
+        line.push_str("刚反问过，有足够信息就直接回答。");
+    }
+    if history
+        .iter()
+        .take(2)
+        .any(|s| s.ends_with(['呀', '啊', '嘛', '呢', '啦', '哈', '～', '~']))
+    {
+        line.push_str("上次句尾带语气词，这次收短。");
+    }
+    line
+}
+
+fn refine_greeting(mut body: String, cfg: &Value, input: &Value) -> String {
+    let waiting = enabled(cfg, "avoid_service_tone", true)
+        && contains(
+            &body,
+            &[
+                "等你来",
+                "等着你",
+                "正等你",
+                "候着",
+                "随时待命",
+                "有问必答",
+                "等人来",
+                "在这儿等",
+                "等你发",
+                "等你问",
+                "等你说",
+                "随时为你",
+                "随时为您",
+            ],
+        );
+    let normalize = |s: &str| {
+        s.trim_matches(|c: char| c.is_whitespace() || "。？?，,~～！!".contains(c))
+            .to_lowercase()
+    };
+    let repeated = enabled(cfg, "style_memory", true) && enabled(cfg, "avoid_repeat", true);
+    let used = |candidate: &str| {
+        repeated && replies(cfg, input).any(|s| normalize(s) == normalize(candidate))
+    };
+    if waiting || used(&body) {
+        let line = language::addressed_text(cfg, input);
+        let pool: &[&str] = if contains(&line, &["干嘛", "忙", "干啥", "做什么", "干什么", "有空"])
+        {
+            &["没忙啥", "这会儿有空", "不忙", "刚好有空", "在呢"]
+        } else if language::greeting(&line) || line == "[群友刚点名叫你]" {
+            &["在呢", "嗯，在", "在啊", "我在", "在的"]
+        } else {
+            return body;
+        };
+        if let Some(next) = pool.iter().find(|s| !used(s)) {
+            body = next.to_string();
+        }
+    }
+    body
 }
 
 fn small_talk(cfg: &Value, input: &Value, d: &Value) -> bool {
@@ -175,6 +352,11 @@ pub(super) fn fit(body: &str, cfg: &Value, input: &Value, d: &Value) -> String {
     } else {
         body.to_owned()
     };
+    let body = if short_salutation(cfg, input, d) {
+        refine_greeting(body, cfg, input)
+    } else {
+        body
+    };
     let (_, limit) = max_chars(cfg, input, d);
     if body.chars().count() <= limit {
         return body;
@@ -202,4 +384,62 @@ pub(super) fn fit(body: &str, cfg: &Value, input: &Value, d: &Value) -> String {
         "{}…",
         cut.trim_end_matches(['\u{200d}', ' ', '，', ',', '：', ':', '。'])
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn fast_ping_is_bounded_direct_and_opt_in_per_group() {
+        let cfg = json!({"greeting_timeout_ms":1200,"greeting_max_chars":6});
+        let mut input = json!({"text":"@青禾 在干嘛呢？","self_mention":"青禾","chat":"示例"});
+        let d = json!({"self_mention":true,"lane":"direct","decision":"reply"});
+        let reply = quick_greeting(&cfg, &input, &d).unwrap();
+        assert!(reply.chars().count() <= 6);
+        assert!(quick_greeting(&json!({"greeting_timeout_ms":0}), &input, &d).is_none());
+        assert!(quick_greeting(&json!({"natural_voice":false}), &input, &d).is_none());
+        assert!(
+            quick_greeting(&cfg, &input, &json!({"lane":"passive","decision":"reply"})).is_none()
+        );
+        assert!(quick_greeting(
+            &cfg,
+            &input,
+            &json!({"lane":"direct","self_mention":true,"decision":"silent"})
+        )
+        .is_none());
+        for body in [
+            "@青禾 你好，怎么修改表格？",
+            "@青禾 在吗 帮我做套预算",
+            "@青禾 你吃了吗？",
+        ] {
+            input["text"] = json!(body);
+            assert!(quick_greeting(&cfg, &input, &d).is_none());
+        }
+    }
+    #[test]
+    fn outgoing_style_is_group_scoped_and_excludes_other_content() {
+        let input = json!({"chat":"甲","text":"在忙什么呢","recent":[
+            {"chat":"乙","is_self_message":true,"text":"可以，机密","age_seconds":4},
+            {"chat":"甲","is_self_message":false,"text":"当然啊","age_seconds":3},
+            {"chat":"甲","is_self_message":true,"text":"建议核实","age_seconds":2},
+            {"chat":"甲","is_self_message":true,"text":"刚好有空","age_seconds":1}]});
+        let cfg = json!({"style_history_count":1});
+        let note = style_notes(&cfg, &input);
+        assert!(note.contains("刚好"));
+        for s in ["当然", "可以", "建议", "机密", "有空"] {
+            assert!(!note.contains(s));
+        }
+        let d = json!({});
+        assert_ne!(fit("刚好有空", &cfg, &input, &d), "刚好有空");
+        assert_eq!(
+            fit("刚好有空", &json!({"style_memory":false}), &input, &d),
+            "刚好有空"
+        );
+        assert_eq!(
+            fit("刚好有空", &json!({"avoid_repeat":false}), &input, &d),
+            "刚好有空"
+        );
+        assert!(!fit("随时待命，等你来聊天", &cfg, &input, &d).contains("待命"));
+    }
 }

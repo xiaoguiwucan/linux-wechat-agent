@@ -99,7 +99,6 @@ fn recipient_bearing_supplements_wait_for_a_real_answer_before_switching_lanes()
         ("pending_seconds", 0),
         ("pending_seconds", 10),
         ("followup_seconds", 0),
-        ("session_seconds", 10),
     ] {
         let mut c = settings.clone();
         c[field] = json!(n);
@@ -107,6 +106,10 @@ fn recipient_bearing_supplements_wait_for_a_real_answer_before_switching_lanes()
         assert_ne!(d["session_state"], "pending");
         assert!(!d["help_request"].as_bool().unwrap());
     }
+    let mut c = settings;
+    c["session_seconds"] = json!(10);
+    c["followup_seconds"] = json!(5);
+    assert_eq!(local(&c, &input)["session_state"], "pending");
 }
 #[test]
 fn context_discontinuity_blocks_implicit_but_never_explicit_addressing() {
@@ -312,6 +315,7 @@ fn explicit_mentions_and_burst_parts_cannot_become_other_people() {
 #[test]
 fn remove_service_asides_only_when_asked_about_wellbeing() {
     let mut config = cfg();
+    config["greeting_max_chars"] = json!(36);
     let greeting = incoming("丙", "你最近怎么样呀", &[]);
     let task = incoming("丙", "你的工作是什么", &[]);
     let fit = |c: &Value, input: &Value, s| {

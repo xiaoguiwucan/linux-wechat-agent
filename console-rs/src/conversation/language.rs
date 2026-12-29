@@ -464,7 +464,8 @@ fn subjects(msg: &str) -> HashSet<String> {
                 "没有", "不是", "还有", "请问", "大家", "知道", "我们", "你们", "帮我", "一下",
                 "问题", "有没", "多少", "的呢", "在吗", "么样", "有人", "觉得", "能做", "一个",
                 "还是", "然后", "就是", "是不", "为什", "么做", "你知", "能否", "你能", "能帮",
-                "下这", "想问", "问下", "再问", "那你", "以用", "么用", "想知", "道吗",
+                "下这", "想问", "问下", "再问", "那你", "以用", "么用", "想知", "道吗", "我想",
+                "想做", "想要", "需要", "做个", "做一", "一张", "一份", "自动",
             ]
             .contains(&token.as_str())
             {
@@ -566,6 +567,39 @@ pub(super) fn relation(body: &str, previous: &str, answer: &str, check_topic: bo
     let overlap = shares_topic(body, &format!("{previous} {answer}"));
     if overlap {
         return Relation::Same;
+    }
+    // Time adverbs anchor a reference only when pointing back to an actual
+    // turn. "刚才天气挺好" is a separate observation, not a request to go on.
+    if let Some(rest) = body
+        .strip_prefix("刚才")
+        .or_else(|| body.strip_prefix("刚刚"))
+    {
+        if ![
+            "你说",
+            "你提",
+            "你讲",
+            "的",
+            "那个",
+            "那条",
+            "那句",
+            "提到",
+            "说的",
+            "聊的",
+            "讲的",
+            "没听",
+            "没看",
+            "我说",
+            "我们说",
+        ]
+        .iter()
+        .any(|p| rest.starts_with(p))
+        {
+            return if query {
+                Relation::New
+            } else {
+                Relation::Unclear
+            };
+        }
     }
     // Generic prefixes are not topic evidence. Keep short elliptical
     // continuations, but send a new, self-contained question through the

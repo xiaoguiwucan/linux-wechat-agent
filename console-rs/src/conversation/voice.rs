@@ -263,7 +263,7 @@ pub(super) fn writer_input(cfg: &Value, input: &Value, d: &Value, seed: &[u8; 16
         上文按时间由远到近排列，same 为本次发言者，assistant 为你的已发送回复，other 是其他成员。\
         weak 仅供理解代词，explicit 只用于对方明确回顾的话题。长期记忆仅在问题相关且有直接依据时引用。\
         \n助手人格\n{}\n本群要求\n{}\n说话风格\n{}\n本次语气\n{}。\
-        \n微信消息用自然的纯文本。不要 Markdown 表格、代码围栏、加粗标记或小标题。{}{}\
+        \ntask 是本次对话已明确的目标和条件，只作参考。回答时合并这些条件，采用最新更正。对方追加一项时直接说怎么改，不把上一轮重讲一遍。\n微信消息用自然的纯文本。不要 Markdown 表格、代码围栏、加粗标记或小标题。{}{}\
         \n安全约束\n{}",
         clip(text(cfg,"agent_name"),64),clip(text(cfg,"personality"),2000),
         clip(text(cfg,"instruction"),1200),context(&cfg["style_prompt"]),personality(cfg,sender,seed),
@@ -277,10 +277,24 @@ pub(super) fn writer_input(cfg: &Value, input: &Value, d: &Value, seed: &[u8; 16
     } else {
         context(&cfg["memory_context"])
     };
-    let payload = json!({
+    let mut payload = json!({
         "recent":conversation(cfg,input,d),"memory":memory,
         "current":body,"direct":d["self_mention"]==true,"topic":d["topic"],"addressee":d["addressee"]
     });
+    // Task state is scoped by the conversation classifier. It is data, kept
+    // separate from instructions and from the independent style summary.
+    if cfg["task_enabled"] != false && !text(d, "task_goal").is_empty() {
+        let conditions: Vec<_> = d["task_constraints"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .take(10)
+            .map(|s| clip(&scrub(s), 140))
+            .collect();
+        payload["task"] = json!({"topic":clip(&scrub(text(d,"task_topic")),80),
+            "goal":clip(&scrub(text(d,"task_goal")),180),"constraints":conditions});
+    }
     json!({"system":system,"prompt":payload.to_string()})
 }
 

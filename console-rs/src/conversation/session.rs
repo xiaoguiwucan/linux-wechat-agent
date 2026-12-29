@@ -5,7 +5,7 @@
 use super::{
     enabled,
     language::{self, Call, Relation},
-    number, recent, stage, text,
+    number, recent, stage, task, text,
 };
 use serde_json::{json, Value};
 #[cfg(test)]
@@ -25,6 +25,8 @@ pub(super) struct Session<'a> {
     pub link: Link,
     question: &'a str,
     answer: &'a str,
+    pub task: Option<task::Task>,
+    pub transition: bool,
 }
 
 impl<'a> Session<'a> {
@@ -33,9 +35,11 @@ impl<'a> Session<'a> {
             link,
             question: "",
             answer: "",
+            task: None,
+            transition: false,
         }
     }
-    pub fn from_input(cfg: &Value, input: &'a Value) -> Self {
+    pub fn from_input(cfg: &Value, input: &'a Value, current: &task::Input) -> Self {
         let sender = text(input, "sender").trim();
         let rows = recent(input);
         if input["interrupted"] == true {
@@ -46,19 +50,14 @@ impl<'a> Session<'a> {
             return Self::inactive(Link::Idle);
         }
         let sessions = enabled(cfg, "session_enabled", true);
-        let social = number(cfg, "session_seconds", 150);
-        let window = if sessions
-            && enabled(cfg, "cross_topic", true)
-            && language::social_question(text(input, "text").trim())
-        {
-            social
-        } else {
-            followup
-        };
-        let pending = number(cfg, "pending_seconds", 90).min(social).min(followup);
+        let social = number(cfg, "session_seconds", 180);
+        let pending = number(cfg, "pending_seconds", 300);
+        let body = text(input, "text").trim();
+        let cross_topic = sessions && enabled(cfg, "cross_topic", true);
         let binding = text(input, "self_mention");
         let mut younger = 0;
         let mut answer = "";
+        let mut answer_age = None;
         let mut supplements = 0;
         for (index, r) in rows.iter().rev().enumerate() {
             let Some(age) = r["age_seconds"].as_u64() else {
@@ -76,7 +75,7 @@ impl<'a> Session<'a> {
             // A confirmed answer starts the follow-up clock. The time spent
             // generating it must not shorten the user's window. The original
             // question still has to be ordered and inside the hard reset.
-            if (answer.is_empty() && age > window) || stage(cfg, Some(age)) == "reset" {
+            if stage(cfg, Some(age)) == "reset" {
                 return Self::inactive(Link::Expired);
             }
             younger = age;
@@ -85,6 +84,7 @@ impl<'a> Session<'a> {
                     return Self::inactive(Link::Interrupted);
                 }
                 answer = msg;
+                answer_age = Some(age);
                 continue;
             }
             // Older scored replies sometimes retained the state of the
@@ -117,23 +117,14 @@ impl<'a> Session<'a> {
             {
                 return Self::inactive(Link::Closed);
             }
-            if !answer.is_empty() {
-                return Self {
-                    link: Link::Answered,
-                    question: msg,
-                    answer,
-                };
-            }
             // An inferred, unanswered exchange has weaker evidence. Never
             // promote it to a direct mention or transfer a group's request
             // into the less restrictive passive lane.
-            if !sessions || pending == 0 {
+            let link = if !answer.is_empty() {
+                Link::Answered
+            } else if !sessions {
                 return Self::inactive(Link::Idle);
-            }
-            if age > pending {
-                return Self::inactive(Link::Expired);
-            }
-            let link = if matches!(call, Call::Direct | Call::AliasAt | Call::Alias)
+            } else if matches!(call, Call::Direct | Call::AliasAt | Call::Alias)
                 || (matches!(text(r, "lane"), "direct" | "passive")
                     && r["addressee"] == "assistant")
             {
@@ -150,10 +141,52 @@ impl<'a> Session<'a> {
             } else {
                 return Self::inactive(Link::Idle);
             };
+            // Determine the anchor *before* choosing a clock. A plain silent
+            // remark never becomes an expired question. Timers run from the
+            // last confirmed reply, or from the incoming anchor if unanswered.
+            let since = answer_age.unwrap_or(age);
+            let prior = if task::available(cfg) {
+                task::Task::restore(cfg, r, binding, call)
+            } else {
+                None
+            };
+            let same_task = prior.as_ref().is_some_and(|task| {
+                !current.public
+                    && !language::social_question(body)
+                    && !language::greeting(body)
+                    && (task.related(body, current)
+                        || (current.goal.is_none()
+                            && !current.implicit
+                            && language::relation(body, msg, answer, true) == Relation::Same))
+            });
+            let transition = cross_topic
+                && link == Link::Answered
+                && since <= social
+                && !current.public
+                && (current.goal.is_some() || current.implicit);
+            let window = if same_task {
+                number(cfg, "task_seconds", 600)
+            } else if link != Link::Answered {
+                pending
+            } else if cross_topic
+                && (language::social_question(body) || current.goal.is_some() || current.implicit)
+            {
+                social
+            } else {
+                followup
+            };
+            if window == 0 {
+                return Self::inactive(Link::Idle);
+            }
+            if since > window {
+                return Self::inactive(Link::Expired);
+            }
             return Self {
                 link,
                 question: msg,
-                answer: "",
+                answer,
+                task: prior.filter(|_| same_task),
+                transition,
             };
         }
         Self::inactive(Link::Idle)
@@ -176,6 +209,9 @@ impl<'a> Session<'a> {
             && language::shares_topic(body, &format!("{} {}", self.question, self.answer))
     }
     pub fn relation(&self, cfg: &Value, body: &str) -> Relation {
+        if self.task.is_some() {
+            return Relation::Same;
+        }
         if self.question.is_empty() || language::public(body) || language::greeting(body) {
             return Relation::New;
         }

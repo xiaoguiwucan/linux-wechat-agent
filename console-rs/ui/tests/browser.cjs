@@ -35,6 +35,21 @@ async function browserTest() {
     })
     let decisionReads = 0
     let latestDelivery = 'draft'
+    const mergeFeed = { items: [], versions: {} }
+    const queueItem = {
+      chat: other,
+      parts: 3,
+      elapsed_ms: 1700,
+      remaining_ms: 3300,
+      wait_ms: 5000,
+      reason: '任务条件仍在补充，等待说完',
+    }
+    const foreign = { ...queueItem, chat: primary, reason: '外群排队' }
+    const fixtureTask = {
+      task_topic: '月度汇总表',
+      task_goal: '用宏把多张表合并成一份月报',
+      task_constraints: ['保留各表表头', '按日期排列', '只汇总本月数据'],
+    }
     const sends = [],
       generations = [],
       rules = [],
@@ -274,6 +289,7 @@ async function browserTest() {
       }
 
       if (key === 'GET /v1/live') return json(snapshot())
+      if (key === 'GET /v1/merge-queue') return json(mergeFeed)
       if (key === 'GET /v1/overview') return json(overview)
       if (key === 'GET /v1/rules')
         return json({
@@ -315,7 +331,15 @@ async function browserTest() {
               lane: 'passive',
               session_state: 'engaged',
               session_reason: '同一人继续追问，沿用上一轮话题。',
-              session_expires_at: '2026-06-15T02:13:02Z',
+              session_expires_at: '2026-06-15T02:20:32Z',
+              session_ttl: 600,
+              ...fixtureTask,
+              source: 'semantic',
+              semantic_candidate: true,
+              semantic_reason: '同一成员又补充了需求，核对是否仍在向助手提问。',
+              confidence: 0.94,
+              merge_target_ms: 1800,
+              merge_reason: '普通消息，短暂等待',
               sender: '小夏',
               message: '还有第二张表',
               parts: ['那能用宏吗？', '还有第二张表'],
@@ -337,6 +361,7 @@ async function browserTest() {
               session_reason: '刚有人向全群求助，等待补充。',
               sender: '小宁',
               message: '有人会处理表格吗？',
+              session_expires_at: '2026-06-15T02:11:22Z',
               help_request: true,
               cooldown_kind: 'busy',
               cooldown_remaining: 27,
@@ -353,6 +378,7 @@ async function browserTest() {
               session_state: 'started',
               cooldown_kind: 'direct',
               delivery: 'confirmed',
+              greeting_fallback: true,
               reason: '明确提及当前账号。',
             },
             {
@@ -388,13 +414,13 @@ async function browserTest() {
           score: 42,
           threshold: input.policy.threshold,
           mode_label: '活跃',
-          source: 'semantic',
-          confidence: 0.91,
+          source: input.semantic ? 'semantic' : 'followup',
+          confidence: input.semantic ? 0.91 : 0,
           lane: 'passive',
           topic: 'same',
           addressee: 'assistant',
           context_stage: 'recent',
-          context_age: 42,
+          context_age: input.recent?.[0]?.age_seconds ?? 42,
           followup: true,
           ...(input.preview
             ? { preview_reply: '可以，用宏时先把表格另存一份。', send_delay_seconds: 1.8 }
@@ -407,6 +433,28 @@ async function browserTest() {
                 session_reason: '同一成员在会话内补充要求。',
                 cooldown_kind: 'passive',
                 cooldown_seconds: 0,
+              }
+            : {}),
+          ...(input.recent?.[0]?.text === '帮我做一张活动分组表'
+            ? {
+                task_goal: '帮我做一张活动分组表',
+                task_topic: '活动分组表',
+                task_constraints: input.parts || [],
+                session_ttl: 600,
+                merge_wait_ms: 5000,
+                merge_target_ms: 5000,
+                merge_reason: '补充条件，等待说完',
+                semantic_reason: input.parts ? '' : '核对对话意图',
+                semantic_candidate: !input.parts,
+              }
+            : {}),
+          ...(input.parts?.[0]?.startsWith('@')
+            ? {
+                lane: 'direct',
+                cooldown_kind: 'direct',
+                merge_wait_ms: 800,
+                merge_target_ms: 800,
+                merge_reason: '明确 @ 本人且已有正文，快速回应',
               }
             : {}),
           reason: '接续同一位群成员的追问',
@@ -861,7 +909,7 @@ async function browserTest() {
     await field('语义判断上限').fill('65')
     await field('最低语义置信度（%）').fill('86')
     await field('连续对话').check()
-    assert.equal(await field('连续对话时长（秒）').inputValue(), '120')
+    assert.equal(await field('连续对话时长（秒）').inputValue(), '180')
     await field('连续对话时长（秒）').fill('3601')
     assert.ok(await save.isDisabled())
     await field('连续对话时长（秒）').fill('180')
@@ -930,6 +978,7 @@ async function browserTest() {
     await details.getByText('180 秒').waitFor({ state: 'hidden' })
     assert.deepEqual(rules[9].rule.policy, { ...personal, followup_seconds: 0, semantic: false })
     await field('连续对话').check()
+    await field('连续对话时长（秒）').fill('120')
     await field('对话对象判断').selectOption('true')
     await field('话题关联判断').selectOption('false')
     await page.getByText('上下文与时间衰减', { exact: true }).click()
@@ -1059,6 +1108,8 @@ async function browserTest() {
     }
     assert.deepEqual(rules[10].rule.policy, advancedPolicy)
     assert.deepEqual(simulations[1].policy, advancedPolicy)
+    await page.clock.setFixedTime(new Date('2026-06-15T02:11:02Z'))
+    mergeFeed.items = [foreign]
     await page.reload()
     await details.getByText('熟悉大家的记录员').waitFor()
     assert.equal(await field('话题关联判断').inputValue(), 'false')
@@ -1074,16 +1125,25 @@ async function browserTest() {
     await pathView.getByText('等了 1.8 秒').waitFor()
     assert.doesNotMatch(await panel.innerText(), /还有第二张表|外群记录/)
     assert.match(await panel.innerText(), /10:10:32/)
+    assert.doesNotMatch(await panel.innerText(), /外群排队|保留各表表头|月度汇总表/)
+    assert.equal(await field('连续对话时长（秒）').inputValue(), '120')
+    await pathView.getByText('任务剩余 9 分 30 秒').waitFor()
+    assert.equal(await pathView.getByRole('meter', { name: '语义置信度' }).getAttribute('value'), '94')
+    await pathView.getByText('普通消息，短暂等待 · 目标 1.8 秒').waitFor()
     await panel.getByText('查看原话 · 2 条').click()
     await panel.getByText('还有第二张表').waitFor()
     const rounds = panel.locator('.as-timeline button[aria-pressed]')
     assert.equal(await rounds.count(), 5)
     await rounds.nth(1).click()
     await pathView.getByText('判定时还需等待 27 秒').waitFor()
+    await pathView.getByText(/当轮时限至/).waitFor()
+    assert.equal(await pathView.getByRole('timer').count(), 0)
     assert.match(await pathView.innerText(), /群聊繁忙/)
     assert.doesNotMatch(await panel.innerText(), /还有第二张表/)
     await rounds.nth(2).click()
     await pathView.getByText('免冷却').waitFor()
+    await pathView.getByText(/明确 @ 本人优先/).waitFor()
+    await pathView.getByText('模型未及时回复，已用简短招呼').waitFor()
     await pathView.getByText('已确认发送').waitFor()
     await rounds.nth(3).click()
     await pathView.getByText('需核对微信').waitFor()
@@ -1091,17 +1151,36 @@ async function browserTest() {
     await pathView.getByText('未记录投递').waitFor()
     await button('回到最新').click()
     await pathView.getByText('已生成草稿').waitFor()
+    await panel.getByText('本轮任务').click()
+    await panel.getByText('保留各表表头').waitFor()
+    await panel.getByText(fixtureTask.task_goal).waitFor()
+    const idleReads = decisionReads
+    mergeFeed.items = [foreign, queueItem]
+    await refresh()
+    const queue = panel.getByRole('group', { name: '本群正在合并' })
+    await queue.getByText('正在合并 3 条').waitFor()
+    await queue.getByText('还等 3.3 秒').waitFor()
+    assert.doesNotMatch(await panel.innerText(), /外群排队/)
     const viewportBeforeRhythm = page.viewportSize()
     for (const [width, name] of [
       [1456, 'session-desktop'],
       [390, 'session-phone'],
     ]) {
-      await page.setViewportSize({ width, height: 960 })
+      await page.setViewportSize({ width, height: 1320 })
       await capture(name, panel)
     }
+    await page.clock.setFixedTime(new Date('2026-06-15T02:21:00Z'))
+    await pathView.getByText('任务已过期').waitFor()
+    await queue.getByText('等待核对').waitFor()
+    mergeFeed.items = [foreign]
+    await refresh()
+    await queue.waitFor({ state: 'hidden' })
+    assert.equal(idleReads, decisionReads)
+    await page.clock.setFixedTime(new Date())
     // Idle monitor polls don't fetch a second copy of all 60 decisions.
     const changeDelivery = async (delivery) => {
       latestDelivery = delivery
+      mergeFeed.versions[other] = '2026-06-15T02:10:32Z|' + delivery + '|reply'
       overview.monitor.last_decision = {
         ...overview.monitor.last_decision,
         chat: other,
@@ -1110,8 +1189,11 @@ async function browserTest() {
       }
       await refresh()
     }
-    await changeDelivery('pending')
+    // The fast feed updates a delivery even without a full overview refresh.
+    latestDelivery = 'pending'
+    mergeFeed.versions[other] = '2026-06-15T02:10:32Z|pending|reply'
     await pathView.getByText('待确认', { exact: true }).waitFor()
+    await panel.getByText('按日期排列').waitFor()
     const readsBeforeIdle = decisionReads
     overview.monitor.status = '已完成新一轮桌面检查'
     overview.monitor.checked = '2026-06-15T02:10:38Z'
@@ -1130,6 +1212,12 @@ async function browserTest() {
     await page.setViewportSize({ width: 1456, height: 2250 })
     await button('调整节奏').click()
     assert.equal(await page.evaluate(() => document.activeElement.id), 'au-rhythm')
+    await capture('session-settings', page.locator('.as-editor'))
+    await field('任务跟进时长（秒）').fill('29')
+    assert.ok(await save.isDisabled())
+    await field('任务跟进时长（秒）').fill('780')
+    await field('跟进任务，累积目标和条件').uncheck()
+    await field('用语义判断没有点名的追问').uncheck()
     await field('会话保留时长（秒）').fill('4')
     assert.ok(await save.isDisabled())
     await field('会话保留时长（秒）').fill('240')
@@ -1137,10 +1225,23 @@ async function browserTest() {
     await field('同一人继续问我时允许换话题').uncheck()
     await field('记住同一人的对话').uncheck()
     await button('连发合并').click()
+    await capture('adaptive', page.locator('.as-editor'))
+    assert.equal(await field('单轮最多合并滑块').inputValue(), '8')
+    await field('完整 @ 问句（毫秒）').fill('161')
+    assert.ok(await save.isDisabled())
+    await field('完整 @ 问句（毫秒）').fill('910')
+    await field('仅 @ 等正文（毫秒）').fill('3600')
+    await field('任务补充（毫秒）').fill('8100')
+    await field('参考成员连发间隔').uncheck()
     await field('等下一条消息（毫秒）').fill('2400')
     await field('最长合并等待（毫秒）').fill('1900')
     assert.ok(await save.isDisabled())
     await field('最长合并等待（毫秒）').fill('6250')
+    await page.locator('.as-waits').getByText('封顶 6.25 秒').waitFor()
+    await field('按消息内容调整等待时长').uncheck()
+    assert.equal(await page.locator('.as-waits').count(), 0)
+    await field('按消息内容调整等待时长').check()
+    await field('单轮最多合并（条）').fill('5')
     await field('单轮最多合并滑块').press('ArrowRight')
     assert.equal(await field('单轮最多合并（条）').inputValue(), '6')
     await field('等对方说完再回复').uncheck()
@@ -1154,12 +1255,37 @@ async function browserTest() {
     await capture('rhythm', page.locator('.as-editor'))
     await field('按求助和群活跃度调整间隔').uncheck()
     await button('自然语气').click()
+    await capture('tone', page.locator('.as-editor'))
+    await field('招呼等待上限（毫秒）').fill('8001')
+    assert.ok(await save.isDisabled())
+    await field('招呼等待上限（毫秒）').fill('0')
+    await page
+      .locator('.as-editor')
+      .getByText(/招呼超时应答已关闭/)
+      .waitFor()
+    await field('招呼回复上限（字）').fill('15')
+    await field('参考最近回复（条）').fill('9')
+    await field('避免重复开头和表达').uncheck()
+    await field('参考本群最近回复的语气').uncheck()
     await field('闲聊回复上限（字）').fill('27')
     await field('专业回答上限（字）').fill('320')
     await field('少用客服套话').uncheck()
     await field('按聊天内容调整表达').uncheck()
     const editedRhythm = {
       ...advancedPolicy,
+      task_seconds: 780,
+      task_enabled: false,
+      implicit_semantic: false,
+      adaptive_merge: true,
+      learn_intervals: false,
+      merge_direct_ms: 910,
+      merge_mention_ms: 3600,
+      merge_task_ms: 8100,
+      greeting_max_chars: 15,
+      greeting_timeout_ms: 0,
+      style_history_count: 9,
+      style_memory: false,
+      avoid_repeat: false,
       session_enabled: false,
       session_seconds: 240,
       pending_seconds: 0,
@@ -1219,6 +1345,26 @@ async function browserTest() {
     assert.deepEqual(merged.policy, editedRhythm)
     assert.deepEqual([sends.length, rules.length], beforeSamples.slice(0, 2))
     await capture('scenario', page.locator('.au-sim'))
+    await button('会话衔接').click()
+    await field('记住同一人的对话').check()
+    await field('跟进任务，累积目标和条件').check()
+    await field('用语义判断没有点名的追问').check()
+    await field('语义判断').selectOption('true')
+    await button('含蓄追问').click()
+    assert.ok(await field('自定义上轮对话').isChecked())
+    await button('模拟判定').click()
+    await sampleResult.getByText('本次模拟没有调用语义模型。').waitFor()
+    assert.equal(simulations.at(-1).semantic, false)
+    await button('补充任务条件').click()
+    assert.ok(await field('按行模拟连发').isChecked())
+    await button('模拟判定').click()
+    await sampleResult.getByText('本轮任务').click()
+    await sampleResult.getByText('每组至少 3 人').waitFor()
+    assert.equal(simulations.at(-1).recent[0].text, '帮我做一张活动分组表')
+    assert.deepEqual(simulations.at(-1).parts, ['一共 12 个人', '每组至少 3 人'])
+    assert.deepEqual([sends.length, rules.length], beforeSamples.slice(0, 2))
+    await capture('task-scenario', page.locator('.au-sim'))
+    await button('自然语气').click()
     for (const width of [320, 360, 390, 768, 1024, 1180, 1456]) {
       await page.setViewportSize({ width, height: 900 })
       assert.ok(
@@ -1243,8 +1389,12 @@ async function browserTest() {
     assert.ok(await button('明确 @ 我').isEnabled())
     await button('明确 @ 我').click()
     assert.ok((await field('模拟消息').inputValue()).startsWith('@' + nickname))
+    await button('先 @ 后提问').click()
+    await button('模拟判定').click()
+    await sampleResult.getByText('免冷却').waitFor()
+    assert.deepEqual(simulations.at(-1).parts, ['@' + nickname, '明天的分组表怎么排？'])
     await button('恢复原输入').click()
-    assert.doesNotMatch(await panel.innerText(), /外群原话|沿用上一轮/)
+    assert.doesNotMatch(await panel.innerText(), /外群原话|沿用上一轮|保留各表表头/)
     assert.equal(await selfName.inputValue(), nickname)
     await field('评分门槛').fill('25')
     assert.ok(await save.isDisabled())
