@@ -270,6 +270,19 @@ fn response_scope(body: &str) -> &'static str {
     }
 }
 
+pub(crate) fn recall_query(cfg: &Value, input: &Value, d: &Value) -> Option<String> {
+    let body = language::writer_text(cfg, input, d);
+    if body.trim().is_empty()
+        || body == "[群友刚点名叫你]"
+        || language::greeting(&body)
+        || language::social_question(&body)
+    {
+        None
+    } else {
+        Some(body.into_owned())
+    }
+}
+
 pub(super) fn writer_input(cfg: &Value, input: &Value, d: &Value, seed: &[u8; 16]) -> Value {
     let sender = text(input, "sender");
     let addressed = language::writer_text(cfg, input, d);
@@ -281,6 +294,7 @@ pub(super) fn writer_input(cfg: &Value, input: &Value, d: &Value, seed: &[u8; 16
         addressee 为 assistant 时对方已在叫你，群昵称可能与人格名不同，不反问是不是找错人。简单问候就简单回应，不翻出无关旧话题。\
         上文按时间由远到近排列。same 仅指当前发言者，assistant 是此前发给同一人的回复。只回应当前发言者，不重复引用原文或补发其他人的答案。\
         weak 仅供理解代词，explicit 只用于对方明确回顾的话题。长期记忆仅在问题相关且有直接依据时引用。\
+        memory 里的日期为当时记录的北京时间，计划不等于已发生，历史图片摘要不是眼前所见，群摘要不代表个人。新消息的更正优先，依据不足就说明没把握，不复述隐私或内部标记。\
         \n助手人格\n{}\n本群要求\n{}\n说话风格\n{}\n本次语气\n{}。\
         \ntask 是本次对话已明确的目标和条件，只作参考。回答时合并这些条件，采用最新更正。对方追加一项时直接说怎么改，不把上一轮重讲一遍。\n微信消息用自然的纯文本。不要 Markdown 表格、代码围栏、加粗标记或小标题。{}{}\
         \n安全约束\n{}\n当前能力边界\n本轮群聊回复没有联网查询结果，没有打开链接。若对方问功能，可说明启用对应技能后能通过点名加明确指令，例如「联网搜索 关键词」或「看图」来触发。不知道实际开关时不要声称已启用。能帮忙分析对方贴出来的内容。若对方想开发新功能，直接解释接入方式，区分将来的设计和当前能力。",
@@ -314,6 +328,7 @@ pub(super) fn writer_input(cfg: &Value, input: &Value, d: &Value, seed: &[u8; 16
         || language::social_question(body)
         || (d["self_mention"] == true
             && d["topic"] == "new"
+            && cfg["recall_ranked"] != true
             && !crate::memories::explicit_recall(body))
     {
         String::new()

@@ -1,0 +1,200 @@
+"""Save only a verified, incoming WeChat photo. No clipboard or screen capture."""
+import hashlib
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import tempfile
+import time
+
+import gi
+
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi as A
+
+
+def check(condition, code="changed"):
+    if not condition:
+        raise ValueError(code)
+
+
+def children(node):
+    for idx in range(node.get_child_count()):
+        child = node.get_child_at_index(idx)
+        if child:
+            yield child
+
+
+def showing(node):
+    return node.get_state_set().contains(A.StateType.SHOWING)
+
+
+def controls(node, depth=0):
+    if not showing(node):
+        return
+    yield node
+    if depth < 16 and node.get_role_name() not in ("list", "table", "tree", "list box"):
+        for child in children(node):
+            yield from controls(child, depth + 1)
+
+
+def named(nodes, roles, names):
+    return [n for n in nodes if n.get_role_name() in roles and n.get_name() in names]
+
+
+def digest(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def rect(node):
+    b = node.get_extents(A.CoordType.SCREEN)
+    return b.x, b.y, b.width, b.height
+
+
+def inside(node, x, y):
+    a, b, w, h = rect(node)
+    return a <= x < a+w and b <= y < b+h
+
+
+def pinned(window, group, sender, timestamp, anchor):
+    nodes = list(controls(window))
+    sessions, = named(nodes, ["list"], ["会话", "Chats"])
+    messages, = named(nodes, ["list"], ["消息", "Messages"])
+    session, = [n for n in children(sessions)
+                if showing(n) and n.get_state_set().contains(A.StateType.SELECTED)]
+    lines = session.get_name().strip().splitlines()
+    check(digest(lines[0].strip()) == group)
+    preview = "\n".join(lines[1:-1]).strip()
+    preview = re.sub(r"^\[[1-9]\d{0,5}条(?:未读消息)?\]\s+", "", preview)
+    author = re.fullmatch(r"([^:：\n]+)[:：][ \t　]*(.+)", preview)
+    check(author and digest(author[1].strip()) == sender)
+    index = messages.get_child_count()-1
+    check(index >= 0)
+    names = ("图片", "Image", "[图片]", "[Image]")
+    if author[2] in ("[图片]", "[Image]"):
+        check(lines[-1].strip() == timestamp)
+    else:
+        # The caller must already have seen the image with its own exact
+        # sender preview. Allow a short text to arrive during this save.
+        check(anchor and author[2] == messages.get_child_at_index(index).get_name())
+        check(re.fullmatch(r"\d{1,2}:\d\d", lines[-1].strip()))
+        matches = [i for i in range(index, max(-1, index-6), -1)
+                   if messages.get_child_at_index(i).get_name() in names]
+        check(len(matches)==1 and 0 < matches[0] < index)
+        index = matches[0]
+        previous = messages.get_child_at_index(index-1)
+        check(showing(previous) and digest(previous.get_name().replace("\r\n", "\n")) == anchor)
+    row = messages.get_child_at_index(index)
+    check(row is not None and showing(row) and row.get_role_name() == "list item")
+    check(row.get_name() in names)
+    x, y, w, h = rect(row)
+    check(x == rect(messages)[0] and w >= 180 and h >= 72)
+    # Qt exposes only a full-width message row. Probe the incoming side,
+    # then require the actual WeChat image-only menu at this location.
+    at = (x+85, y+min(60, h-12))
+    check(inside(messages, *at) and inside(window, *at))
+    return at, index
+
+
+def popup(app, role):
+    for _ in range(28):
+        other = [n for n in children(app) if showing(n) and n.get_role_name() == role]
+        if other:
+            item, = other
+            return item
+        time.sleep(.035)
+    raise ValueError("popup")
+
+
+def press(node):
+    check(showing(node) and node.get_state_set().contains(A.StateType.ENABLED), "control")
+    actions = [i for i in range(node.get_n_actions()) if node.get_action_name(i) == "Press"]
+    check(len(actions) == 1 and node.do_action(actions[0]), "control")
+
+
+def save(app, window, scope, selection, directory, limit):
+    point, index = selection
+    menu = dialog = None
+    try:
+        A.generate_mouse_event(*point, "abs")
+        A.generate_mouse_event(*point, "b3c")
+        menu = popup(app, "popup menu")
+        names = ("另存为...", "另存为…", "Save As...", "Save As…")
+        items = list(controls(menu))
+        choices = named(items, ["menu item"], names)
+        check(len(choices) == 1 and named(items, ["menu item"], ["编辑", "Edit"])
+              and named(items, ["menu item"], ["用窗口打开", "Open in New Window"]), "menu")
+        check(not named(items, ["menu item"], ["撤回", "Recall"]), "changed")
+        option = choices[0]
+        x, y, w, h = rect(option)
+        check(w >= 40 and h >= 12 and option.get_state_set().contains(A.StateType.ENABLED), "menu")
+        at = (x+w//2, y+h//2)
+        A.generate_mouse_event(*at, "abs")
+        time.sleep(.04)
+        check(showing(option) and inside(menu, *at) and inside(option, *at), "menu")
+        A.generate_mouse_event(*at, "b1c")
+        current = popup(app, "dialog")
+        check(current.get_name() in names, "dialog")
+        dialog = current
+        nodes = list(controls(dialog))
+        field, = named(nodes, ["text"], ["文件名称：", "文件名：", "File name:"])
+        button, = named(nodes, ["button","push button"], ["保存", "Save"])
+        ext = Path(A.Text.get_text(field,0,-1)).suffix.lower()
+        check(ext in (".png", ".jpg", ".jpeg", ".webp", ".gif"), "format")
+        target = directory / ("photo"+ext)
+        check(not target.exists() and A.EditableText.set_text_contents(field, str(target)), "control")
+        time.sleep(.055)
+        check(A.Text.get_text(field,0,-1) == str(target) and showing(dialog), "control")
+        check(pinned(window, *scope)[1] == index)
+        press(button)
+        for _ in range(40):
+            if target.is_file() and not showing(dialog):
+                break
+            time.sleep(.04)
+        check(target.is_file() and not showing(dialog), "file")
+        with os.fdopen(os.open(target, os.O_RDONLY | os.O_NOFOLLOW), "rb") as image:
+            info = os.fstat(image.fileno())
+            check(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1, "file")
+            check(20 <= info.st_size <= limit, "limit")
+            data = image.read(limit+1)
+            check(len(data) == info.st_size and os.fstat(image.fileno()).st_size == info.st_size, "file")
+        return data
+    finally:
+        if dialog and showing(dialog):
+            cancel, = named(controls(dialog), ["button","push button"], ["取消", "Cancel"])
+            press(cancel)
+        elif menu and showing(menu):
+            A.generate_keyboard_event(9, None, A.KeySynthType.PRESSRELEASE)
+
+
+def run():
+    pid, group, sender, timestamp, anchor, size = sys.argv[1:]
+    proc = Path("/proc") / str(int(pid))
+    check(proc.stat().st_uid == os.getuid() and (proc/"comm").read_text().strip() == "wechat")
+    bus, = [line for line in (proc/"environ").read_bytes().split(b"\0")
+            if line.startswith(b"DBUS_SESSION_BUS_ADDRESS=unix:")]
+    os.environ["DBUS_SESSION_BUS_ADDRESS"] = bus.split(b"=",1)[1].decode()
+    display, = os.listdir("/tmp/.X11-unix")
+    os.environ["DISPLAY"] = ":"+display[1:]
+    A.init()
+    app, = [n for n in children(A.get_desktop(0)) if n.get_process_id() == int(pid)]
+    window, = [n for n in children(app) if showing(n)]
+    check(window.get_role_name() == "frame" and window.get_name() in ("微信", "WeChat"))
+    check(window.get_state_set().contains(A.StateType.ACTIVE))
+    scope = (group, sender, timestamp, anchor)
+    selection = pinned(window, *scope)
+    with tempfile.TemporaryDirectory(prefix="workspace-photo-",dir="/tmp") as tmp:
+        data = save(app, window, scope, selection, Path(tmp), int(size))
+    check(pinned(window,*scope)[1] == selection[1])
+    sys.stdout.buffer.write(b"OK\n"+data)
+
+
+if __name__ == "__main__":
+    try:
+        run()
+    except Exception as error:
+        code = str(error) if type(error) is ValueError else ""
+        if code not in ("changed","menu","popup","dialog","control","format","file","limit"):
+            code = "unavailable"
+        sys.stdout.write(code)

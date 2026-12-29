@@ -1,6 +1,6 @@
 # DockerHub 发布说明
 
-v0.14.0 的 Docker Compose 使用两份项目镜像，默认从源码构建。发布预构建版本时请为同一份代码打上匹配的版本标签。
+v0.15.0 的 Docker Compose 使用两份项目镜像，默认从源码构建。发布预构建版本时请为同一份代码打上匹配的版本标签。
 
 | 镜像 | 构建文件 | 服务 |
 | --- | --- | --- |
@@ -28,7 +28,7 @@ docker login
 
 ## 构建并推送
 
-先确认 `VERSION` 和 `CHANGELOG.md` 有一致的版本，如 `0.14.0`。以下命令从仓库根目录执行，会将本地源码构建的镜像推送至指定仓库。
+先确认 `VERSION` 和 `CHANGELOG.md` 有一致的版本，如 `0.15.0`。以下命令从仓库根目录执行，会将本地源码构建的镜像推送至指定仓库。
 
 ```bash
 NAMESPACE='<用户名>'
@@ -54,9 +54,9 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 以下配置适用于已经发布两份镜像的仓库。将 `<用户名>` 换成受信任的发布者，并按实际发布版本修改标签。
 
 ```env
-WECHAT_AGENT_IMAGE=docker.io/<用户名>/linux-wechat-agent:0.14.0
+WECHAT_AGENT_IMAGE=docker.io/<用户名>/linux-wechat-agent:0.15.0
 WECHAT_AGENT_PULL_POLICY=missing
-WECHAT_WORKSPACE_IMAGE=docker.io/<用户名>/linux-wechat-workspace:0.14.0
+WECHAT_WORKSPACE_IMAGE=docker.io/<用户名>/linux-wechat-workspace:0.15.0
 WECHAT_WORKSPACE_PULL_POLICY=missing
 ```
 

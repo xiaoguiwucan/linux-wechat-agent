@@ -154,9 +154,13 @@ pub fn merged(title: &str, policy: &Value, config: &Value) -> R<Value> {
         "task_enabled":true,"task_seconds":600,"implicit_semantic":true,
         "adaptive_merge":true,"learn_intervals":true,"merge_direct_ms":800,"merge_mention_ms":4000,"merge_task_ms":5000,
         "style_memory":true,"style_history_count":6,"avoid_repeat":true,"greeting_max_chars":16,"greeting_timeout_ms":3500,
+        "recall_enabled":true,"recall_dialogue":true,"recall_facts":true,"recall_people":true,
+        "recall_events":true,"recall_group":true,"recall_images":true,"recall_limit":6,"recall_days":30,
+        "recall_half_life_days":14,"recall_min_confidence_pct":65,"recall_min_score_pct":25,
         "merge_enabled":true,"merge_wait_ms":1800,"merge_max_wait_ms":15000,"merge_max_messages":8,
         "dynamic_cooldown":true,"help_confidence_pct":90,"help_min_interval_seconds":5,
         "parallel_limit":3,"quote_mode":"auto","independent_source":true,"atmosphere_enabled":true,
+        "async_queue_limit":8,"async_queue_ttl_seconds":120,"async_plan_timeout_seconds":60,
         "atmosphere_window_seconds":120,"busy_messages":12,"participation_pct":25,
         "busy_messages_per_minute":8,"busy_cooldown_pct":180,
         "natural_voice":true,"casual_max_chars":36,"technical_max_chars":180,"avoid_service_tone":true,
@@ -175,6 +179,12 @@ pub fn merged(title: &str, policy: &Value, config: &Value) -> R<Value> {
         }
         .unwrap_or(0));
     }
+    result.as_object_mut().unwrap().extend(
+        crate::vision::defaults(&id, config)
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
     if let Some(values) = policy.as_object() {
         result.as_object_mut().unwrap().extend(values.clone());
     }
@@ -237,6 +247,7 @@ pub fn enrich(
         || ["我", "自己", "me", "you"].contains(&from.as_str())
         || from == norm(binding);
     let mut matched = 0;
+    let mut recall_sender = sender.to_owned();
     let mut others = Vec::new();
     let mut owners = Vec::new();
     let account = std::env::var("WECHAT_ACCOUNT_USERNAME").unwrap_or_default();
@@ -278,6 +289,7 @@ pub fn enrich(
                     };
                     if names.iter().any(|v| norm(v) == from) {
                         matched += 1;
+                        recall_sender = names[0].clone();
                         blocked |= is_owner || names.iter().any(|v| excluded.contains(&norm(v)));
                     }
                     if is_owner {
@@ -298,8 +310,16 @@ pub fn enrich(
     }
     let ambiguous = matched > 1 || crate::directory::ambiguous_sender(title, sender);
     cfg["sender_ambiguous"] = json!(ambiguous);
-    if !ambiguous && !id.is_empty() && !body.is_empty() {
-        cfg["memory_context"] = json!(crate::memories::context(&id, body, sender));
+    if !ambiguous
+        && !blocked
+        && !id.is_empty()
+        && !body.is_empty()
+        && !crate::discovery::ambiguous(title)
+    {
+        // Only resolve identities here. Run bounded, read-only retrieval
+        // after classification so ignored turns never query the index.
+        cfg["recall_chat_id"] = json!(id);
+        cfg["recall_sender"] = json!(recall_sender);
     }
     if ambiguous {
         cfg["member_familiarity"] = json!({});

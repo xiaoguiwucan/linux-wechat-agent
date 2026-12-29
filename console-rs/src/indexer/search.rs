@@ -30,14 +30,26 @@ pub(super) fn find(
     limit: usize,
     days: i64,
 ) -> rusqlite::Result<Value> {
+    let mut conn = read(&files.ai)?;
+    let tx = conn.transaction()?;
+    ranked(&tx, q, chat, limit, days, "")
+}
+
+pub(crate) fn ranked(
+    ai: &Connection,
+    q: &str,
+    chat: &str,
+    limit: usize,
+    days: i64,
+    sender: &str,
+) -> rusqlite::Result<Value> {
     let q = q.trim();
     if q.is_empty() {
         return Ok(json!({"query":"","results":[]}));
     }
     let now = Utc::now().timestamp();
     let since = if days > 0 { now - days * 86400 } else { 0 };
-    let mut conn = read(&files.ai)?;
-    let ai = conn.transaction()?;
+
     let terms = message::terms(q);
     let fts = fts_query(&terms);
     let has_fts = !fts.is_empty()
@@ -52,6 +64,9 @@ pub(super) fn find(
         (true, true) => "?1='' AND c.end_time>=?2",
         (true, false) => "?1='' AND ?2=0",
     };
+    // Select the author before limiting candidates. A busy group's more
+    // active speakers must never displace the person being answered.
+    let filter = format!("{filter} AND (?5='' OR (c.sender_hint=?5 AND c.type_label='text'))");
     let by_fts = if has_fts {
         format!("SELECT c.chunk_uid,1.0 FROM ai_chunks_fts f JOIN ai_chunks c ON c.chunk_uid=f.chunk_uid
                     WHERE ai_chunks_fts MATCH ?3 AND {filter} ORDER BY c.end_time DESC LIMIT 1200")
@@ -69,7 +84,7 @@ pub(super) fn find(
         FROM candidates k JOIN ai_chunks c ON c.chunk_uid=k.id JOIN ai_vectors v ON v.chunk_uid=c.chunk_uid
         WHERE {filter} AND v.dim BETWEEN 64 AND 4096 AND length(v.vector)=4*v.dim");
     let mut stmt = ai.prepare(&sql)?;
-    let mut rows = stmt.query(params![chat, since, fts, q])?;
+    let mut rows = stmt.query(params![chat, since, fts, q, sender])?;
     let mut vectors = HashMap::new();
     let mut ranked = vec![];
     while let Some(row) = rows.next()? {
@@ -112,6 +127,15 @@ pub(super) fn find(
         });
     }
     ranked.sort_by(|a, b| b.score.total_cmp(&a.score));
+    if !sender.is_empty() {
+        // Never use indexed text as evidence. Re-read canonical messages by ID.
+        let results = ranked
+            .into_iter()
+            .take(limit)
+            .map(|h| json!({"chunk_uid":h.id,"semantic_score":round(h.semantic)}))
+            .collect::<Vec<_>>();
+        return Ok(json!({"results":results}));
+    }
     let mut detail=ai.prepare("SELECT chat_username,chat_display_name,sender_hint,start_time,end_time,type_label,text,source_json
         FROM ai_chunks WHERE chunk_uid=?1")?;
     let mut results = Vec::new();

@@ -127,7 +127,7 @@ type Tab = 'config' | 'test' | 'runs' | 'import'
 type ListFilter = 'all' | 'enabled' | 'disabled' | 'custom'
 type RunFilter = 'all' | 'failed' | 'current'
 type SkillKind = 'image' | 'meme' | 'web' | 'article' | 'json'
-const BUILTIN_LABELS: Record<string, string> = {
+export const BUILTIN_LABELS: Record<string, string> = {
   'image-understanding': '图片理解',
   'meme-sender': '表情包',
   'web-search': '联网搜索',

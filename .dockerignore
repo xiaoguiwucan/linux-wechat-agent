@@ -19,6 +19,7 @@
 !console-rs/src/*.rs
 !console-rs/src/**/*.rs
 !console-rs/src/feed/bridge.py
+!console-rs/src/desktop/original.py
 !console-rs/src/*.sql
 !console-rs/src/native_admin/defaults.json
 !console-rs/ui/package.json

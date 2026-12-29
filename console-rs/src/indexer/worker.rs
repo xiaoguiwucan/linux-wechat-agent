@@ -288,13 +288,28 @@ fn index(files: &Files, batch: i64, overlap: i64, dim: usize) -> rusqlite::Resul
     set_meta(&tx, time_key, latest)?;
     set_meta(&tx, cursor_key, cursor)?;
     if files.local() {
-        let cutoff = Utc::now().timestamp() - 30 * 86400;
+        let now = Utc::now().timestamp();
+        let cutoff = now - 30 * 86400;
+        let extended = if source.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='workspace_retention')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            source.query_row(
+                "SELECT json_group_object(chat,?1-days*86400) FROM workspace_retention",
+                [now],
+                |r| r.get::<_, String>(0),
+            )?
+        } else {
+            "{}".into()
+        };
         let expired = tx
             .prepare(
                 "SELECT chunk_uid FROM ai_chunks WHERE start_time<?1 AND chunk_uid GLOB 'ws_*'
+            AND NOT EXISTS(SELECT 1 FROM json_each(?2) WHERE key=ai_chunks.chat_username AND ai_chunks.start_time>=value)
             AND chat_username GLOB 'ws_*@chatroom' AND type_label='text' LIMIT 500",
             )?
-            .query_map([cutoff], |r| r.get::<_, String>(0))?
+            .query_map(params![cutoff,extended], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for uid in expired {
             tx.execute(

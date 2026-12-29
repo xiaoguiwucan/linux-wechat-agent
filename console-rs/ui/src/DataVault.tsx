@@ -93,6 +93,8 @@ interface Photo {
 type PhotoStats = Record<string, number | undefined>;
 
 interface AutoState {
+  policy_controlled?: boolean;
+  capture?: boolean;
   running?: boolean;
   enabled?: boolean;
   last_processed?: number;
@@ -736,12 +738,13 @@ export function DataVault({ notify, page }: { notify: Notify; page: Page }) {
 
   const autoEnabled: boolean | null = useMemo(() => {
     if (!chat) return null;
+    if (photos?.auto?.policy_controlled) return photos.auto.enabled === true;
     if (autoSettings) {
       const list = Array.isArray(autoSettings.auto_analyze_chats) ? autoSettings.auto_analyze_chats : [];
       return Boolean(autoSettings.auto_analyze_image_messages && list.includes(chat));
     }
     return null;
-  }, [chat, autoSettings]);
+  }, [chat, autoSettings, photos?.auto]);
 
   const autoText = useMemo<string>(() => {
     const a: AutoState = photos?.auto ?? {};
@@ -1159,7 +1162,7 @@ export function DataVault({ notify, page }: { notify: Notify; page: Page }) {
           <input
             type="checkbox"
             checked={autoEnabled === true}
-            disabled={!chat || locked || autoEnabled === null}
+            disabled={!chat || locked || autoEnabled === null || photos?.auto?.policy_controlled}
             onChange={(e: ChangeEvent<HTMLInputElement>) => void toggleAuto(e.target.checked)}
           />
           <span className="dv-switch-track" aria-hidden="true" />
@@ -1173,8 +1176,8 @@ export function DataVault({ notify, page }: { notify: Notify; page: Page }) {
         </label>
         <p className="dv-auto-state">
           {busy === 'auto' && <Loader2 size={12} className="dv-spin" />}
-          <span>{autoText}{photos?.engine==='ocr'?' · 本地 OCR 只提取中英文文字':photos?.engine==='remote'?' · 视觉模型解析':''}</span>
-          <span>支持手动上传及已同步的图片文件。微信的「[图片]」文字占位不含原图。</span>
+          <span>{autoText}{photos?.engine==='ocr'?' · 本地 OCR 只提取中英文文字':photos?.engine==='local_vlm'?' · 本地视觉模型':photos?.engine?' · 视觉模型解析':''}</span>
+          <span>{photos?.auto?.capture?'已开启微信原图采集':'可上传照片或设置本群自动获取原图'} · <a href={'#diagnostics?tab=vision&chat='+encodeURIComponent(chatName)}>本群原图与视觉设置 ↗</a></span>
           {photoAction && <span className="dv-action">{photoAction}</span>}
         </p>
         <div className="dv-retry">

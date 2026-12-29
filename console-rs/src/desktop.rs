@@ -17,7 +17,7 @@ use reqwest::{redirect::Policy, Client, Url};
 use serde_json::{json, Value};
 use tokio::{sync::RwLock, time::sleep};
 
-pub(crate) use tree::{session_hint, Hint};
+pub(crate) use tree::{image_hint, session_hint, Hint};
 use tree::{Frame, Window};
 
 const MAX_RESPONSE: usize = 8 * 1024 * 1024;
@@ -172,6 +172,35 @@ impl Desktop {
     pub async fn snapshot(&self) -> Result<Value, String> {
         let _read = self.lock.read().await;
         Ok(self.endpoint()?.frame(None).await?.summary())
+    }
+
+    pub(crate) async fn capture_photo(
+        &self,
+        title: &str,
+        sender: &str,
+        stamp: &str,
+        anchor: &str,
+        limit: usize,
+        verify: impl Fn(&Value) -> bool,
+    ) -> Result<Vec<u8>, String> {
+        let _write = self.lock.write().await;
+        let ep = self.endpoint()?;
+        let before = ep.frame(None).await?;
+        before.require_group(title)?;
+        before.require_empty()?;
+        if !verify(&before.summary()) {
+            return Err("原图对应消息已经变化".into());
+        }
+        let pid = before.window.process_id().ok_or("无法核对微信进程")?;
+        let bytes =
+            crate::native_admin::save_photo(pid, title, sender, stamp, anchor, limit).await?;
+        let after = ep.frame(Some(&before.window)).await?;
+        after.require_group(title)?;
+        after.require_empty()?;
+        if !verify(&after.summary()) {
+            return Err("获取图片时会话或消息已变化，已丢弃".into());
+        }
+        Ok(bytes)
     }
 
     pub async fn open(&self, name: &str) -> Result<Value, String> {

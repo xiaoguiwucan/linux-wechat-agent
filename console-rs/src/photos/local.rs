@@ -1,5 +1,5 @@
-//! Locally supplied originals are deliberately scoped to one verified group.
-//! They are never used as evidence that a member posted to WeChat.
+//! Store manual imports separately from native WeChat captures. Only the
+//! latter have an attested group member and can be used for automatic replies.
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rusqlite::OptionalExtension;
@@ -83,7 +83,7 @@ pub(crate) async fn ocr(bytes: &[u8]) -> Result<String, String> {
         .map_err(|_| "本地识别超时，请缩小图片后重试")?
 }
 
-fn limits(bytes: &[u8]) -> Result<(&'static str, &'static str), String> {
+pub(super) fn limits(bytes: &[u8]) -> Result<(&'static str, &'static str), String> {
     if bytes.len() > 8_000_000 || bytes.len() < 20 {
         return Err("图片为空、不完整或超过 8 MB".into());
     }
@@ -163,16 +163,54 @@ pub(super) fn upload(p: &Value) -> Result<Value, String> {
     save(&root, &mut db, &chat, &bytes)
 }
 fn save(root: &Path, db: &mut Connection, chat: &str, bytes: &[u8]) -> Result<Value, String> {
+    persist(root, db, chat, bytes, None)
+}
+
+pub(super) fn captured(
+    chat: &str,
+    image: &super::capture::Photo,
+    bytes: &[u8],
+) -> Result<Value, String> {
+    let root = crate::runtime();
+    let mut db = Connection::open_with_flags(
+        crate::maintenance::source_path(&root, chat),
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| "群组目录尚未就绪")?;
+    db.busy_timeout(Duration::from_secs(2)).map_err(db_err)?;
+    persist(&root, &mut db, chat, bytes, Some(image))
+}
+
+fn persist(
+    root: &Path,
+    db: &mut Connection,
+    chat: &str,
+    bytes: &[u8],
+    image: Option<&super::capture::Photo>,
+) -> Result<Value, String> {
     let (mime, ext) = limits(bytes)?;
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(db_err)?;
     let title:String=tx.query_row("SELECT display_name FROM chats WHERE is_group=1 AND username=? AND username LIKE '%@chatroom' AND display_name<>''",[chat],|r|r.get(0)).map_err(|_|"请重新选择已核验的群组")?;
     let sha = format!("{:x}", Sha256::digest(bytes));
-    let uid = format!("upload_{:x}", Sha256::digest(format!("{chat}:{sha}")));
+    let uid = match image {
+        Some(img) => {
+            if img.title != title {
+                return Err("群组名称已变化".into());
+            }
+            img.verify_member(&tx, chat)?;
+            img.uid()
+        }
+        None => format!("upload_{:x}", Sha256::digest(format!("{chat}:{sha}"))),
+    };
     let t = now();
-    let ts = chrono::Utc::now().timestamp();
-    let n=tx.execute("INSERT OR IGNORE INTO messages (message_uid,chat_username,chat_display_name,message_table,source_message_db,local_id,base_type,local_type,type_label,create_time,message_content,content_sha256,ingested_at) VALUES (?1,?2,?3,'gallery','upload',?4,3,3,'image',?7,'手动导入的原图',?5,?6)",params![uid,chat,title,-ts,sha,t,ts]).map_err(db_err)?;
+    let ts = image.map_or_else(|| chrono::Utc::now().timestamp(), |img| img.seen);
+    let n = if let Some(img)=image {
+        tx.execute("INSERT OR IGNORE INTO messages (message_uid,chat_username,chat_display_name,message_table,source_message_db,local_id,base_type,local_type,type_label,create_time,message_content,content_sha256,ingested_at,sender_display_name) VALUES (?1,?2,?3,'gallery','wechat_capture',?4,3,3,'image',?7,?8,?5,?6,?9)",params![uid,chat,title,-ts,sha,t,ts,format!("{}:\n[图片]",img.sender),img.sender])
+    } else {
+        tx.execute("INSERT OR IGNORE INTO messages (message_uid,chat_username,chat_display_name,message_table,source_message_db,local_id,base_type,local_type,type_label,create_time,message_content,content_sha256,ingested_at) VALUES (?1,?2,?3,'gallery','upload',?4,3,3,'image',?7,'手动导入的原图',?5,?6)",params![uid,chat,title,-ts,sha,t,ts])
+    }.map_err(db_err)?;
     let previous: Option<String> = tx
         .query_row(
             "SELECT media_path FROM message_media WHERE message_uid=?1 AND chat_username=?2",
@@ -236,47 +274,77 @@ pub(crate) fn stored_image(chat: &str, uid: &str) -> Result<(String, Vec<u8>, St
     let m = media_by_uid(chat, uid)?
         .filter(|m| m.chat == chat && m.status == "ready")
         .ok_or("该群未找到可用图片")?;
-    let path = resolve_file(&[&m.media_path, &m.thumb_path]).ok_or("原图不可用")?;
+    let path = resolve_file(&[&m.media_path]).ok_or("原图不可用")?;
     if !path.metadata().is_ok_and(|m| m.len() <= 8_000_000) {
         return Err("图片过大".into());
     }
     let bytes = fs::read(path).map_err(|_| "原图读取失败")?;
     Ok((limits(&bytes)?.0.to_owned(), bytes, m.uid))
 }
-pub(crate) fn recent_image(title: &str, sender: &str) -> Result<(String, Vec<u8>, String), String> {
+pub(crate) async fn recent_image(
+    title: &str,
+    sender: &str,
+    policy: &Value,
+) -> Result<(String, Vec<u8>, String), String> {
+    let expected = capture::wait_for_capture(title, sender).await?;
     let chat = crate::scope::group_id(title)?;
     if sender.trim().is_empty()
         || chat.is_empty()
         || crate::discovery::ambiguous(title)
-        || !auto_enabled_for(&image_settings(&crate::native_admin::config()?), &chat)
+        || crate::directory::ambiguous_sender(title, sender)
+        || !group_enabled(
+            &image_settings(&crate::native_admin::config()?),
+            &chat,
+            policy,
+        )
     {
         return Err("未开启本群图片识别，或无法确认发言者".into());
     }
     let db = mem_db(&chat)?.ok_or("群消息尚未就绪")?;
-    let rows = recent_candidates(&db, &chat, sender, chrono::Utc::now().timestamp())?;
+    let seconds = clamp(policy, "image_window_seconds", 120, 30, 300);
+    let rows = recent_within(&db, &chat, sender, chrono::Utc::now().timestamp(), seconds)?;
     if rows.len() != 1 {
-        return Err("未找到同一发言者两分钟内唯一的图片".into());
+        return Err(format!("未找到同一发言者 {seconds} 秒内唯一的图片"));
     }
-    stored_image(&chat, &rows[0])
+    capture::confirm_selection(title, sender, expected.as_deref(), &rows[0])?;
+    let photo = stored_image(&chat, &rows[0])?;
+    capture::confirm_selection(title, sender, expected.as_deref(), &photo.2)?;
+    if photo.1.len() > capture::max_bytes(policy) {
+        return Err("图片超过本群图片大小限制".into());
+    }
+    Ok(photo)
 }
 
 // Compare exact structured identity, never search by a partial nickname or by
 // image recency alone. Operator imports have no group sender and are excluded.
+#[cfg(test)]
 fn recent_candidates(
     db: &Connection,
     chat: &str,
     sender: &str,
     now: i64,
 ) -> Result<Vec<String>, String> {
+    recent_within(db, chat, sender, now, 120)
+}
+fn recent_within(
+    db: &Connection,
+    chat: &str,
+    sender: &str,
+    now: i64,
+    seconds: i64,
+) -> Result<Vec<String>, String> {
     let sql = if crate::maintenance::is_workspace(chat) {
-        "SELECT message_uid FROM messages WHERE chat_username=?1 AND sender_display_name=?2 AND source_message_db='workspace'
-        AND type_label='image' AND create_time BETWEEN ?3-120 AND ?3 ORDER BY create_time DESC LIMIT 2"
+        "SELECT message_uid FROM messages WHERE chat_username=?1 AND sender_display_name=?2 AND source_message_db IN ('workspace','wechat_capture')
+        AND type_label='image' AND create_time BETWEEN ?3-?4 AND ?3 ORDER BY create_time DESC LIMIT 2"
     } else {
         "SELECT message_uid FROM messages WHERE chat_username=?1 AND source_message_db<>'upload'
          AND type_label='image' AND instr(message_content,?2||':'||char(10))=1
-         AND create_time BETWEEN ?3-120 AND ?3 ORDER BY create_time DESC LIMIT 2"
+         AND create_time BETWEEN ?3-?4 AND ?3 ORDER BY create_time DESC LIMIT 2"
     };
-    query(db, sql, params![chat, sender, now], |row| row.get(0)).map_err(db_err)
+    query(db, sql, params![chat, sender, now, seconds], |row| {
+        row.get(0)
+    })
+    .map_err(db_err)
 }
 
 #[cfg(test)]
@@ -332,6 +400,53 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+    #[test]
+    fn wechat_capture_requires_unique_roster_and_distinct_chat_sender_and_clock() {
+        let (root, mut db, a, b) = setup();
+        let png=STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap();
+        let image = super::super::capture::Photo {
+            title: "A".into(),
+            sender: "人 甲".into(),
+            time: "10:21".into(),
+            seen: 710,
+            fingerprint: "first".into(),
+            anchor: String::new(),
+        };
+        db.execute("INSERT INTO workspace_progress VALUES(?1,0,'',1)", [&a])
+            .unwrap();
+        db.execute(
+            "INSERT INTO chat_members VALUES(?1,'one','人 甲','人 甲'),(?1,'two','人 甲','人 甲')",
+            [&a],
+        )
+        .unwrap();
+        assert!(persist(root.path(), &mut db, &a, &png, Some(&image)).is_err());
+        db.execute("DELETE FROM chat_members WHERE member_username='two'", [])
+            .unwrap();
+        assert!(persist(root.path(), &mut db, &b, &png, Some(&image)).is_err());
+        let manual = save(root.path(), &mut db, &a, &png).unwrap();
+        let saved = persist(root.path(), &mut db, &a, &png, Some(&image)).unwrap();
+        assert_ne!(manual["message_uid"], saved["message_uid"]);
+        assert_eq!(saved["message_uid"], image.uid());
+        assert_eq!(
+            persist(root.path(), &mut db, &a, &png, Some(&image)).unwrap()["duplicate"],
+            true
+        );
+        assert_eq!(
+            recent_within(&db, &a, "人 甲", 740, 30).unwrap(),
+            vec![image.uid()]
+        );
+        assert!(recent_within(&db, &a, "人 甲", 741, 30).unwrap().is_empty());
+        assert!(recent_within(&db, &a, "人", 740, 30).unwrap().is_empty());
+        let sql = format!("{MEDIA_SQL} WHERE m.message_uid=?1");
+        let item = db.query_row(&sql, [image.uid()], map_media).unwrap();
+        assert_eq!(
+            build_item(&item, &a, "A", "pending", None, None, "")["sender_name"],
+            "人 甲"
+        );
+        db.execute("UPDATE workspace_progress SET active=0", [])
+            .unwrap();
+        assert!(image.verify_member(&db, &a).is_err());
     }
     #[test]
     fn image_author_timing_and_group_are_all_required() {

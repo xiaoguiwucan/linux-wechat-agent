@@ -244,6 +244,16 @@ fn workspace_and_legacy_index_keep_independent_cursors_and_literal_senders() {
     let view = search::context(&files, "北区交接班", &id, 10, 3).unwrap();
     assert_eq!(view["recent"][0]["sender_hint"], "小王");
     assert_eq!(view["memories"][0]["sender_hint"], "小王");
+    let ai = read(&files.ai).unwrap();
+    let own = super::recall_dialogue(&ai, "北区交接班", &id, 10, 3, "小王").unwrap();
+    assert_eq!(own["results"][0]["chunk_uid"], "ws_msg");
+    assert!(own["results"][0].get("text").is_none());
+    for (group, sender) in [("A", "小王"), (&*id, "李四")] {
+        assert_eq!(
+            super::recall_dialogue(&ai, "北区交接班", group, 10, 3, sender).unwrap()["results"],
+            json!([])
+        );
+    }
     assert!(view["recent"][0]["text"]
         .as_str()
         .unwrap()
@@ -264,4 +274,40 @@ fn workspace_and_legacy_index_keep_independent_cursors_and_literal_senders() {
         worker::run(&files, 100, 0, DIM).unwrap()["indexed_messages"],
         0
     );
+}
+
+#[test]
+fn recall_retention_covers_only_the_selected_groups_vector_index() {
+    let (_tmp, files) = fixture();
+    let db = Connection::open(files.workspace().source).unwrap();
+    db.execute_batch(include_str!("../maintenance/projection.sql"))
+        .unwrap();
+    let chat = crate::maintenance::workspace_id("值班群");
+    db.execute(
+        "INSERT INTO chats(username,display_name,updated_at) VALUES (?1,'值班群','now')",
+        [&chat],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO workspace_retention(chat,days) VALUES(?1,60)",
+        [&chat],
+    )
+    .unwrap();
+    db.execute("INSERT INTO messages(message_uid,chat_username,message_table,source_message_db,
+        local_id,type_label,create_time,message_content,sender_display_name,content_sha256,ingested_at)
+        VALUES('ws_older',?1,'records','workspace',1,'text',unixepoch()-40*86400,'北区交接班','小王','hash','now')",[&chat]).unwrap();
+    let present = || {
+        worker::run(&files, 100, 3600, DIM).unwrap();
+        read(&files.ai)
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM ai_vectors WHERE chunk_uid='ws_older')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap()
+    };
+    assert!(present());
+    db.execute("DELETE FROM workspace_retention", []).unwrap();
+    assert!(!present());
 }

@@ -120,6 +120,18 @@ pub fn validate_policy(value: &Value) -> R<()> {
     let data = value.as_object().ok_or("群策略必须为对象")?;
     for (key, v) in data {
         let valid = match key.as_str() {
+            "image_capture" | "image_analyze" => v.is_boolean(),
+            "image_engine" => matches!(v.as_str(), Some("local_vlm" | "ocr" | "custom")),
+            "image_max_mb" => v.as_u64().is_some_and(|n| (1..=8).contains(&n)),
+            "image_window_seconds" => v.as_u64().is_some_and(|n| (30..=300).contains(&n)),
+            "image_max_tokens" => v.as_u64().is_some_and(|n| (64..=512).contains(&n)),
+            "image_timeout_seconds" => v.as_u64().is_some_and(|n| (10..=120).contains(&n)),
+            "image_prompt" => v
+                .as_str()
+                .is_some_and(|s| s.chars().count() <= 500 && !s.contains('\0')),
+            "async_queue_limit" => v.as_u64().is_some_and(|n| (1..=32).contains(&n)),
+            "async_queue_ttl_seconds" => v.as_u64().is_some_and(|n| (15..=600).contains(&n)),
+            "async_plan_timeout_seconds" => v.as_u64().is_some_and(|n| (10..=180).contains(&n)),
             "parallel_limit" => v.as_u64().is_some_and(|n| (1..=12).contains(&n)),
             "atmosphere_window_seconds" => v.as_u64().is_some_and(|n| (30..=900).contains(&n)),
             "busy_messages" => v.as_u64().is_some_and(|n| (4..=100).contains(&n)),
@@ -137,6 +149,15 @@ pub fn validate_policy(value: &Value) -> R<()> {
             "merge_task_ms" => v.as_u64().is_some_and(|n| (1000..=10000).contains(&n)),
             "task_seconds" => v.as_u64().is_some_and(|n| (30..=3600).contains(&n)),
             "style_history_count" => v.as_u64().is_some_and(|n| (1..=12).contains(&n)),
+            "recall_enabled" | "recall_dialogue" | "recall_facts" | "recall_people"
+            | "recall_events" | "recall_group" | "recall_images" => v.is_boolean(),
+            "recall_limit" => v.as_u64().is_some_and(|n| (1..=12).contains(&n)),
+            "recall_days" | "recall_half_life_days" => {
+                v.as_u64().is_some_and(|n| (1..=365).contains(&n))
+            }
+            "recall_min_confidence_pct" | "recall_min_score_pct" => {
+                v.as_u64().is_some_and(|n| n <= 100)
+            }
             "greeting_timeout_ms" => v.as_u64().is_some_and(|n| n <= 8000),
             "greeting_max_chars" => v.as_u64().is_some_and(|n| (4..=60).contains(&n)),
             "session_seconds" => v.as_u64().is_some_and(|n| (5..=3600).contains(&n)),
@@ -503,6 +524,11 @@ impl Store {
                 // quoted manual reply, only link an exact, recent inbound
                 // previously captured in this room, never an older match.
                 if let Some(q)=quoted {
+                    // A newer verified arrival during generation can require
+                    // an additional native quote. Persist the actual recipient.
+                    tx.execute("UPDATE decisions SET detail=json_set(detail,'$.quote_target',?2)
+                        WHERE seq IN (SELECT decision_seq FROM decision_links WHERE request_id=?1)",
+                        params![id,q.sender])?;
                     tx.execute("INSERT INTO sent_links(sent_seq,record_seq)
                         SELECT ?1,r.seq FROM deliveries d JOIN records r ON r.chat=d.chat
                         WHERE d.id=?2 AND d.mode='manual' AND r.kind='received' AND r.sender=?3 AND r.text=?4

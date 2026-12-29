@@ -311,7 +311,10 @@ pub async fn plan(
     if output["decision"] == "reply" {
         let response = match crate::skills::reply(s, &scoped, &input, &output).await {
             Some(skill) => Ok(skill),
-            None => compose(s, &scoped, &input, &output).await,
+            None => {
+                output["recall"] = crate::memories::recall(&mut scoped, &input, &output).await;
+                compose(s, &scoped, &input, &output).await
+            }
         };
         match response {
             Ok(v) => {
@@ -382,6 +385,7 @@ pub async fn lab(
     threads::prepare(&mut cfg, &mut input, &history, source);
     let mut output = conversation::classify(&s.models, &cfg, &input).await;
     threads::apply(&cfg, &input, &mut output);
+    output["recall"] = crate::memories::recall(&mut cfg, &input, &output).await;
     if generate && output["decision"] != "ignore" {
         let mut preview = output.clone();
         preview["decision"] = json!("reply");
@@ -452,6 +456,7 @@ pub async fn simulate(s: &App, v: &Value) -> R<Value> {
     pacing::apply(&cfg, &input, &mut judged, (elapsed, 0, 0), traffic);
     threads::apply(&cfg, &input, &mut judged);
     input["evaluate_only"] = json!(false);
+    judged["recall"] = crate::memories::recall(&mut cfg, &input, &judged).await;
     let mut result = decision(&judged, chat);
     if preview && judged["decision"] == "reply" {
         let reply = compose(s, &cfg, &input, &judged).await?;
@@ -531,6 +536,7 @@ pub fn decision(v: &Value, chat: &str) -> Value {
         "skill_id",
         "skill_status",
         "skill_run_id",
+        "recall",
         "semantic_candidate",
         "semantic_reason",
         "session_state",

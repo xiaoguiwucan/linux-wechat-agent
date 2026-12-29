@@ -103,6 +103,44 @@ pub(super) async fn watch() {
     }
 }
 
+// Keep the workspace event log and delivery receipts on their original
+// schedules. Only a verified group's incoming memory projection can opt in
+// to a longer window. Older installations do not have config.rules yet.
+fn retention(records: Option<&Connection>) -> rusqlite::Result<HashMap<String, i64>> {
+    let mut overrides = HashMap::new();
+    let Some(db) = records else {
+        return Ok(overrides);
+    };
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='config')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(overrides);
+    }
+    let raw = db
+        .query_row("SELECT v FROM config WHERE k='rules'", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?;
+    if let Some(raw) = raw {
+        let rules = serde_json::from_str::<Vec<serde_json::Value>>(&raw)
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        for rule in rules {
+            let policy = &rule["policy"];
+            if policy["recall_enabled"] == false {
+                continue;
+            }
+            if let (Some(title), Some(days @ 31..=365)) =
+                (rule["chat"].as_str(), policy["recall_days"].as_i64())
+            {
+                overrides.insert(title.to_owned(), days);
+            }
+        }
+    }
+    Ok(overrides)
+}
+
 fn project(
     root: &Path,
     records: Option<&Connection>,
@@ -111,7 +149,11 @@ fn project(
 ) -> rusqlite::Result<()> {
     let mut db = open(root)?;
     let stamp = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
-    let cutoff = now - 30 * 86400;
+    let extended = retention(records)?
+        .into_iter()
+        .filter(|(title, _)| groups.contains_key(title))
+        .map(|(title, days)| (workspace_id(&title), days))
+        .collect::<HashMap<_, _>>();
     let mut active = db
         .prepare("SELECT chat FROM workspace_progress WHERE active=1")?
         .query_map([], |r| r.get::<_, String>(0))?
@@ -125,6 +167,7 @@ fn project(
     // Old, now ambiguous rooms stay available for inspection only.
     for (title, members) in groups {
         let id = workspace_id(&title);
+        let cutoff = now - extended.get(&id).copied().unwrap_or(30) * 86400;
         active.remove(&id);
         let progress: Option<(i64, String, bool)> = db
             .query_row(
@@ -219,13 +262,29 @@ fn project(
     for id in active {
         db.execute("UPDATE workspace_progress SET active=0 WHERE chat=?1", [id])?;
     }
+    let stored = db
+        .prepare("SELECT chat,days FROM workspace_retention")?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+    let tx = db.transaction()?;
+    if stored != extended {
+        tx.execute("DELETE FROM workspace_retention", [])?;
+        for (chat, days) in extended {
+            tx.execute(
+                "INSERT INTO workspace_retention(chat,days) VALUES(?1,?2)",
+                params![chat, days],
+            )?;
+        }
+    }
     // Keep explicitly stored images and user uploads for gallery and backup.
-    db.execute(
+    tx.execute(
         "DELETE FROM messages WHERE create_time<?1 AND source_message_db='workspace'
+        AND NOT EXISTS(SELECT 1 FROM workspace_retention w WHERE w.chat=messages.chat_username
+                        AND messages.create_time>=?2-w.days*86400)
         AND NOT EXISTS (SELECT 1 FROM message_media mm WHERE mm.message_uid=messages.message_uid)",
-        [cutoff],
+        [now - 30 * 86400, now],
     )?;
-    Ok(())
+    tx.commit()
 }
 
 #[cfg(test)]
@@ -322,6 +381,35 @@ mod tests {
             .unwrap(),
             2
         );
+    }
+
+    #[test]
+    fn recall_retention_extends_only_the_selected_projection() {
+        let (tmp, dir, log) = setup();
+        let root = tmp.path();
+        refresh(root, &dir, 111).unwrap();
+        log.execute_batch("CREATE TABLE config(k TEXT PRIMARY KEY,v TEXT)")
+            .unwrap();
+        let store = |enabled: bool| {
+            let rules =
+                json!([{"chat":"值班群","policy":{"recall_days":60,"recall_enabled":enabled}}]);
+            log.execute(
+                "INSERT OR REPLACE INTO config VALUES ('rules',?1)",
+                [rules.to_string()],
+            )
+            .unwrap();
+            refresh(root, &dir, 111 + 31 * 86400).unwrap();
+            open(root)
+                .unwrap()
+                .query_row(
+                    "SELECT count(*),coalesce(min(chat_display_name),'') FROM messages",
+                    [],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+                )
+                .unwrap()
+        };
+        assert_eq!(store(true), (2, "值班群".into()));
+        assert_eq!(store(false), (0, "".into()));
     }
 
     #[test]

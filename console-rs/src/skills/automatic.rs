@@ -253,24 +253,50 @@ pub(crate) async fn reply(s: &crate::App, cfg: &Value, input: &Value, d: &Value)
                 .await
             }
             IMAGE => {
-                if group.is_empty()
-                    || set["auto_analyze_image_messages"] != true
-                    || !set["auto_analyze_chats"]
-                        .as_array()
-                        .is_some_and(|v| v.iter().any(|g| g == &group))
-                {
+                if group.is_empty() || cfg["image_analyze"] != true {
                     return Err("本群没有开启图片分析".into());
                 }
-                let (mime, data, uid) = crate::photos::recent_image(chat, text(input, "sender"))?;
+                let rule = s.store.for_chat(chat).await?.ok_or("本群规则不存在")?;
+                let set = crate::vision::settings(chat, cfg)?;
+                let (mime, data, uid) =
+                    crate::photos::recent_image(chat, text(input, "sender"), cfg).await?;
                 p["message_uid"] = json!(uid);
+                let hit = crate::photos::cached_reply(&group, &uid, &set, &data).await;
+                // Capture and model deduplication can both suspend. Require the
+                // same grant just before passing bytes to the selected model.
+                let now = s.store.for_chat(chat).await?.ok_or("本群规则已移除")?;
+                let fresh = crate::policy::merged(s, chat, &now.policy).await?;
+                crate::policy::available(&fresh)?;
+                if now.mode == "off"
+                    || json!(now) != json!(rule)
+                    || fresh["image_analyze"] != true
+                    || crate::vision::settings(chat, &fresh)? != set
+                    || automatic(IMAGE)?.1 != sig
+                    || crate::scope::group_id(chat)? != group
+                    || crate::discovery::ambiguous(chat)
+                    || crate::directory::ambiguous_sender(chat, text(input, "sender"))
+                {
+                    return Err("图片授权已变化，未继续调用模型".into());
+                }
+                crate::photos::confirm_selection(chat, text(input, "sender"), None, &uid)?;
+                if let Some(caption) = hit {
+                    return Ok((caption, Vec::new()));
+                }
                 image_data(s, &Value::Null, &set, &mime, data, None).await
             }
             _ => unreachable!(),
         }
     };
-    let raw = tokio::time::timeout(Duration::from_secs(10), call)
-        .await
-        .unwrap_or_else(|_| Err("技能执行超时".into()));
+    let raw = tokio::time::timeout(
+        Duration::from_secs(if id == IMAGE {
+            cfg["image_timeout_seconds"].as_u64().unwrap_or(45) + 1
+        } else {
+            10
+        }),
+        call,
+    )
+    .await
+    .unwrap_or_else(|_| Err("技能执行超时".into()));
     let mut body = None;
     let result = raw.and_then(|(mut data, files)| {
         body = Some(digest(id, &data)?);

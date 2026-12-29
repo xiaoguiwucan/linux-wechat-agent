@@ -1,9 +1,9 @@
 x-agent-image: &agent-image
-  image: ${WECHAT_AGENT_IMAGE:-linux-wechat-agent:0.14.0}
+  image: ${WECHAT_AGENT_IMAGE:-linux-wechat-agent:0.15.0}
   pull_policy: never
 
 x-workspace-image: &workspace-image
-  image: ${WECHAT_WORKSPACE_IMAGE:-linux-wechat-workspace:0.14.0}
+  image: ${WECHAT_WORKSPACE_IMAGE:-linux-wechat-workspace:0.15.0}
   pull_policy: ${WECHAT_WORKSPACE_PULL_POLICY:-build}
   build:
     context: .
@@ -17,6 +17,22 @@ x-workspace-image: &workspace-image
       VITE_WECHAT_URL: ${VITE_WECHAT_URL:-}
 
 services:
+  wechat-vision:
+    profiles: ["vision"]
+    image: linux-wechat-vision:b9000
+    platform: linux/amd64
+    build: ./vision
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    cpus: "2.7"
+    mem_limit: 5g
+    volumes:
+      - ./vision/models:/model:ro
+    command: ["--model", "/model/Qwen3VL-2B-Instruct-Q4_K_M.gguf", "--mmproj", "/model/mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf", "--host", "0.0.0.0", "--port", "8080", "--alias", "qwen3-vl-2b", "-c", "4096", "-t", "3", "-ngl", "0", "--parallel", "1", "--image-max-tokens", "512", "--no-webui"]
+
   wechat-controller-install:
     <<: *workspace-image
     command: ["install-controller"]
@@ -144,6 +160,8 @@ services:
       - RUNTIME_DIR=/runtime
       - WORKSPACE_DATA=/data
       - CONSOLE_CONFIG=/runtime/agent-console/config.json
+      - WECHAT_VISION_BASE_URL=${WECHAT_VISION_BASE_URL:-http://wechat-vision:8080/v1}
+      - WECHAT_VISION_MODEL=${WECHAT_VISION_MODEL:-qwen3-vl-2b}
       - MODEL_ALLOWED_ORIGINS=${MODEL_ALLOWED_ORIGINS:-}
       - WORKSPACE_ROSTER_REFRESH_SECS=${WORKSPACE_ROSTER_REFRESH_SECS:-1800}
       - PELORUS_BASE_URL=http://wechat-selkies:3000

@@ -27,6 +27,7 @@ mod scope;
 mod skills;
 mod store;
 mod vault;
+mod vision;
 mod workspace;
 use axum::{
     body::to_bytes,
@@ -82,6 +83,7 @@ async fn view(
             }
             Err(e) => Err(e),
         },
+        "diagnostics" => vision::diagnostics(&s, text(&params, "chat")).await,
         "policy" => policy::settings(&s, text(&params, "chat")).await,
         "overview" => {
             let (a, d, r, models) = tokio::join!(
@@ -144,6 +146,8 @@ async fn update(
         }
         "models" => s.models.save(v).await,
         "capture" => workspace::capture(&s, &v).await,
+        "group-runtime" => vision::save(&s, &v).await,
+        "diagnostics" => vision::test(&s, text(&v, "chat")).await,
         "rule" => workspace::configure(&s, v).await,
         "remove-rule" => workspace::manage(&s, Some(text(&v, "chat"))).await,
         "stop-all" => workspace::manage(&s, None).await,

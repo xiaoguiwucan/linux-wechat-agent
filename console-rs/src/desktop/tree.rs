@@ -475,7 +475,7 @@ pub(crate) struct Hint {
     pub body: String,
 }
 
-pub(crate) fn session_hint(raw: &str, self_name: &str) -> Option<(Hint, bool, bool)> {
+fn preview_fields(raw: &str) -> Option<(&str, &str, bool, bool)> {
     let paired = MENTION_BADGES.find(raw);
     let badge = paired.or_else(|| PREVIEW_BADGE.find(raw));
     let line = badge.map_or(raw, |m| &raw[m.end()..]);
@@ -489,26 +489,38 @@ pub(crate) fn session_hint(raw: &str, self_name: &str) -> Option<(Hint, bool, bo
         || sender.chars().any(char::is_control)
         || body.trim().is_empty()
         || body.chars().count() > 2000
-        || matches!(
-            body,
-            "[图片]"
-                | "[Image]"
-                | "[视频]"
-                | "[Video]"
-                | "[语音]"
-                | "[Voice]"
-                | "[动画表情]"
-                | "[表情]"
-                | "[Sticker]"
-                | "[文件]"
-                | "[File]"
-        )
     {
+        return None;
+    }
+    Some((sender, body, badge.is_some(), paired.is_some()))
+}
+
+pub(crate) fn image_hint(raw: &str) -> Option<&str> {
+    let (sender, body, _, _) = preview_fields(raw)?;
+    matches!(body.trim_end(), "[图片]" | "[Image]").then_some(sender)
+}
+
+pub(crate) fn session_hint(raw: &str, self_name: &str) -> Option<(Hint, bool, bool)> {
+    let (sender, body, badge, paired) = preview_fields(raw)?;
+    if matches!(
+        body.trim_end(),
+        "[图片]"
+            | "[Image]"
+            | "[视频]"
+            | "[Video]"
+            | "[语音]"
+            | "[Voice]"
+            | "[动画表情]"
+            | "[表情]"
+            | "[Sticker]"
+            | "[文件]"
+            | "[File]"
+    ) {
         return None;
     }
     let priority = native_mention_name(body).is_some_and(|name| {
         if self_name.is_empty() {
-            paired.is_some() && UNREAD.captures(raw).is_some_and(|m| &m[1] == "1")
+            paired && UNREAD.captures(raw).is_some_and(|m| &m[1] == "1")
         } else {
             name == self_name
         }
@@ -518,7 +530,7 @@ pub(crate) fn session_hint(raw: &str, self_name: &str) -> Option<(Hint, bool, bo
             sender: sender.to_owned(),
             body: body.to_owned(),
         },
-        badge.is_some(),
+        badge,
         priority,
     ))
 }
@@ -596,6 +608,26 @@ fn messages(
             .map_or((text, None, None), |(body, target, snippet)| {
                 (body, Some(target.to_owned()), Some(snippet.to_owned()))
             });
+        // Qt 4.x names a native image row "图片" but renders "[图片] "
+        // in the matching sidebar preview. A literal short text remains text.
+        let text = match text {
+            "图片" | "Image"
+                if item["bounds"]["h"].as_i64().is_some_and(|h| h >= 72)
+                    && quoted_target.is_none()
+                    && session.preview.trim_end().ends_with(if text == "图片" {
+                        "[图片]"
+                    } else {
+                        "[Image]"
+                    }) =>
+            {
+                if text == "图片" {
+                    "[图片]"
+                } else {
+                    "[Image]"
+                }
+            }
+            _ => text,
+        };
         let kind = match text {
             s if short && s.ends_with("撤回了一条消息") => "system",
             "[图片]" | "[Image]" => "image",
@@ -624,6 +656,11 @@ fn messages(
         let preview = match quoted(preview) {
             Some((first, target)) if last.quoted_target.as_deref() == Some(target) => first,
             _ => preview,
+        };
+        let preview = if last.kind == "image" {
+            preview.trim_end_matches([' ', '\t', '　'])
+        } else {
+            preview
         };
         if last.kind != "system" && single_line(&last.text) && single_line(preview) {
             let prefix = preview.strip_suffix(&last.text).unwrap_or("").trim_end();

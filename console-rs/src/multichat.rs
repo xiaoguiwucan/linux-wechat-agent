@@ -3,7 +3,7 @@
 
 use crate::{
     burst::{Batch, Intervals, Options, Turn},
-    desktop::{session_hint, Desktop, Hint},
+    desktop::{image_hint, session_hint, Desktop, Hint},
     store::Rule,
     workspace::text,
 };
@@ -37,6 +37,8 @@ struct Chat {
     displayed: Option<Hint>,
     unread: u64,
     pending: Option<Pending>,
+    image: Option<(String, String)>,
+    image_pending: bool,
     intervals: Intervals,
     activity: VecDeque<Instant>,
     ahead: VecDeque<(Hint, Instant)>,
@@ -62,6 +64,8 @@ pub(crate) struct Scheduler {
     // normal groups, even when the sidebar reorders itself on each message.
     cursor: [usize; 2],
     last_priority: bool,
+    image_cursor: usize,
+    hold_image: bool,
 }
 
 fn lines(frame: &Value) -> Vec<String> {
@@ -198,7 +202,7 @@ impl Scheduler {
                 let Some(slot) = self.chats.get(&rule.chat) else {
                     return true;
                 };
-                if slot.pending.is_some() || !slot.ahead.is_empty() {
+                if slot.pending.is_some() || slot.image_pending || !slot.ahead.is_empty() {
                     return true;
                 }
                 let Some(row) = rows.iter().find(|s| s["name"] == rule.chat) else {
@@ -272,12 +276,23 @@ impl Scheduler {
             .map(|(r, v, _)| (r, v)))
     }
 
-    /// Caller serializes this with workspace writes and passes only enabled
-    /// rules. Release the workspace lock before any planner or model request.
+    #[cfg(test)]
     pub(crate) async fn next_turn(
         &mut self,
         desktop: &Desktop,
         rules: &[Rule],
+    ) -> Result<Option<(Rule, Value, Vec<Turn>)>, String> {
+        self.capture(desktop, rules, &BTreeMap::new(), |_| {}).await
+    }
+
+    /// Continue observing full lanes while allowing another group to advance.
+    /// The caller owns the workspace lock only through capture and selection.
+    pub(crate) async fn capture(
+        &mut self,
+        desktop: &Desktop,
+        rules: &[Rule],
+        full: &BTreeMap<String, bool>,
+        observe: impl Fn(&Value),
     ) -> Result<Option<(Rule, Value, Vec<Turn>)>, String> {
         if rules.is_empty() {
             *self = Self::default();
@@ -291,13 +306,43 @@ impl Scheduler {
             }
         };
         self.observe(&frame, rules);
-        self.idle = if self.chats.values().any(|c| c.pending.is_some()) {
+        observe(&frame);
+        self.idle = if self
+            .chats
+            .values()
+            .any(|c| c.pending.is_some() || c.image_pending)
+        {
             0
         } else {
             self.idle.saturating_add(1)
         };
         self.cadence = rules.iter().map(|r| Options::from_rule(r).cadence()).min();
-        let Some(index) = self.choose(rules) else {
+        if self.hold_image {
+            // Let the queued original-image capture obtain the desktop before
+            // switching away. Only applies on the first sight of a new image.
+            return Ok(None);
+        }
+        let Some(index) = self.choose(rules, full) else {
+            // Photos never enter text resolution. Prioritize ready text,
+            // then inspect at most one fresh named image in a visible room.
+            if !self.paused && self.late == 0 {
+                for offset in 0..rules.len() {
+                    let index = (self.image_cursor + offset) % rules.len();
+                    let name = &rules[index].chat;
+                    let Some(slot) = self.chats.get_mut(name) else {
+                        continue;
+                    };
+                    if !slot.visible || slot.active || !slot.image_pending {
+                        continue;
+                    }
+                    slot.image_pending = false;
+                    self.image_cursor = index + 1;
+                    let selected = desktop.inspect_session(&frame, name).await?;
+                    observe(&selected);
+                    self.observe(&selected, rules);
+                    break;
+                }
+            }
             return Ok(None);
         };
         let rule = &rules[index];
@@ -305,7 +350,10 @@ impl Scheduler {
             frame
         } else {
             match desktop.inspect_session(&frame, &rule.chat).await {
-                Ok(selected) => selected,
+                Ok(selected) => {
+                    observe(&selected);
+                    selected
+                }
                 Err(error) => {
                     // No replay after a changed window, failed inspection or
                     // an ambiguous click. Keep all other groups' observations.
@@ -355,6 +403,7 @@ impl Scheduler {
     }
 
     fn observe(&mut self, frame: &Value, rules: &[Rule]) {
+        self.hold_image = false;
         let instant = self.now();
         let window = frame["window_id"].as_u64();
         let stale = self.paused
@@ -418,6 +467,7 @@ impl Scheduler {
                 slot.active = false;
                 slot.visible = false;
                 slot.hidden = true;
+                slot.image_pending = false;
                 slot.ahead.clear();
                 slot.status = "等待新消息将会话带入列表";
                 continue;
@@ -452,6 +502,27 @@ impl Scheduler {
                 .and_then(|(item, _, _)| slot.previous.replace(item.clone()));
             let old_unread = slot.unread;
             slot.unread = row["unread"].as_u64().unwrap_or_default();
+            let image = image_hint(text(row, "preview"))
+                .filter(|sender| {
+                    rule.mode != "off"
+                        && rule.policy["image_capture"] == true
+                        && !matches!(*sender, "我" | "自己" | "Me" | "You")
+                        && !sender.eq_ignore_ascii_case(&rule.self_name)
+                        && recent_clock(clock)
+                })
+                .map(|sender| (sender.to_owned(), clock.to_owned()));
+            let changed = slot.image != image || slot.unread > old_unread;
+            let fresh = image.is_some() && changed;
+            slot.image = image;
+            if foreground && fresh && tail(frame).is_some_and(|r| r["kind"] == "image") {
+                self.hold_image = true;
+            }
+            slot.image_pending = !foreground
+                && slot.image.is_some()
+                && (slot.image_pending || (fresh && (known || promoted)));
+            if slot.image_pending {
+                slot.status = "等待核对图片消息";
+            }
             slot.ahead
                 .retain(|(_, at)| instant.saturating_duration_since(*at) < Duration::from_secs(2));
             if !known && !promoted && slot.pending.is_none() {
@@ -646,7 +717,7 @@ impl Scheduler {
             .collect();
     }
 
-    fn choose(&mut self, rules: &[Rule]) -> Option<usize> {
+    fn choose(&mut self, rules: &[Rule], full: &BTreeMap<String, bool>) -> Option<usize> {
         let instant = self.now();
         // Do not abandon a just-observed message while its preview catches up.
         if self.paused || self.late > 0 {
@@ -656,6 +727,11 @@ impl Scheduler {
             let cursor = &mut self.cursor[usize::from(priority)];
             for step in 0..rules.len() {
                 let index = (*cursor + step) % rules.len();
+                if let Some(can_admit_direct) = full.get(&rules[index].chat) {
+                    if !priority || !can_admit_direct {
+                        continue;
+                    }
+                }
                 let slot = self.chats.get(&rules[index].chat)?;
                 if !slot.visible || !slot.ahead.is_empty() {
                     continue;

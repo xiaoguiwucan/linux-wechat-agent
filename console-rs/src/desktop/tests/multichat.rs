@@ -7,6 +7,208 @@ const B: &str = "演练乙群";
 const FIRST: &str = "小禾: 好的";
 const SECOND: &str = "小叶: 早";
 
+#[tokio::test]
+async fn native_photo_preview_only_inspects_the_opted_in_room_once_and_never_starts_a_text_turn() {
+    let mut now = chrono::Local::now();
+    if now.offset().local_minus_utc() == 0
+        && std::env::var("TZ").is_ok_and(|tz| tz == "Asia/Shanghai")
+    {
+        now += chrono::Duration::hours(8);
+    }
+    let clock = now.format("%H:%M").to_string();
+    for enabled in [false, true] {
+        let (desktop, shared) = local().await;
+        let mut scheduler = Scheduler::default();
+        let mut rules = rules();
+        rules[1].policy["image_capture"] = json!(enabled);
+        display(&shared, screen(A, FIRST, SECOND, &["好的"]), None);
+        assert!(scheduler
+            .next_turn(&desktop, &rules)
+            .await
+            .unwrap()
+            .is_none());
+        let mut source = screen(A, FIRST, "[1条] 小叶: [图片] ", &["好的"]);
+        let mut target = screen(B, FIRST, "小叶: [图片] ", &["早", "图片"]);
+        for frame in [&mut source, &mut target] {
+            let row = &mut frame["tree"]["children"][3]["children"][1]["name"];
+            *row = json!(row.as_str().unwrap().replace("09:18", &clock));
+        }
+        display(&shared, source, Some(target));
+        let seen = std::cell::Cell::new(false);
+        for _ in 0..3 {
+            let batch = scheduler
+                .capture(&desktop, &rules, &Default::default(), |frame| {
+                    if frame["active"] == B {
+                        assert_eq!(frame["messages"][1]["kind"], "image");
+                        assert_eq!(frame["messages"][1]["sender"], "小叶");
+                        seen.set(true);
+                    }
+                })
+                .await
+                .unwrap();
+            assert!(batch.is_none());
+        }
+        assert_eq!(seen.get(), enabled);
+        assert_eq!(shared.lock().unwrap().actions.len(), usize::from(enabled));
+    }
+}
+
+async fn wait_for_phase(f: &MonitorFixture, rules: &[Rule], chat: &str, phase: &str) {
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let status = f.app.monitor.lock().await.groups(rules);
+            if status[chat]["async"]["phase"] == phase {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn asynchronous_rooms_send_b_while_a_waits_then_reverify_a_without_replay() {
+    use crate::workspace::{dispatch, poll};
+    let f = monitor_fixture().await;
+    let mut rules = rules();
+    for (rule, delay) in rules.iter_mut().zip([3.0, 0.0]) {
+        rule.policy["dynamic_delay"] = json!(false);
+        rule.policy["send_delay_min_seconds"] = json!(delay);
+        rule.policy["send_delay_max_seconds"] = json!(delay);
+    }
+    f.app.store.save_rules(&rules).await.unwrap();
+    display(&f.shared, screen(A, FIRST, SECOND, &["好的"]), None);
+    poll(&f.app).await.unwrap();
+    let a = "@小风\u{2005}甲群的问题";
+    let b = "@小风\u{2005}乙群的问题";
+    let first = format!("甲: {a}");
+    let second = format!("乙: {b}");
+    display(&f.shared, screen(A, &first, SECOND, &["好的", a]), None);
+    let mut slow = dispatch(&f.app).await.unwrap().unwrap();
+    wait_for_phase(&f, &rules, A, "delay").await;
+    display(
+        &f.shared,
+        screen(A, &first, &format!("[1条] {second}"), &["好的", a]),
+        Some(screen(B, &first, &second, &["早", b])),
+    );
+    let fast = dispatch(&f.app).await.unwrap().unwrap();
+    fast.await.unwrap().unwrap();
+    assert!(matches!(
+        slow.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    let records = f.app.store.summary().await.unwrap();
+    assert_eq!(records["items"].as_array().unwrap().len(), 1);
+    assert_eq!(records["items"][0]["chat"], B);
+    assert_eq!(records["items"][0]["state"], "confirmed");
+    f.shared.lock().unwrap().on_select = Some(screen(A, &first, "我：模拟答复", &["好的", a]));
+    slow.await.unwrap().unwrap();
+    poll(&f.app).await.unwrap();
+    let records = f.app.store.summary().await.unwrap();
+    assert_eq!(records["items"].as_array().unwrap().len(), 2);
+    assert_eq!(records["items"][0]["chat"], A);
+    assert_eq!(records["items"][0]["state"], "confirmed");
+    let groups = f.app.monitor.lock().await.groups(&rules);
+    for chat in [A, B] {
+        assert_eq!(groups[chat]["async"]["completed"], 1);
+        assert_eq!(groups[chat]["async"]["failed"], 0);
+        assert_eq!(groups[chat]["last_decision"]["lane"], "direct");
+        assert_eq!(groups[chat]["last_decision"]["delivery"], "confirmed");
+    }
+    assert_eq!(f.requests.lock().unwrap().len(), 2);
+    f.server.abort();
+}
+
+#[tokio::test]
+async fn two_separately_queued_direct_addresses_keep_both_native_quote_recipients() {
+    use crate::workspace::{dispatch, poll};
+    let f = monitor_fixture().await;
+    let mut rules = rules();
+    let p = &mut rules[0].policy;
+    p["dynamic_delay"] = json!(false);
+    p["send_delay_min_seconds"] = json!(0.65);
+    p["send_delay_max_seconds"] = json!(0.65);
+    f.app.store.save_rules(&rules).await.unwrap();
+    display(&f.shared, screen(A, FIRST, SECOND, &["好的"]), None);
+    poll(&f.app).await.unwrap();
+    let a = "@小风\u{2005}甲的问题";
+    let b = "＠小风\u{2005}乙的问题";
+    display(
+        &f.shared,
+        screen(A, &format!("甲: {a}"), SECOND, &["好的", a]),
+        None,
+    );
+    let active = dispatch(&f.app).await.unwrap().unwrap();
+    wait_for_phase(&f, &rules, A, "delay").await;
+    display(
+        &f.shared,
+        screen(A, &format!("乙: {b}"), SECOND, &["好的", a, b]),
+        None,
+    );
+    let queued = dispatch(&f.app).await.unwrap().unwrap();
+    assert_eq!(f.requests.lock().unwrap().len(), 1);
+    active.await.unwrap().unwrap();
+    queued.await.unwrap().unwrap();
+    poll(&f.app).await.unwrap();
+    let decisions = f.app.store.decisions(A.into()).await.unwrap();
+    let items = decisions["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    for (decision, sender) in items.iter().zip(["乙", "甲"]) {
+        assert_eq!(decision["sender"], sender);
+        assert_eq!(decision["quote_target"], sender);
+        assert_eq!(decision["delivery"], "confirmed");
+    }
+    assert_eq!(f.requests.lock().unwrap().len(), 2);
+    f.server.abort();
+}
+
+#[tokio::test]
+async fn disabling_a_room_cancels_its_active_delay_and_pending_turn_before_typing() {
+    use crate::workspace::{dispatch, poll};
+    let f = monitor_fixture().await;
+    let mut rules = rules();
+    let p = &mut rules[0].policy;
+    p["dynamic_delay"] = json!(false);
+    p["send_delay_min_seconds"] = json!(45);
+    p["send_delay_max_seconds"] = json!(45);
+    f.app.store.save_rules(&rules).await.unwrap();
+    display(&f.shared, screen(A, FIRST, SECOND, &["好的"]), None);
+    poll(&f.app).await.unwrap();
+    let a = "@小风\u{2005}甲的问题";
+    let b = "@小风\u{2005}乙的问题";
+    display(
+        &f.shared,
+        screen(A, &format!("甲: {a}"), SECOND, &["好的", a]),
+        None,
+    );
+    let active = dispatch(&f.app).await.unwrap().unwrap();
+    wait_for_phase(&f, &rules, A, "delay").await;
+    display(
+        &f.shared,
+        screen(A, &format!("乙: {b}"), SECOND, &["好的", a, b]),
+        None,
+    );
+    let queued = dispatch(&f.app).await.unwrap().unwrap();
+    let groups = f.app.monitor.lock().await.groups(&rules);
+    assert_eq!(groups[A]["async"]["priority_queued"], 1);
+    assert_eq!(groups[B]["async"]["queued"], 0);
+    f.app.monitor.lock().await.invalidate(A);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        assert!(active.await.unwrap().is_err());
+        assert!(queued.await.unwrap().is_err());
+    })
+    .await
+    .unwrap();
+    assert_eq!(f.requests.lock().unwrap().len(), 1);
+    assert!(f.shared.lock().unwrap().actions.is_empty());
+    assert_eq!(
+        f.app.store.decisions(A.into()).await.unwrap()["items"][0]["delivery"],
+        "cancelled"
+    );
+    f.server.abort();
+}
+
 fn rules() -> [Rule; 2] {
     [A, B].map(|chat| Rule {
         chat: chat.to_owned(),

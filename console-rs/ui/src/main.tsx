@@ -46,6 +46,7 @@ import { Groups } from './Groups'
 import { Inbox } from './Inbox'
 import { Talk } from './Talk'
 import { Persona } from './Persona'
+import { Diagnostics } from './Diagnostics'
 import { Notifications } from './Notifications'
 import { ReplyLab } from './ReplyLab'
 import { DataVault } from './DataVault'
@@ -70,6 +71,7 @@ const items = [
   { id: 'photos', name: '照片库', icon: Images, area: '数据与扩展' },
   { id: 'tools', name: '扩展中心', icon: Boxes, area: '数据与扩展' },
   { id: 'skills', name: '技能管理', icon: Puzzle, area: '数据与扩展' },
+  { id: 'diagnostics', name: '功能诊断', icon: Activity, area: '系统管理' },
   { id: 'notifications', name: '通知设置', icon: Bell, area: '系统管理' },
   { id: 'services', name: '服务状态', icon: Activity, area: '系统管理' },
   { id: 'logs', name: '运行日志', icon: ScrollText, area: '系统管理' },
@@ -84,7 +86,7 @@ const groups = [
   ['automation', 'talk', 'persona', 'models', 'test'],
   ['memory', 'database', 'photos'],
   ['tools', 'skills'],
-  ['settings', 'notifications', 'services', 'logs'],
+  ['settings', 'diagnostics', 'notifications', 'services', 'logs'],
 ]
 const parents = Object.fromEntries(groups.flatMap(([first, ...others]) => others.map((id) => [id, first])))
 const keywords: Record<string, string> = {
@@ -94,6 +96,7 @@ const keywords: Record<string, string> = {
   models: '大模型 API DeepSeek 密钥',
   settings: '夜间 自动登录 守护 重启',
   tools: '工具 搜索 联网 技能',
+  diagnostics: '诊断 原图 图片 视觉 召回 长期记忆 队列 异步',
   services: '诊断 健康 同步',
 }
 const quickItems = [
@@ -680,6 +683,7 @@ function App() {
           {id === 'tools' && <Tools />}
           {id === 'talk' && <Talk notify={notify} />}
           {id === 'persona' && <Persona notify={notify} />}
+          {id === 'diagnostics' && <Diagnostics notify={notify} />}
           {id === 'notifications' && <Notifications notify={notify} />}
           {id === 'test' && <ReplyLab notify={notify} />}
           {id === 'memory' && <MemoryHub notify={notify} />}

@@ -9,6 +9,7 @@ pub(crate) use task::departure::commute;
 #[cfg(test)]
 mod tests;
 mod voice;
+pub(crate) use voice::recall_query;
 
 use crate::models::Models;
 use language::{Call, Relation};

@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+mod recall;
+pub(crate) use recall::recall;
 type Row = Map<String, Value>;
 static READY: AtomicBool = AtomicBool::new(false);
 
@@ -88,6 +90,11 @@ fn table_cols(c: &Connection, t: &str) -> Vec<String> {
 fn ensure_schema(c: &Connection) -> Result<(), String> {
     c.execute_batch(SCHEMA).map_err(db)?;
     let mut extra = vec![
+        (
+            "ai_people_profiles",
+            "source_message_uids",
+            "TEXT NOT NULL DEFAULT '[]'",
+        ),
         ("ai_facts", "review_note", "TEXT NOT NULL DEFAULT ''"),
         ("ai_facts", "reviewed_at", "TEXT"),
         ("ai_facts", "evidence_json", "TEXT NOT NULL DEFAULT '[]'"),
@@ -844,6 +851,25 @@ fn merged(
     Ok(json!(v).to_string())
 }
 
+// Honor manual corrections and tombstones even if a later batch contains
+// the same historical text. An explicit activation permits extraction again.
+fn reviewed(c: &Connection, kind: &str, id: &str, chat: &str) -> Result<bool, String> {
+    let last = c
+        .prepare_cached(
+            "SELECT action FROM ai_memory_review_events
+        WHERE kind=?1 AND item_id=?2 AND json_extract(before_json,'$.chat_username')=?3
+        ORDER BY event_id DESC LIMIT 1",
+        )
+        .map_err(db)?
+        .query_row([kind, id, chat], |r| r.get::<_, String>(0))
+        .optional()
+        .map_err(db)?;
+    Ok(matches!(
+        last.as_deref(),
+        Some("disable" | "update" | "delete")
+    ))
+}
+
 fn persist(
     c: &mut Connection,
     chat: &str,
@@ -903,6 +929,9 @@ fn persist(
             .filter(|t| *t > 0)
             .collect();
         let id = stable_id(&[chat, &subject, &predicate, &object]);
+        if reviewed(&tx, "fact", &id, chat)? {
+            continue;
+        }
         let src = merged(
             &tx,
             "ai_facts",
@@ -956,6 +985,18 @@ fn persist(
             }
         };
         let id = stable_id(&[chat, &key]);
+        if reviewed(&tx, "person", &id, chat)? {
+            continue;
+        }
+        let sources = merged(
+            &tx,
+            "ai_people_profiles",
+            "source_message_uids",
+            "profile_id",
+            &id,
+            &cite(&pp["source_message_uids"]),
+            50,
+        )?;
         let mut ev = quotes(&pp["evidence"]);
         if ev.is_empty() {
             ev = cite(&pp["source_message_uids"]);
@@ -970,13 +1011,13 @@ fn persist(
             20,
         )?;
         let changed=tx.execute(
-            "INSERT INTO ai_people_profiles (profile_id, chat_username, person_key, display_name, preferences_json, traits_json, evidence_json, confidence, updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+            "INSERT INTO ai_people_profiles (profile_id, chat_username, person_key, display_name, preferences_json, traits_json, evidence_json, confidence, updated_at, source_message_uids)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
              ON CONFLICT(profile_id) DO UPDATE SET display_name=excluded.display_name,
                preferences_json=CASE WHEN excluded.preferences_json='{}' THEN preferences_json ELSE excluded.preferences_json END,
                traits_json=CASE WHEN excluded.traits_json='{}' THEN traits_json ELSE excluded.traits_json END,
-               evidence_json=excluded.evidence_json, confidence=max(confidence, excluded.confidence), updated_at=excluded.updated_at WHERE ai_people_profiles.chat_username=excluded.chat_username",
-            params![id, chat, key, display, obj(&pp["preferences"]), obj(&pp["traits"]), ev, clampf(&pp["confidence"]), now],
+               evidence_json=excluded.evidence_json, source_message_uids=excluded.source_message_uids, confidence=excluded.confidence, updated_at=excluded.updated_at WHERE ai_people_profiles.chat_username=excluded.chat_username",
+            params![id, chat, key, display, obj(&pp["preferences"]), obj(&pp["traits"]), ev, clampf(&pp["confidence"]), now,sources],
         ).map_err(db)?;
         if changed != 1 {
             return Err("记录与其他群组的主键冲突，已撤销写入".into());
@@ -1014,7 +1055,7 @@ fn persist(
         ne += 1;
     }
     let summary = clip(&sv(&p["summary"]), 4000);
-    if !summary.is_empty() {
+    if !summary.is_empty() && !reviewed(&tx, "summary", chat, chat)? {
         let topics: Vec<String> = strs(&p["topics"])
             .iter()
             .take(12)
@@ -1419,6 +1460,10 @@ fn group_recall(query: &str) -> bool {
         "群里聊过",
         "群里刚才",
         "群里说过",
+        "之前群里",
+        "群里最近",
+        "回顾群聊",
+        "群里上次",
     ]
     .iter()
     .any(|term| query.contains(term))
@@ -1439,87 +1484,6 @@ pub(crate) fn explicit_recall(query: &str) -> bool {
         .iter()
         .any(|term| query.contains(term))
 }
-fn build_context(c: &Connection, chat: &str, query: &str, sender: &str) -> Result<String, String> {
-    let mut out = String::new();
-    // Use group summaries only on an explicit request for group history.
-    // Ordinary replies never receive another speaker's facts or profile.
-    if group_recall(query) {
-        let sum: Option<(String, Option<String>)> = c
-        .query_row("SELECT summary, topics_json FROM ai_group_summaries WHERE chat_username=?1 AND status!='disabled'", [chat], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional().map_err(db)?;
-        if let Some((s, t)) = sum {
-            if !s.trim().is_empty() {
-                out.push_str(&format!("【群聊摘要】{}\n", clip(&s, 600)));
-                let topics = strs(&pj(&json!(t.unwrap_or_default()), json!([])));
-                if !topics.is_empty() {
-                    out.push_str(&format!("【近期话题】{}\n", topics.join("、")));
-                }
-            }
-        }
-    }
-    let mut st = c.prepare("SELECT subject, predicate, object FROM ai_facts WHERE chat_username=?1 AND subject=?2 AND status!='disabled' ORDER BY confidence DESC, updated_at DESC LIMIT 300").map_err(db)?;
-    let facts: Vec<(String, String, String)> = st
-        .query_map([chat, sender], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .map_err(db)?
-        .filter_map(Result::ok)
-        .collect();
-    let ts = terms(query);
-    let mut scored: Vec<(usize, usize, &(String, String, String))> = facts
-        .iter()
-        .enumerate()
-        .map(|(i, f)| {
-            let text = format!("{}{}{}", f.0, f.1, f.2).to_lowercase();
-            (
-                ts.iter().filter(|t| text.contains(t.as_str())).count(),
-                i,
-                f,
-            )
-        })
-        .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    if !scored.is_empty() {
-        out.push_str("【相关事实】\n");
-        for (_, _, f) in scored.iter().take(12) {
-            out.push_str(&format!("- {} {} {}\n", f.0, f.1, f.2));
-        }
-    }
-    let mut st = c.prepare("SELECT COALESCE(NULLIF(display_name,''), person_key), traits_json, preferences_json FROM ai_people_profiles WHERE chat_username=?1 AND COALESCE(NULLIF(display_name,''),person_key)=?2 AND status!='disabled' ORDER BY confidence DESC, updated_at DESC LIMIT 2").map_err(db)?;
-    let people: Vec<(String, String, String)> = st
-        .query_map([chat, sender], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .map_err(db)?
-        .filter_map(Result::ok)
-        .collect();
-    if people.len() == 1 {
-        out.push_str("【群成员画像】\n");
-        for (n, t, p) in people {
-            let parts: Vec<String> = [kv(&t), kv(&p)]
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect();
-            out.push_str(&format!(
-                "- {n}：{}\n",
-                if parts.is_empty() {
-                    "暂无详细画像".to_string()
-                } else {
-                    clip(&parts.join("；"), 200)
-                }
-            ));
-        }
-    }
-    Ok(out.trim_end().to_string())
-}
-
-/// Only supply long-term memory belonging to this group and participant.
-pub fn context(chat_id: &str, query: &str, sender: &str) -> String {
-    let chat = chat_id.trim();
-    if chat.is_empty() || sender.trim().is_empty() {
-        return String::new();
-    }
-    open()
-        .and_then(|c| build_context(&c, chat, query, sender))
-        .unwrap_or_default()
-}
-
 // ---------- 路由 ----------
 
 async fn blocking<F: FnOnce() -> Result<Value, String> + Send + 'static>(
@@ -1614,7 +1578,7 @@ mod tests {
         let p = json!({"summary": "讨论出行", "topics": ["出行"],
             "facts": [{"subject": "张三", "predicate": "计划去", "object": "北京", "category": "plan", "confidence": 0.9, "source_message_uids": ["m1", "bogus"], "evidence": "我下周去北京"},
                       {"subject": "", "predicate": "x", "object": "y"}],
-            "people_profiles": [{"person_key": "张三", "traits": {"性格": "外向"}}],
+            "people_profiles": [{"person_key": "张三", "traits": {"性格": "外向"},"source_message_uids":["m1"],"confidence":0.9}],
             "graph_edges": [{"source_node": "张三", "relation": "计划去", "target_node": "北京"}]});
         let r = persist(&mut c, "g1", "测试群", &p, &msgs, "2026-01-01T00:00:00Z").unwrap();
         assert_eq!(
@@ -1631,12 +1595,25 @@ mod tests {
             "SELECT COUNT(*), MAX(source_message_uids), MAX(evidence_json), MAX(first_seen_time) FROM ai_facts", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
         assert_eq!((n, uids.as_str(), first), (1, "[\"m1\"]", 100));
         assert!(ev.contains("北京"));
-        let ctx = build_context(&c, "g1", "群里之前说北京怎么样", "张三").unwrap();
-        assert!(ctx.contains("计划去 北京") && ctx.contains("讨论出行") && ctx.contains("外向"));
-        let isolated = build_context(&c, "g1", "北京怎么样", "李四").unwrap();
+        let archive = Connection::open_in_memory().unwrap();
+        archive.execute_batch("CREATE TABLE messages(message_uid TEXT PRIMARY KEY,chat_username TEXT,sender TEXT,create_time INTEGER,message_content TEXT);
+        INSERT INTO messages VALUES('m1','g1','张三',100,'我下周去北京'),('m2','g1','张三',200,'好的');").unwrap();
+        let context = |query: &str, sender: &str| {
+            recall::fixture_context(&c, &archive, "g1", query, sender, 201)
+        };
+        let ctx = context("群里之前说北京怎么样，我的性格呢", "张三");
+        assert!(
+            ctx.contains("计划去 北京") && ctx.contains("讨论出行") && ctx.contains("外向"),
+            "{ctx}"
+        );
+        let isolated = context("北京怎么样", "李四");
         assert!(isolated.is_empty(), "{isolated}");
-        let personal = build_context(&c, "g1", "北京怎么样", "张三").unwrap();
-        assert!(personal.contains("外向") && !personal.contains("讨论出行"));
+        let personal = context("北京怎么样", "张三");
+        assert!(
+            personal.contains("计划去 北京")
+                && !personal.contains("外向")
+                && !personal.contains("讨论出行")
+        );
         let row = rows(&c, "SELECT * FROM ai_people_profiles", &[])
             .unwrap()
             .remove(0);
@@ -1698,7 +1675,17 @@ mod tests {
         let r = mutate_at(&mut db, &p, "A").unwrap();
         assert_eq!(r["item"]["summary"], "交接班");
         assert_eq!(r["item"]["status"], "disabled");
-        assert!(build_context(&db, "A", "交接", "张三").unwrap().is_empty());
+        let source = Connection::open_in_memory().unwrap();
+        source.execute_batch("CREATE TABLE messages(message_uid TEXT PRIMARY KEY,chat_username TEXT,sender TEXT,create_time INTEGER,message_content TEXT);
+        INSERT INTO messages VALUES('m1','A','张三',100,'交接');").unwrap();
+        db.execute(
+            "UPDATE ai_group_summaries SET end_time=100,message_count=1 WHERE chat_username='A'",
+            [],
+        )
+        .unwrap();
+        assert!(
+            recall::fixture_context(&db, &source, "A", "群里之前说的交接", "张三", 101).is_empty()
+        );
         assert!(mutate_at(
             &mut db,
             &json!({"kind":"summary","id":"A","action":"activate"}),

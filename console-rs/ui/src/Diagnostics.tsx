@@ -1,0 +1,717 @@
+import { useEffect, useRef, useState } from 'react'
+import {
+  Activity,
+  Bot,
+  BrainCircuit,
+  Camera,
+  CircleCheck,
+  Gauge,
+  Images,
+  ListChecks,
+  RefreshCw,
+  Save,
+  ScanEye,
+  Settings2,
+  Sparkles,
+  Workflow,
+} from 'lucide-react'
+import { api, type Notify } from './api'
+import { BUILTIN_LABELS } from './SkillStudio'
+import { healthLabel, type Readiness } from './SkillHealth'
+import './diagnostics.css'
+
+type Field = boolean | string | number
+type Options = Record<string, Field>
+type Rule = { chat: string; mode: string }
+type Skill = { skill_id: string; name: string; readiness?: Readiness }
+type State = {
+  chat: string
+  version: string
+  expected: Options
+  settings: Options
+  mode: string
+  monitor: {
+    status: string
+    checked: string
+    source?: string
+    async?: {
+      phase: string
+      queued: number
+      oldest_seconds: number
+      completed: number
+      failed: number
+      expired: number
+      rejected: number
+      last_error: string
+      priority_queued: number
+      saturated: boolean
+      last_ms: number
+    }
+  }
+  vision: { model: string; error?: string; automatic: boolean }
+  reply: {
+    paused: boolean
+    sender: boolean
+    agent: boolean
+    allowed: boolean
+    automatic: boolean
+    group: boolean
+  }
+  photos: {
+    status: string
+    captured: number
+    pending: number
+    analyzed: number
+    failed: number
+    last_error?: string
+  }
+  recall?: {
+    seq: number
+    at: string
+    evidence: {
+      count: number
+      status: string
+      reason: string
+      elapsed_ms: number
+      items?: { kind: string; score_pct: number; age_days: number; source_id: string }[]
+    }
+  }
+}
+type Test = { matched: boolean; description: string; elapsed_ms: number; model: string }
+const tabs = [
+  ['overview', '诊断总览', Activity],
+  ['vision', '原图与视觉', ScanEye],
+  ['recall', '长期记忆', BrainCircuit],
+  ['queue', '多群调度', Workflow],
+] as const
+const phase: Record<string, string> = {
+  idle: '空闲',
+  queued: '排队中',
+  planning: '生成中',
+  delay: '等待投递',
+  sending: '发送中',
+}
+const sources: Record<string, string> = {
+  dialogue: '历史对话',
+  fact: '事实',
+  person: '成员画像',
+  event: '事件',
+  group: '群摘要',
+  image: '图片描述',
+}
+const options = [
+  'recall_dialogue',
+  'recall_facts',
+  'recall_people',
+  'recall_events',
+  'recall_group',
+  'recall_images',
+]
+const fmt = (n: number) => (n / 1000).toFixed(1) + ' 秒'
+const msg = (e: unknown) => (e instanceof Error ? e.message : '读取失败，请重试')
+function Indicator({
+  title,
+  state,
+  desc,
+  icon: Icon,
+  onClick,
+  tone = 'plain',
+}: {
+  title: string
+  state: string
+  desc: string
+  icon: typeof Workflow
+  onClick: () => void
+  tone?: string
+}) {
+  return (
+    <button type="button" className="dx-row" onClick={onClick}>
+      <Icon size={19} />
+      <span>
+        <strong>{title}</strong>
+        <small>{desc}</small>
+      </span>
+      <b data-tone={tone}>{state}</b>
+    </button>
+  )
+}
+export function Diagnostics({ notify }: { notify: Notify }) {
+  const target = new URLSearchParams(location.hash.split('?')[1])
+  const [tab, setTab] = useState<string>(tabs.find((t) => t[0] === target.get('tab'))?.[0] || 'overview')
+  const [rules, setRules] = useState<Rule[]>()
+  const [chat, setChat] = useState(target.get('chat') || '')
+  const [data, setData] = useState<State>()
+  const [draft, setDraft] = useState<Options>({})
+  const [skills, setSkills] = useState<Skill[]>()
+  const [err, setErr] = useState('')
+  const [skillErr, setSkillErr] = useState('')
+  const [busy, setBusy] = useState('')
+  const [test, setTest] = useState<Test>()
+  const [stamp, setStamp] = useState('')
+  const [tick, tickNow] = useState(0)
+  const gen = useRef(0)
+  useEffect(() => {
+    let valid = true
+    api<{ rules: Rule[] }>('/v1/rules')
+      .then((v) => {
+        if (!valid) return
+        const list = v.rules.filter((r) => r.chat)
+        setRules(list)
+        setChat((c) => c || list.find((r) => r.mode === 'auto')?.chat || list[0]?.chat || '')
+      })
+      .catch((e) => {
+        if (valid) setErr(msg(e))
+      })
+    api<{ skills: Skill[] }>('/api/skills')
+      .then((v) => {
+        if (valid) {
+          setSkills(v.skills)
+          setSkillErr('')
+        }
+      })
+      .catch((e) => {
+        if (valid) setSkillErr(msg(e))
+      })
+    return () => {
+      valid = false
+    }
+  }, [tick])
+  useEffect(() => {
+    const id = ++gen.current
+    setErr('')
+    setData(undefined)
+    setDraft({})
+    setTest(undefined)
+    if (!chat) return
+    api<State>('/v1/diagnostics?chat=' + encodeURIComponent(chat))
+      .then((v) => {
+        if (gen.current !== id || v.chat !== chat) return
+        setData(v)
+        setDraft(v.settings)
+        setStamp(new Date().toLocaleTimeString('zh-CN', { hour12: false }))
+      })
+      .catch((e) => {
+        if (gen.current === id) setErr(msg(e))
+      })
+    return () => {
+      gen.current++
+    }
+  }, [chat, tick])
+  const diff = Object.fromEntries(Object.entries(draft).filter(([k, v]) => data?.settings[k] !== v))
+  const dirty = Object.keys(diff).length > 0
+  const leave = () => !dirty || window.confirm('离开将丢弃「' + chat + '」未保存的设置，继续吗？')
+  const go = (hash: string) => {
+    if (leave()) location.hash = hash
+  }
+  const move = (id: string) => setTab(id)
+  const run = async (action: 'save' | 'test') => {
+    if (!data || busy || data.chat !== chat) return
+    if (
+      action === 'save' &&
+      draft.image_analyze &&
+      draft.image_engine === 'custom' &&
+      (diff.image_analyze || diff.image_engine || diff.image_capture === true) &&
+      !window.confirm(
+        '启用后将把本群待处理的照片（含已上传的原图）和后续来图交给技能管理中的自定义模型，可能产生费用，确认继续？',
+      )
+    )
+      return
+    const id = gen.current
+    setBusy(action)
+    setErr('')
+    try {
+      if (action === 'save') {
+        await api('/v1/group-runtime', { chat, settings: diff, expected: data.expected })
+        if (gen.current === id) {
+          notify('已保存「' + chat + '」的独立配置')
+          tickNow((v) => v + 1)
+        }
+      } else {
+        setTest(undefined)
+        const result = await api<Test>('/v1/diagnostics', { chat })
+        if (gen.current === id) setTest(result)
+      }
+    } catch (e) {
+      if (gen.current === id) setErr(msg(e))
+    } finally {
+      if (gen.current === id) setBusy('')
+    }
+  }
+  const set = (key: string, value: Field) => setDraft((v) => ({ ...v, [key]: value }))
+  const toggle = (key: string, label: string, help?: string) => (
+    <label className="dx-toggle" key={key}>
+      <span>
+        {label}
+        {help && <small>{help}</small>}
+      </span>
+      <input
+        type="checkbox"
+        role="switch"
+        checked={!!draft[key]}
+        onChange={(e) => set(key, e.target.checked)}
+      />
+    </label>
+  )
+  const number = (key: string, label: string, min: number, max: number, unit: string) => (
+    <label className="dx-slider" key={key}>
+      <span>
+        {label}
+        <b>
+          {draft[key]} {unit}
+        </b>
+      </span>
+      <input
+        type="range"
+        min={min}
+        max={max}
+        value={Number(draft[key])}
+        onChange={(e) => set(key, Number(e.target.value))}
+      />
+    </label>
+  )
+  const a = data?.monitor.async
+  const m = data?.recall?.evidence
+  const ph = data?.photos
+  const p = data?.reply
+  const blocked = p && (!p.agent || !p.allowed || p.sender || p.paused)
+  const link = 'automation?view=settings&chat=' + encodeURIComponent(chat)
+  const visionTest = (
+    <div className="dx-test">
+      <span>
+        <i aria-hidden="true" />
+        <i aria-hidden="true" /> 用无文字样图验证模型，不发送微信消息
+      </span>
+      <button
+        className="btn"
+        disabled={!!busy || dirty || data?.settings.image_engine === 'ocr'}
+        onClick={() => run('test')}
+      >
+        <ScanEye size={16} />
+        {busy === 'test' ? '识别中…' : '测试视觉模型'}
+      </button>
+      {test && (
+        <p data-tone={test.matched ? 'good' : 'warn'}>
+          {test.matched ? '样图匹配' : '请人工核对'} · {test.model} · {fmt(test.elapsed_ms)}　
+          {test.description}
+        </p>
+      )}
+    </div>
+  )
+  const evidence = m && (
+    <div className="dx-evidence">
+      <strong>最近一次召回 · 第 {data?.recall?.seq} 次决策</strong>
+      <small>
+        {m.reason} · {m.elapsed_ms} 毫秒
+      </small>
+      <div>
+        {m.items?.map((x, i) => (
+          <span key={i}>
+            {sources[x.kind] || x.kind} · {x.score_pct}% · {x.age_days} 天前
+          </span>
+        ))}
+      </div>
+    </div>
+  )
+  return (
+    <div className="dx">
+      <section className="panel dx-top">
+        <label>
+          <Settings2 size={17} />
+          当前群
+          <select
+            aria-label="诊断群组"
+            value={chat}
+            disabled={!!busy || !rules?.length}
+            onChange={(e) => {
+              if (leave()) setChat(e.target.value)
+            }}
+          >
+            {!rules?.some((r) => r.chat === chat) && (
+              <option value={chat}>{chat || (rules ? '尚无规则' : '选择群组')}</option>
+            )}
+            {rules?.map((r) => (
+              <option value={r.chat} key={r.chat}>
+                {r.chat}
+              </option>
+            ))}
+          </select>
+        </label>
+        <small>{data ? 'v' + data.version + ' · ' + stamp + ' 检查' : ''}</small>
+        <button
+          className="btn"
+          disabled={!!busy}
+          onClick={() => {
+            if (leave()) {
+              setErr('')
+              tickNow((v) => v + 1)
+            }
+          }}
+        >
+          <RefreshCw size={15} />
+          刷新
+        </button>
+      </section>
+      <section className="panel dx-panel">
+        <div className="dx-tabs">
+          {tabs.map(([key, title, Icon]) => (
+            <button key={key} aria-pressed={tab === key} onClick={() => move(key)}>
+              <Icon size={16} />
+              {title}
+            </button>
+          ))}
+        </div>
+        {err && (
+          <p className="dx-error" role="alert">
+            {err}　<button onClick={() => go(link)}>查看群设置</button>
+          </p>
+        )}
+        {!data &&
+          !err &&
+          (rules?.length === 0 ? (
+            <div className="dx-empty">
+              创建群规则后可独立设置原图、召回及调度。{' '}
+              <button className="btn" onClick={() => go('automation')}>
+                前往自动接话
+              </button>
+            </div>
+          ) : (
+            <div className="dx-empty" role="status">
+              正在核对本群运行数据…
+            </div>
+          ))}
+        {data && ph && p && (
+          <>
+            {tab === 'overview' ? (
+              <div className="dx-content">
+                <div className="dx-columns">
+                  <div>
+                    <h3>
+                      <ListChecks size={18} />
+                      接话链路
+                    </h3>
+                    <Indicator
+                      title="群监听与投递"
+                      icon={Bot}
+                      state={
+                        blocked
+                          ? '受限'
+                          : data.mode === 'auto'
+                            ? '自动回复'
+                            : data.mode === 'off'
+                              ? '已停用'
+                              : '仅草稿'
+                      }
+                      desc={data.monitor.status || '等待首次检查'}
+                      tone={blocked ? 'warn' : data.mode === 'auto' ? 'good' : ''}
+                      onClick={() => go(link)}
+                    />
+                    <Indicator
+                      title="微信原图"
+                      icon={Camera}
+                      state={
+                        data.mode === 'off' || blocked
+                          ? '已暂停'
+                          : !draft.image_capture
+                            ? '未开启'
+                            : ph.status === 'error'
+                              ? '需检查'
+                              : ph.status === 'working'
+                                ? '处理中'
+                                : ph.captured
+                                  ? '已采集'
+                                  : '等待来图'
+                      }
+                      desc={
+                        ph.last_error ||
+                        '已采集 ' + ph.captured + ' 张微信原图，照片库待解析 ' + ph.pending + ' 张'
+                      }
+                      tone={ph.last_error ? 'warn' : ph.captured && draft.image_capture ? 'good' : ''}
+                      onClick={() => move('vision')}
+                    />
+                    <Indicator
+                      title="图片理解"
+                      icon={Images}
+                      state={
+                        data.vision.error
+                          ? '需配置'
+                          : data.mode === 'off' || blocked
+                            ? '已暂停'
+                            : !draft.image_analyze
+                              ? '未开启'
+                              : !data.vision.automatic
+                                ? '技能未开启'
+                                : '已配置'
+                      }
+                      desc={
+                        data.vision.error ||
+                        data.vision.model + ' · 照片库成功 ' + ph.analyzed + ' 张，失败 ' + ph.failed + ' 张'
+                      }
+                      tone={data.vision.error || ph.failed ? 'warn' : ''}
+                      onClick={() => move('vision')}
+                    />
+                    <Indicator
+                      title="长期记忆"
+                      icon={BrainCircuit}
+                      state={
+                        !draft.recall_enabled
+                          ? '已关闭'
+                          : !m
+                            ? '等待对话'
+                            : m.status === 'unavailable'
+                              ? '暂不可用'
+                              : m.count
+                                ? '命中 ' + m.count + ' 条'
+                                : m.status === 'skipped'
+                                  ? '本次跳过'
+                                  : '本次未命中'
+                      }
+                      desc={
+                        m?.reason ||
+                        '近 ' + draft.recall_days + ' 天 · 每次最多 ' + draft.recall_limit + ' 条'
+                      }
+                      tone={
+                        m?.status === 'unavailable' ? 'warn' : m?.count && draft.recall_enabled ? 'good' : ''
+                      }
+                      onClick={() => move('recall')}
+                    />
+                    <Indicator
+                      title="异步队列"
+                      icon={Workflow}
+                      state={a ? phase[a.phase] || a.phase : '待初始化'}
+                      desc={
+                        a?.last_error ||
+                        '等待 ' + (a?.queued || 0) + ' 条 · 已完成 ' + (a?.completed || 0) + ' 次'
+                      }
+                      tone={a?.saturated || a?.last_error ? 'warn' : ''}
+                      onClick={() => move('queue')}
+                    />
+                  </div>
+                  <div>
+                    <h3>
+                      <Sparkles size={18} />
+                      全局技能 <button onClick={() => go('skills')}>技能管理 ↗</button>
+                    </h3>
+                    <small>全局记录与分群模型分开统计。下方可单独测试本群视觉模型。</small>
+                    {skillErr && <p role="alert">{skillErr}</p>}
+                    {skills?.map((sk) => (
+                      <Indicator
+                        key={sk.skill_id}
+                        title={BUILTIN_LABELS[sk.skill_id] || sk.name || sk.skill_id}
+                        icon={CircleCheck}
+                        desc={sk.readiness?.reason || '暂无验证记录'}
+                        state={healthLabel(sk.readiness)}
+                        tone={
+                          sk.readiness?.state === 'verified'
+                            ? 'good'
+                            : ['failed', 'blocked'].includes(sk.readiness?.state || '')
+                              ? 'warn'
+                              : ''
+                        }
+                        onClick={() => go('skills?skill=' + encodeURIComponent(sk.skill_id))}
+                      />
+                    ))}
+                    <div className="dx-links">
+                      <button onClick={() => go('services')}>服务状态 ↗</button>
+                      <button onClick={() => go('logs')}>运行日志 ↗</button>
+                      <button onClick={() => go('photos')}>照片库 ↗</button>
+                    </div>
+                  </div>
+                </div>
+                {visionTest}
+              </div>
+            ) : (
+              <fieldset className="dx-content" disabled={!!busy}>
+                {tab === 'vision' && (
+                  <>
+                    <div className="dx-columns">
+                      <div>
+                        <h3>
+                          <Camera size={17} />
+                          接收与分析
+                        </h3>
+                        {toggle(
+                          'image_capture',
+                          '自动获取微信原图',
+                          '仅处理新到达且发言人可确认的群图片。暂停接话后停止采集。',
+                        )}
+                        {toggle('image_analyze', '自动分析本群照片', '已保存的图片也可在照片库手动分析。')}
+                        <label className="dx-select">
+                          分析引擎
+                          <select
+                            value={String(draft.image_engine)}
+                            onChange={(e) => set('image_engine', e.target.value)}
+                          >
+                            <option value="local_vlm">本地视觉模型</option>
+                            <option value="ocr">本地 OCR · 仅文字</option>
+                            <option value="custom">自定义视觉模型 · 使用图片理解配置</option>
+                          </select>
+                        </label>
+                        <small>
+                          {draft.image_engine === 'custom'
+                            ? '原图可能发往外部模型，请核对技能管理中的地址与权限。'
+                            : draft.image_engine === 'ocr'
+                              ? '只识别中英文文字，不理解场景。'
+                              : '原图交给本地模型。启用记忆后，相关文字描述可能用于对话模型。'}
+                        </small>
+                        {!data.vision.automatic && (
+                          <p className="dx-error">请在技能管理中开启图片理解与自动处理。</p>
+                        )}
+                      </div>
+                      <div>
+                        <h3>
+                          <ScanEye size={17} />
+                          分析边界
+                        </h3>
+                        <div className="dx-fields">
+                          {number('image_max_mb', '原图上限', 1, 8, 'MB')}
+                          {number('image_window_seconds', '同一人关联时长', 30, 300, '秒')}
+                          {draft.image_engine !== 'ocr' && (
+                            <>
+                              {number('image_timeout_seconds', '推理超时', 10, 120, '秒')}
+                              {number('image_max_tokens', '输出上限', 64, 512, '令牌')}
+                            </>
+                          )}
+                        </div>
+                        {draft.image_engine !== 'ocr' && (
+                          <label className="dx-select">
+                            本群识图要求
+                            <textarea
+                              value={String(draft.image_prompt)}
+                              rows={3}
+                              maxLength={500}
+                              onChange={(e) => set('image_prompt', e.target.value)}
+                              placeholder="留空使用引擎默认提示，例如优先提取时间、地点与票价"
+                            />
+                          </label>
+                        )}
+                      </div>
+                    </div>
+                    {draft.image_engine !== 'ocr' && visionTest}
+                  </>
+                )}
+                {tab === 'recall' && (
+                  <>
+                    <div className="dx-columns">
+                      <div>
+                        <h3>
+                          <BrainCircuit size={17} />
+                          可用来源
+                        </h3>
+                        {toggle(
+                          'recall_enabled',
+                          '启用本群长期记忆',
+                          '按当前对话和成员检索。未命中或超时仍可正常接话。',
+                        )}
+                        <div className="dx-fields">
+                          {options.map((k, i) => toggle(k, Object.values(sources)[i]))}
+                        </div>
+                      </div>
+                      <div>
+                        <h3>
+                          <Gauge size={17} />
+                          筛选与排序
+                        </h3>
+                        <div className="dx-fields">
+                          {number('recall_limit', '召回上限', 1, 12, '条')}
+                          {number('recall_days', '回溯范围', 1, 365, '天')}
+                          {number('recall_min_score_pct', '相关度下限', 0, 100, '%')}
+                          {number('recall_half_life_days', '时间半衰期', 1, 365, '天')}
+                          {number('recall_min_confidence_pct', '置信度下限', 0, 100, '%')}
+                        </div>
+                        <small>
+                          置信度用于事实、事件和成员画像。半衰期越短，越偏向近期内容。启用后，超过 30
+                          天的回溯范围会相应延长本群消息副本保存期，已清理的消息无法恢复。
+                        </small>
+                      </div>
+                    </div>
+                    {evidence}
+                  </>
+                )}
+                {tab === 'queue' && (
+                  <>
+                    <div className="dx-columns">
+                      <div>
+                        <h3>
+                          <Workflow size={17} />
+                          本群处理队列
+                        </h3>
+                        {number('async_queue_limit', '等待容量', 1, 32, '批')}
+                        {number('async_queue_ttl_seconds', '排队有效期', 15, 600, '秒')}
+                        {number('async_plan_timeout_seconds', '单次生成时限', 10, 180, '秒')}
+                        <small>
+                          各群可并行生成。微信桌面按顺序操作，投递前重新确认群与引用。@ 本人优先。
+                        </small>
+                        {draft.image_analyze &&
+                          Number(draft.image_timeout_seconds) >= Number(draft.async_plan_timeout_seconds) && (
+                            <small className="dx-error">
+                              建议将单次生成时限设得比视觉超时更长，给图片回复留出处理时间。
+                            </small>
+                          )}
+                      </div>
+                      <div>
+                        <h3>
+                          <Activity size={17} />
+                          本次运行
+                        </h3>
+                        {a ? (
+                          <>
+                            <div className="dx-stats">
+                              {Object.entries({
+                                状态: phase[a.phase] || a.phase,
+                                等待批次: a.queued,
+                                优先批次: a.priority_queued,
+                                最长等待: a.oldest_seconds + ' 秒',
+                                完成: a.completed,
+                                过期: a.expired,
+                                失败: a.failed,
+                                拒绝: a.rejected,
+                                上次用时: fmt(a.last_ms || 0),
+                              }).map(([k, v]) => (
+                                <div key={k}>
+                                  <small>{k}</small>
+                                  <strong>{v}</strong>
+                                </div>
+                              ))}
+                            </div>
+                            {a.last_error && (
+                              <p role="alert" className="dx-error">
+                                {a.last_error}
+                              </p>
+                            )}
+                          </>
+                        ) : (
+                          <small>等待队列初始化</small>
+                        )}
+                        <div className="dx-links">
+                          <button type="button" onClick={() => go(link)}>
+                            设置同群对话人数与引用 ↗
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </>
+                )}
+              </fieldset>
+            )}
+            {(tab !== 'overview' || dirty) && (
+              <footer>
+                <small>
+                  {dirty
+                    ? '共 ' + Object.keys(diff).length + ' 项未保存，保存后会重置本群待处理任务'
+                    : '设置仅影响「' + chat + '」，@ 本人必回规则保留'}
+                </small>
+                <button className="btn" disabled={!dirty || !!busy} onClick={() => setDraft(data.settings)}>
+                  撤销
+                </button>
+                <button className="btn primary" disabled={!dirty || !!busy} onClick={() => run('save')}>
+                  <Save size={15} />
+                  {busy === 'save' ? '正在保存…' : '保存本群设置'}
+                </button>
+              </footer>
+            )}
+          </>
+        )}
+      </section>
+    </div>
+  )
+}

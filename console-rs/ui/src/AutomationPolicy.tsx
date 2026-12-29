@@ -119,6 +119,7 @@ export function overrides(input?: Overrides): Overrides {
     'quote_mode',
     ...switches,
     ...Object.keys(fields),
+    ...Object.keys(input ?? {}).filter(k => /^(image|async|recall)_/.test(k)).sort(),
   ] as (keyof Overrides)[]
   const result: Overrides = Object.fromEntries(
     keys.filter((key) => input?.[key] != null && input[key] !== '').map((key) => [key, input![key]]),

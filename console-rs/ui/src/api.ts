@@ -45,7 +45,7 @@ async function request<T>(url: string, body?: unknown): Promise<T> {
     body: body === undefined ? undefined : JSON.stringify(body),
     cache: 'no-store',
     signal: AbortSignal.timeout(
-      /(generate|simulate|test-|preview-reply|reply\/(draft|send)|rebuild|reports|extract-memory|skills\/(test|run)|photos\/retry)/.test(
+      /(generate|simulate|diagnostics|test-|preview-reply|reply\/(draft|send)|rebuild|reports|extract-memory|skills\/(test|run)|photos\/retry)/.test(
         url,
       )
         ? 180000

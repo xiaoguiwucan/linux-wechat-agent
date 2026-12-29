@@ -157,6 +157,71 @@ fn desktop_uid() -> R<String> {
     }
     Ok(uid)
 }
+/// The only desktop-side data exported by this fixed command is one bounded
+/// image stream. No user-selected paths, contacts or message bodies enter argv.
+pub(crate) async fn save_photo(
+    pid: u64,
+    title: &str,
+    sender: &str,
+    stamp: &str,
+    anchor: &str,
+    limit: usize,
+) -> R<Vec<u8>> {
+    if pid == 0
+        || title.is_empty()
+        || sender.is_empty()
+        || limit > 8_000_000
+        || stamp.len() > 5
+        || !(anchor.is_empty()
+            || anchor.len() == 64 && anchor.bytes().all(|b| b.is_ascii_hexdigit()))
+        || !stamp.bytes().all(|b| b.is_ascii_digit() || b == b':')
+    {
+        return Err("照片来源不明确".into());
+    }
+    let command = [
+        "/usr/bin/timeout",
+        "-k",
+        "1",
+        "7",
+        "/usr/bin/python3",
+        "-I",
+        "-u",
+        "-c",
+        include_str!("../desktop/original.py"),
+        &pid.to_string(),
+        &crate::store::hash(title),
+        &crate::store::hash(sender),
+        stamp,
+        anchor,
+        &limit.to_string(),
+    ];
+    let mut response = start_exec(
+        &docker_for(Duration::from_secs(10))?,
+        DESKTOP,
+        &desktop_uid()?,
+        &command,
+        false,
+    )
+    .await?;
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| ERR)? {
+        if data.len() + chunk.len() > limit + 65536 {
+            return Err("微信图片超过本群限制".into());
+        }
+        data.extend_from_slice(&chunk);
+    }
+    let payload = stdout(&data)?;
+    match payload.as_slice() {
+        [b'O', b'K', b'\n', bytes @ ..] if bytes.len() <= limit => Ok(bytes.to_vec()),
+        b"changed" => Err("群、作者或图片行已变化，已丢弃".into()),
+        b"popup" | b"menu" => Err("微信未显示可核验的图片另存为菜单".into()),
+        b"dialog" | b"control" => Err("无法核对微信另存为控件".into()),
+        b"format" => Err("微信返回了不支持的图片格式".into()),
+        b"limit" => Err("图片为空或超过本群限制".into()),
+        _ => Err("微信未能导出完整图片，请检查桌面状态".into()),
+    }
+}
+
 pub(crate) async fn image_clipboard(file: &str, mime: &str) -> R<()> {
     super::schedule::check_image(file, mime)?;
     let uid = desktop_uid()?;

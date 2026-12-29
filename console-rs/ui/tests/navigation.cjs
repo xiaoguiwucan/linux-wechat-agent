@@ -67,7 +67,7 @@ async function main() {
       people_count: 2,
     }
     const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
-    let upload
+    let upload, patch
     let changed = false,
       retry = false
     const count = (name) => gets.filter((path) => path === name).length
@@ -82,6 +82,12 @@ async function main() {
       }
       if (url.origin !== origin) return deny()
       if (req.method() === 'POST') {
+        if (name === '/v1/diagnostics')
+          return json({ matched: true, model: 'local', elapsed_ms: 820, description: '红圆蓝方' })
+        if (name === '/v1/group-runtime') {
+          patch = req.postDataJSON()
+          return json({ ok: true })
+        }
         if (name === '/api/photos/upload' && !upload) {
           upload = req.postDataJSON()
           return json({ ok: true, chat_username: 'second', message_uid: 'new-image', duplicate: false })
@@ -97,6 +103,47 @@ async function main() {
         return route.fulfill({ path: path.join(root, name === '/' ? 'index.html' : name.slice(1)) })
       }
       gets.push(name)
+      if (name === '/v1/rules')
+        return json({
+          rules: [
+            { chat: '甲群', mode: 'auto' },
+            { chat: '乙群', mode: 'auto' },
+          ],
+        })
+      if (name === '/v1/diagnostics') {
+        const chat = url.searchParams.get('chat')
+        const expected = patch?.chat === chat ? patch.settings : {}
+        return json({
+          chat,
+          version: '0.15.0',
+          mode: 'auto',
+          expected,
+          settings: {
+            image_capture: false,
+            image_analyze: false,
+            image_engine: 'local_vlm',
+            image_window_seconds: 120,
+            image_timeout_seconds: 45,
+            image_max_tokens: 192,
+            image_prompt: '',
+            image_max_mb: 8,
+            recall_limit: 6,
+            recall_enabled: true,
+            recall_days: 30,
+            recall_half_life_days: 14,
+            recall_min_confidence_pct: 65,
+            recall_min_score_pct: 25,
+            async_queue_limit: 8,
+            async_plan_timeout_seconds: 60,
+            async_queue_ttl_seconds: 120,
+            ...expected,
+          },
+          reply: { agent: true, allowed: true },
+          vision: { model: 'local', automatic: true },
+          monitor: { status: '已开启', async: { phase: 'idle', queued: 0 } },
+          photos: { status: 'idle', captured: 0, pending: 0, analyzed: 0, failed: 0 },
+        })
+      }
       if (name === '/v1/live') return json({ sessions: [], messages: [], logged_in: false, active: '' })
       if (name === '/v1/overview') return json({ archive: {}, deliveries: { items: [] } })
       if (name === '/api/status-lite') {
@@ -283,6 +330,39 @@ async function main() {
     })
     await byText('离线原图').waitFor()
     assert.deepEqual(upload, { chat: 'second', base64: png })
+    await menu('settings')
+    await menu('diagnostics')
+    await byText('接话链路').waitFor()
+    await click('测试视觉模型')
+    await page.getByText(/样图匹配/).waitFor()
+    await click('原图与视觉')
+    const capture = page.getByRole('switch', { name: /自动获取微信原图/ })
+    await capture.check()
+    await click('长期记忆')
+    await page.locator('.dx-slider input').first().press('ArrowRight')
+    await click('多群调度')
+    await page.locator('.dx-slider input').first().press('ArrowRight')
+    await click('保存本群设置')
+    await page.waitForFunction(() => document.querySelector('.dx footer .primary')?.disabled === true)
+    await click('原图与视觉')
+    assert.ok(await capture.isChecked())
+    assert.deepEqual(patch, {
+      chat: '甲群',
+      expected: {},
+      settings: { image_capture: true, recall_limit: 7, async_queue_limit: 9 },
+    })
+    await page.getByLabel('诊断群组').selectOption('乙群')
+    await page.waitForFunction(() => document.querySelector('.dx footer')?.innerText.includes('乙群'))
+    assert.ok(!(await capture.isChecked()))
+    for (const width of [360, 1440]) {
+      await page.setViewportSize({ width, height: 800 })
+      for (const name of ['原图与视觉', '长期记忆', '多群调度', '诊断总览']) {
+        await click(name)
+        const sw = await page.evaluate(() => document.documentElement.scrollWidth)
+        assert.ok(sw <= width + 1, name + ' overflows ' + width + ' => ' + sw)
+      }
+    }
+    console.log('PASS  功能诊断、分群视觉与召回、队列独立保存和移动端布局')
     assert.deepEqual(errors, [])
     console.log('PASS  慢网下即时导航、分区读取、写后失效、失败重试、同名群隔离、原图归属与提取结果')
   } finally {

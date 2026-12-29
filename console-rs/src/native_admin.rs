@@ -17,7 +17,7 @@ mod services;
 mod tests;
 pub(crate) use configuration::{atomic_save, config, edit, load_json, patch, patch_at, public};
 pub(crate) use schedule::desktop_cli;
-pub(crate) use services::{feed_stream, image_clipboard, popup};
+pub(crate) use services::{feed_stream, image_clipboard, popup, save_photo};
 type R<T> = Result<T, String>;
 type Output = R<Value>;
 static DESKTOP_CHANGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

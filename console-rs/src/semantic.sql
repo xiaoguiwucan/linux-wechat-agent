@@ -74,6 +74,9 @@ CREATE TABLE IF NOT EXISTS ai_memory_review_events (
     after_json TEXT NOT NULL DEFAULT '{}'
 );
 
+CREATE INDEX IF NOT EXISTS idx_review_source ON ai_memory_review_events(kind,item_id,event_id);
+CREATE INDEX IF NOT EXISTS idx_facts_sender ON ai_facts(chat_username,subject,last_seen_time DESC);
+
 CREATE TABLE IF NOT EXISTS reply_outbox (
     outbox_id TEXT PRIMARY KEY,
     created_at TEXT NOT NULL,
@@ -141,6 +144,8 @@ CREATE TABLE IF NOT EXISTS image_understanding_cache (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_image_chat_date ON image_understanding_cache(chat_username,updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS chat_member_identity_map (
     chat_username TEXT NOT NULL,

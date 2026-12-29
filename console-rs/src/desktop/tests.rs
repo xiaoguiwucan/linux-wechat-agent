@@ -104,6 +104,25 @@ fn projection_respects_bounds_timestamps_and_unknown_direction() {
 }
 
 #[test]
+fn qt_image_label_requires_a_matching_preview_and_preserves_the_author() {
+    for (preview, kind, sender) in [
+        ("小 禾: [图片] ", "image", "小 禾"),
+        ("[图片] ", "image", ""),
+        ("小禾: 图片", "text", "小禾"),
+        ("图示: 小禾: [图片] ", "image", ""),
+    ] {
+        let mut data = payload();
+        data["tree"]["children"][3]["children"][0]["name"] =
+            json!(format!("演练甲群\n{preview}\n09:18"));
+        data["tree"]["children"][4]["children"][4] = item("图片", 331, 180);
+        let frame = read(&data).summary();
+        let last = &frame["messages"][2];
+        assert_eq!(last["kind"], kind);
+        assert_eq!(last["sender"], sender);
+    }
+}
+
+#[test]
 fn only_one_strict_unread_badge_may_precede_an_exact_sender_and_body() {
     for badge in [
         "[1条] \n",

@@ -233,11 +233,10 @@ pub(crate) async fn scheduled(s: Arc<App>) {
             extract_due(&s, sem).await;
         }
         let img = &cfg["skills"]["image_understanding"];
-        if img["enabled"] == true
-            && img["auto_analyze_image_messages"] == true
-            && img["auto_analyze_chats"]
-                .as_array()
-                .is_some_and(|a| !a.is_empty())
+        // Group-specific vision opts in independently of the legacy list.
+        // The queue resolves each group again before calling a model.
+        if img["enabled"] != false
+            && img["auto_enabled"] != false
             && last_photo.elapsed().as_secs()
                 >= img["auto_analyze_interval_seconds"]
                     .as_u64()
@@ -245,14 +244,18 @@ pub(crate) async fn scheduled(s: Arc<App>) {
                     .max(30)
         {
             last_photo = Instant::now();
-            let _ = crate::photos::dispatch(
-                &s,
-                "POST",
-                "/api/photos/auto-run",
-                &Value::Null,
-                &json!({"limit":img["auto_analyze_batch_size"]}),
-            )
-            .await;
+            let app = s.clone();
+            let batch = json!({"limit":img["auto_analyze_batch_size"]});
+            tokio::spawn(async move {
+                let _ = crate::photos::dispatch(
+                    &app,
+                    "POST",
+                    "/api/photos/auto-run",
+                    &Value::Null,
+                    &batch,
+                )
+                .await;
+            });
         }
     }
 }
