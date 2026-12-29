@@ -27,7 +27,7 @@ export type Session = {
   duplicate: boolean
   unread: number | null
 }
-export type Message = { text: string; sender: string; kind: string; time: string; own: boolean | null }
+export type Message = { quoted_target?: string; text: string; sender: string; kind: string; time: string; own: boolean | null }
 export type Live = {
   logged_in: boolean
   signed_out?: boolean

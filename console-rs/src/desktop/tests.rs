@@ -8,6 +8,7 @@ use axum::{
 };
 use std::sync::Mutex;
 
+mod followup_timing;
 mod multichat;
 mod roster;
 
@@ -874,4 +875,40 @@ async fn empty_contacts_can_return_to_chats_but_not_when_search_is_active() {
         shared.lock().unwrap().actions,
         vec![json!({"name":"click","arguments":{"at":[27,100]}})]
     );
+}
+
+#[test]
+fn qt_quote_has_one_author_and_cannot_borrow_a_mention_from_the_excerpt() {
+    let quote = "引用 其他人 的消息 : @小风\u{2005}几点下班？";
+    for (body, expected) in [("好的", ""), ("@小风\u{2005}在吗", "小风")] {
+        let mut data = payload();
+        let preview = format!("[1条] [有人@我] 小禾: {body}\n{quote}");
+        let (hint, _, priority) = session_hint(&preview, "小风").unwrap();
+        assert_eq!(hint.sender, "小禾");
+        assert_eq!(hint.body, body);
+        assert_eq!(priority, !expected.is_empty());
+        data["tree"]["children"][3]["children"][0]["name"] =
+            json!(format!("演练甲群\n{preview}\n09:20"));
+        data["tree"]["children"][4]["children"][4]["name"] = json!(format!("{body}\n{quote}"));
+        let summary = read(&data).summary();
+        let last = &summary["messages"][2];
+        assert_eq!(last["sender"], "小禾");
+        assert_eq!(last["text"], body);
+        assert_eq!(last["quoted_target"], "其他人");
+        assert_eq!(last["self_mention"], expected);
+    }
+    assert!(session_hint("甲: 好的\n引用 乙 的消息 : @小风 在吗\n附加行", "小风").is_none());
+}
+#[test]
+fn withdrawal_is_a_boundary_and_keeps_the_previous_row_unattributed() {
+    let mut data = payload();
+    let body = "某人撤回了一条消息";
+    data["tree"]["children"][3]["children"][0]["name"] = json!(format!("演练甲群\n{body}\n09:20"));
+    data["tree"]["children"][4]["children"][4] = item(body, 331, 35);
+    let summary = read(&data).summary();
+    assert_eq!(summary["messages"][2]["kind"], "system");
+    assert_eq!(summary["messages"][2]["sender"], "");
+    assert_eq!(summary["messages"][1]["sender"], "");
+    data["tree"]["children"][4]["children"][4] = item(body, 331, 80);
+    assert_eq!(read(&data).summary()["messages"][2]["kind"], "text");
 }

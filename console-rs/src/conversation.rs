@@ -5,6 +5,7 @@ mod language;
 mod natural;
 mod session;
 mod task;
+pub(crate) use task::departure::commute;
 #[cfg(test)]
 mod tests;
 mod voice;

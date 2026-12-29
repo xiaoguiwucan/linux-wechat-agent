@@ -134,7 +134,7 @@ pub(super) fn instruction(cfg: &Value, input: &Value, d: &Value) -> String {
         format!("这是日常聊天，最多 {limit} 字。尽量一句说完，接住对方的语气和情绪。招呼可以随口应一声。被问到近况只说真实的聊天当下，别杜撰线下生活，别主动介绍功能。")
     };
     if enabled(cfg, "avoid_service_tone", true) {
-        line.push_str("像平等的群友接话，省略客服式开场、自我介绍、敬语套话和邀约式结尾。不要反复叫名字或用固定的招呼。");
+        line.push_str("像平等的群友接话，省略客服式开场、自我介绍、敬语套话和邀约式结尾。不要反复叫名字或用固定的招呼。上下文已知的信息不用重复问，缺条件时只问缺的那一项，别加“发我就能帮你算”之类的尾巴。");
     }
     if small_talk(cfg, input, d) {
         line.push_str("对方在随口寒暄，只说当下有没有空，简短自然。省略对方言、拟人动作、工作职责、等人聊天的表演性描写。");

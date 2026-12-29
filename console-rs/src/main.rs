@@ -3,6 +3,7 @@ mod archive;
 mod attachments;
 mod burst;
 mod conversation;
+use conversation::commute;
 mod desktop;
 mod directory;
 mod discovery;

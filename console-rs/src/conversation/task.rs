@@ -5,6 +5,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 use std::sync::LazyLock;
 
+pub(super) mod departure;
 #[cfg(test)]
 mod tests;
 
@@ -23,6 +24,9 @@ pub(super) struct Input {
     pub implicit: bool,
     pub public: bool,
     pub constraints: Vec<String>,
+    // Keep travel-specific details isolated. A commute in a group discussion
+    // about a rota is not a new shift length for that rota.
+    departure: Vec<String>,
 }
 
 pub(super) fn available(cfg: &Value) -> bool {
@@ -196,9 +200,10 @@ fn clauses(part: &str) -> impl Iterator<Item = &str> {
 
 pub(super) fn signal(raw: &str) -> (bool, bool) {
     clauses(raw).fold((false, false), |(has_task, has_detail), line| {
+        let trip = departure::parse(line);
         (
-            has_task || goal(line, false).is_some(),
-            has_detail || constraint(line),
+            has_task || trip.question.is_some() || goal(line, false).is_some(),
+            has_detail || !trip.details.is_empty() || constraint(line),
         )
     })
 }
@@ -244,14 +249,34 @@ impl Input {
                 part
             };
             for line in clauses(part) {
-                if let Some(fresh) = goal(line, addressed) {
+                let trip = departure::parse(line);
+                if let Some((request, topic)) = trip.question {
+                    if parsed.goal.is_some() {
+                        parsed.departure.clear();
+                    }
+                    parsed.goal = Some(Task::new(request, topic));
+                    parsed.constraints.clear();
+                } else if !trip.details.is_empty() {
+                    // A simple clock can also be a condition on a non-travel
+                    // task. Preserve that existing behaviour only for clocks.
+                    if trip.details.len() == 1
+                        && trip.details[0].0 == departure::Slot::Arrival
+                        && constraint(line)
+                    {
+                        parsed.constraints.push(clip(line, 140));
+                    }
+                } else if let Some(fresh) = goal(line, addressed) {
                     parsed.goal = Some(fresh);
                     parsed.constraints.clear();
+                    parsed.departure.clear();
                 } else if constraint(line) {
                     parsed.constraints.push(clip(line, 140));
                 } else {
                     parsed.implicit |= ambiguous(line);
                 }
+                parsed
+                    .departure
+                    .extend(trip.details.into_iter().map(|(_, raw)| clip(raw, 140)));
             }
         }
         parsed
@@ -329,11 +354,9 @@ impl Task {
             // Never parse an assistant response as user-provided evidence.
             let mut prior = row.clone();
             prior["self_mention"] = json!(binding);
-            let parsed = Input::read(cfg, &prior, call);
-            let mut task = parsed.goal?;
-            for line in &parsed.constraints {
-                task.add(line);
-            }
+            let mut parsed = Input::read(cfg, &prior, call);
+            let mut task = parsed.goal.take()?;
+            task.apply(&parsed);
             return Some(task);
         }
         let mut task = Self::new(goal, topic);
@@ -352,6 +375,9 @@ impl Task {
         if let Some(fresh) = &current.goal {
             return self.topic == fresh.topic;
         }
+        if departure::is_request(&self.goal) {
+            return !current.departure.is_empty() || language::shares_topic(s, &self.topic);
+        }
         language::shares_topic(s, &self.topic) || !current.constraints.is_empty()
     }
     fn add(&mut self, s: &str) {
@@ -359,7 +385,12 @@ impl Task {
         if current.is_empty() || self.constraints.contains(&current) {
             return;
         }
-        if let Some(key) = dimension(&current) {
+        if departure::is_request(&self.goal) {
+            if let Some(slot) = departure::fixed_slot(&current) {
+                self.constraints
+                    .retain(|old| departure::fixed_slot(old) != Some(slot));
+            }
+        } else if let Some(key) = dimension(&current) {
             self.constraints
                 .retain(|old| dimension(old).as_ref() != Some(&key));
         }
@@ -368,10 +399,18 @@ impl Task {
         }
         self.constraints.push(current);
     }
-    pub fn write(mut self, out: &mut Value, changes: &Input) {
-        for line in &changes.constraints {
+    fn apply(&mut self, changes: &Input) {
+        let changes = if departure::is_request(&self.goal) {
+            &changes.departure
+        } else {
+            &changes.constraints
+        };
+        for line in changes {
             self.add(line);
         }
+    }
+    pub fn write(mut self, out: &mut Value, changes: &Input) {
+        self.apply(changes);
         out["task_goal"] = json!(self.goal);
         out["task_topic"] = json!(self.topic);
         out["task_constraints"] = json!(self.constraints);

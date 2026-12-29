@@ -181,7 +181,7 @@ fn live_policy(rule: &crate::store::Rule, recent: &Value, transcript: &[Value]) 
                 && current["sender"] == last["sender"]
                 && matches_inbound(last, prior)
         }
-        (Some(sent), Some((_, [earlier @ .., prev]))) => {
+        (Some(sent), Some((current, [earlier @ .., prev]))) => {
             let sender = text(prev, "sender");
             sent["kind"] == "sent"
                 && prev["kind"] == "text"
@@ -190,7 +190,15 @@ fn live_policy(rule: &crate::store::Rule, recent: &Value, transcript: &[Value]) 
                 && (prev["own"].is_null() || prev["own"] == true)
                 && (matches!(sender, "" | "我" | "自己" | "Me" | "You")
                     || sender.eq_ignore_ascii_case(&rule.self_name))
-                && (earlier.is_empty() || turns.next().is_some_and(|q| matches_inbound(q, earlier)))
+                && match turns.next() {
+                    Some(q) => {
+                        !text(current, "sender").is_empty()
+                            && current["sender"] == q["sender"]
+                            && q["kind"] == "received"
+                            && (earlier.is_empty() || matches_inbound(q, earlier))
+                    }
+                    None => earlier.is_empty() && prev["own"] == true,
+                }
         }
         _ => false,
     };
@@ -250,10 +258,13 @@ pub async fn plan(
     } else {
         text(newest, "self_mention")
     };
-    let policy = live_policy(rule, recent, transcript);
+    // A discontinuity invalidates old history, not the ability of a new
+    // addressed request to start its own task with this group's settings.
+    let adjacent = live_policy(rule, recent, transcript);
+    let policy = &rule.policy;
     let mut history = history_for(chat, recent);
     let interrupted =
-        !history.is_empty() && policy["followup_seconds"] != rule.policy["followup_seconds"];
+        !history.is_empty() && adjacent["followup_seconds"] != rule.policy["followup_seconds"];
     if interrupted {
         history.clear();
     }
@@ -509,6 +520,11 @@ mod tests {
         let rows = [reply.clone(), question.clone()];
         assert_eq!(live_policy(&rule, &recent, &rows), rule.policy);
         let disabled = json!({"followup_seconds":0,"threshold":38});
+        let other = json!({"kind":"text","sender":"乙","text":"那我呢"});
+        assert_eq!(
+            live_policy(&rule, &recent, &[reply.clone(), other]),
+            disabled
+        );
         assert_eq!(live_policy(&rule, &recent, &rows[1..]), disabled);
         for interruption in [
             json!({"kind":"text","text":"乙的插话"}),

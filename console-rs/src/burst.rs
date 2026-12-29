@@ -70,6 +70,15 @@ impl Options {
         } else if direct {
             if parts.iter().all(|line| bare_mention(line, binding)) {
                 (self.mention, "仅 @ 本人，等对方补充正文")
+            } else if crate::commute::missing(parts) {
+                // A second message sent exactly at the quiet deadline may
+                // appear one poll later in the sidebar and another in the
+                // transcript. Keep the direct lane while details are missing.
+                // Re-evaluate the entire speaker's turn on each observation.
+                (
+                    self.direct.max(self.task + self.cadence() * 2),
+                    "已 @ 本人，等对方补充到达时间或路程用时",
+                )
             } else {
                 (self.direct, "明确 @ 本人且已有正文，快速回应")
             }
@@ -189,6 +198,13 @@ struct Proof {
     binding: String,
     direct: bool,
 }
+// A group member replying to a different person is not continuing
+// our conversation, unless the new body itself addresses this account.
+fn quote_for_me(v: &Value, binding: &str) -> bool {
+    v["quoted_target"]
+        .as_str()
+        .is_none_or(|target| !binding.is_empty() && target.eq_ignore_ascii_case(binding))
+}
 impl Proof {
     fn from_hint(hint: &Hint, binding: &str, direct: bool) -> Self {
         Self {
@@ -216,6 +232,9 @@ impl Proof {
             &rule.self_name
         };
         let direct = !binding.is_empty() && crate::conversation::bound_mention(body, binding);
+        if !direct && !quote_for_me(v, binding) {
+            return None;
+        }
         Some(Self::from_hint(
             &Hint {
                 body: body.into(),
@@ -227,6 +246,7 @@ impl Proof {
     }
     fn verified(&self, v: &Value) -> bool {
         v["kind"] == "text"
+            && (self.direct || quote_for_me(v, &self.binding))
             && v["own"] != true
             && v["text"] == self.body
             && (text(v, "sender").is_empty() || v["sender"] == self.sender)
@@ -642,6 +662,72 @@ mod tests {
     }
 
     #[test]
+    fn direct_departure_waits_for_missing_inputs_and_speeds_up_when_complete() {
+        let mut r = rule();
+        r.policy = json!({});
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for separator in [" ", "\u{2005}"] {
+            let mut batch = Batch::new(&r, start);
+            let goal = format!("@小风{separator}帮我算一下明天几点出门");
+            let arrival = "早上九点半要到公司";
+            let travel = "路上要四十分钟，还得提前十五分钟到";
+            let mut rows = vec![msg("甲", &goal)];
+            feed(&mut batch, &r, &rows, 1, start);
+            assert!(batch.priority());
+            assert_eq!(batch.remaining(start), Duration::from_millis(6200));
+            assert!(!batch.remaining(at(5400)).is_zero());
+            rows[0]["sender"] = json!("");
+            rows.push(msg("甲", arrival));
+            feed(&mut batch, &r, &rows, 1, at(5400));
+            assert!(!batch.remaining(at(11000)).is_zero());
+            rows[1]["sender"] = json!("");
+            rows.push(msg("甲", travel));
+            feed(&mut batch, &r, &rows, 1, at(11000));
+            assert_eq!(batch.remaining(at(11000)), Duration::from_millis(800));
+            assert!(batch.remaining(at(11800)).is_zero());
+            let turns = batch.resolve(&rows, &r, at(11800), 3).unwrap();
+            assert_eq!(turns.len(), 1);
+            assert_eq!(turns[0].newest["sender"], "甲");
+            assert_eq!(turns[0].newest["self_mention"], "小风");
+            assert_eq!(turns[0].newest["parts"], json!([goal, arrival, travel]));
+        }
+    }
+
+    #[test]
+    fn departure_wait_respects_group_options_and_never_borrows_a_second_speakers_details() {
+        let goal = "@小风 帮我算一下明天几点出门";
+        let estimate_for = |p: Value, body: &str| estimate(&p, &[body.to_owned()], true).0;
+        assert_eq!(estimate_for(json!({"merge_task_ms":2800}), goal), 4000);
+        assert_eq!(estimate_for(json!({"merge_max_wait_ms":3000}), goal), 3000);
+        assert_eq!(estimate_for(json!({"adaptive_merge":false}), goal), 1800);
+        assert_eq!(estimate_for(json!({"merge_enabled":false}), goal), 0);
+        assert_eq!(
+            estimate_for(
+                json!({"merge_direct_ms":450}),
+                "@小风 早上九点半要到公司，路上要四十分钟，几点出门？"
+            ),
+            450
+        );
+        let start = Instant::now();
+        let mut r = rule();
+        r.policy = json!({});
+        let mut b = Batch::new(&r, start);
+        let mut rows = vec![msg("甲", goal)];
+        feed(&mut b, &r, &rows, 1, start);
+        let next = start + Duration::from_secs(1);
+        rows[0]["sender"] = json!("");
+        rows.push(msg("乙", "早上九点半要到公司"));
+        feed(&mut b, &r, &rows, 1, next);
+        assert!(b.priority() && b.remaining(next).is_zero());
+        let turns = b.resolve(&rows, &r, next, 2).unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].newest["sender"], "甲");
+        assert_eq!(turns[0].newest["parts"], json!([goal]));
+        assert_eq!(turns[0].transcript.len(), 1);
+    }
+
+    #[test]
     fn unknown_qt_speaker_requires_recent_ordered_group_evidence() {
         let c = rusqlite::Connection::open_in_memory().unwrap();
         c.execute_batch("CREATE TABLE messages(chat_username TEXT,type_label TEXT,message_content TEXT,compress_content TEXT,create_time INTEGER,local_id INTEGER);
@@ -789,5 +875,19 @@ mod tests {
             .queue_item("本群", at(24000))
             .to_string()
             .contains("没看见"));
+    }
+
+    #[test]
+    fn replies_to_other_people_cannot_join_a_task_except_direct_mentions() {
+        let mut r = rule();
+        r.self_name = "小风".into();
+        let mut item = msg("甲", "路上十分钟");
+        item["quoted_target"] = json!("乙");
+        assert!(Proof::from_row(&item, &r).is_none());
+        item["quoted_target"] = json!("小风");
+        assert!(Proof::from_row(&item, &r).is_some());
+        item["quoted_target"] = json!("乙");
+        item["text"] = json!("@小风 你觉得呢");
+        assert!(Proof::from_row(&item, &r).unwrap().direct);
     }
 }

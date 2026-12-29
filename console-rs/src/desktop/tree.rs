@@ -344,6 +344,8 @@ pub(super) struct Session {
 #[derive(Serialize)]
 struct Message {
     sender: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quoted_target: Option<String>,
     // A native mention of this account requires evidence from this exact row
     // and this snapshot's selected session. Never reuse a previous badge.
     self_mention: String,
@@ -424,6 +426,28 @@ fn native_mention_name(text: &str) -> Option<&str> {
     Some(name)
 }
 
+// Qt appends a second line for an inline quotation. Only the top line
+// belongs to this speaker. Never use an @ in the quoted text for routing.
+fn quoted(raw: &str) -> Option<(&str, &str)> {
+    let (first, quoted) = raw.split_once('\n')?;
+    let body = first.strip_suffix('\r').unwrap_or(first);
+    let quote = quoted.strip_prefix("引用 ")?;
+    let (target, snippet) = quote
+        .split_once(" 的消息 : ")
+        .or_else(|| quote.split_once(" 的消息 ： "))?;
+    let target = target.trim();
+    if body.trim().is_empty()
+        || !single_line(body)
+        || !single_line(quote)
+        || snippet.trim().is_empty()
+        || target.chars().count() > 128
+        || !valid_sender(target)
+        || target.contains(['@', '＠'])
+    {
+        return None;
+    }
+    Some((body, target))
+}
 fn valid_sender(name: &str) -> bool {
     !name.is_empty() && !name.contains([':', '：']) && !name.starts_with('[')
 }
@@ -440,6 +464,7 @@ pub(crate) fn session_hint(raw: &str, self_name: &str) -> Option<(Hint, bool, bo
     let paired = MENTION_BADGES.find(raw);
     let badge = paired.or_else(|| PREVIEW_BADGE.find(raw));
     let line = badge.map_or(raw, |m| &raw[m.end()..]);
+    let line = quoted(line).map_or(line, |q| q.0);
     let (sender, body) = line.split_once([':', '：'])?;
     let sender = sender.trim();
     let body = body.trim_start_matches([' ', '\t', '　']);
@@ -551,7 +576,12 @@ fn messages(
             time = text.trim().into();
             continue;
         }
+        let short = item["bounds"]["h"].as_i64().is_some_and(|h| h <= 50);
+        let (text, quoted_target) = quoted(text).map_or((text, None), |(body, target)| {
+            (body, Some(target.to_owned()))
+        });
         let kind = match text {
+            s if short && s.ends_with("撤回了一条消息") => "system",
             "[图片]" | "[Image]" => "image",
             "[视频]" | "[Video]" => "video",
             "[语音]" | "[Voice]" => "voice",
@@ -560,6 +590,7 @@ fn messages(
         };
         at_bottom = true;
         rows.push(Message {
+            quoted_target,
             sender: String::new(),
             self_mention: String::new(),
             text: text.replace("\r\n", "\n"),
@@ -573,7 +604,11 @@ fn messages(
         let preview = paired
             .or_else(|| PREVIEW_BADGE.find(&session.preview))
             .map_or(session.preview.as_str(), |m| &session.preview[m.end()..]);
-        if single_line(&last.text) && single_line(preview) {
+        let preview = match quoted(preview) {
+            Some((first, target)) if last.quoted_target.as_deref() == Some(target) => first,
+            _ => preview,
+        };
+        if last.kind != "system" && single_line(&last.text) && single_line(preview) {
             let prefix = preview.strip_suffix(&last.text).unwrap_or("").trim_end();
             if let Some(sender) = prefix.strip_suffix([':', '：']).map(str::trim) {
                 if at_bottom && valid_sender(sender) {

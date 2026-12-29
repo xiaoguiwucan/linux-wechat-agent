@@ -1,6 +1,6 @@
 # 功能介绍
 
-WeChatAgent v0.12.0 在 Rust 工作台中管理会话、分群规则、记忆、模型、技能与系统设置。参阅[工作台入口对照表](WORKSPACE.md#选对入口)和[分步验证](WORKSPACE.md#分步验证)。
+WeChatAgent v0.12.1 在 Rust 工作台中管理会话、分群规则、记忆、模型、技能与系统设置。参阅[工作台入口对照表](WORKSPACE.md#选对入口)和[分步验证](WORKSPACE.md#分步验证)。
 
 ## 1. 浏览器微信与消息中心
 

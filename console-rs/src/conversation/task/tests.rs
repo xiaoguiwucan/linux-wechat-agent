@@ -316,3 +316,79 @@ fn edits_to_one_shift_preserve_the_other_shift_and_separate_recurring_days() {
     let d = local(&config(), &input(&parts, &opening()));
     assert_eq!(d["task_constraints"], json!(&parts[3..]));
 }
+
+#[test]
+fn departure_is_the_same_task_across_merged_or_separately_answered_messages() {
+    let cfg = config();
+    let request = "@阿陶\u{2005}帮我算一下明天几点出门";
+    let arrival = "早上九点半要到公司";
+    let ride = "路上要四十分钟";
+    let early = "还得提前十五分钟到";
+    let combined = format!("{ride}{early}");
+    let merged = local(&cfg, &input(&[request, arrival, &combined], &[]));
+    assert_eq!(merged["task_goal"], "帮我算一下明天几点出门");
+    assert_eq!(merged["task_constraints"], json!([arrival, ride, early]));
+    let mut rows = vec![];
+    for (i, line) in [request, arrival, &combined].iter().enumerate() {
+        let d = local(&cfg, &input(&[line], &rows));
+        assert_eq!(d["lane"], if i == 0 { "direct" } else { "passive" }, "{d}");
+        assert_eq!(d["task_goal"], merged["task_goal"]);
+        let expected = [vec![], vec![arrival], vec![arrival, ride, early]];
+        assert_eq!(d["task_constraints"], json!(expected[i]));
+        rows = vec![record(line, &d, 185), reply("收到", 180)];
+    }
+    let revised = local(&cfg, &input(&["路上改成 30 分钟"], &rows));
+    assert_eq!(
+        revised["task_constraints"],
+        json!([arrival, early, "路上改成 30 分钟"])
+    );
+    let rows = [record("路上改成 30 分钟", &revised, 21), reply("好", 19)];
+    let revised = local(
+        &cfg,
+        &input(&["改成提前 20 分钟", "到达时间改成10:00"], &rows),
+    );
+    assert_eq!(
+        revised["task_constraints"],
+        json!(["路上改成 30 分钟", "改成提前 20 分钟", "到达时间改成10:00"])
+    );
+}
+
+#[test]
+fn commute_facts_are_scoped_to_the_conversation_and_only_the_requested_trip() {
+    let cfg = config();
+    let start = "@阿陶 明早几点出发";
+    let d = local(&cfg, &input(&[start], &[]));
+    let previous = [record(start, &d, 21), reply("几点到？", 13)];
+    for s in [
+        "会议要开四十分钟",
+        "我吃饭需要二十分钟",
+        "昨晚看了十分钟电视",
+        "早上九点打游戏",
+        "下午六点和同事吃饭",
+        "同事说他路上要四十分钟",
+    ] {
+        let d = local(&cfg, &input(&[s], &previous));
+        assert_eq!(d["task_constraints"], json!([]), "{s}: {d}");
+    }
+    let mut q = input(&["通勤要三十分钟"], &previous);
+    q["sender"] = json!("梨子");
+    assert_eq!(local(&cfg, &q)["task_constraints"], json!([]));
+    let q = input(&["@小吴 还得提前十五分钟到"], &previous);
+    assert_eq!(local(&cfg, &q)["task_constraints"], json!([]));
+    let q = input(
+        &["@阿陶 早上9:30到公司，车程40分钟，提前15分钟到，算一下明天几点出发？"],
+        &[],
+    );
+    let d = local(&cfg, &q);
+    assert_eq!(d["task_goal"], "算一下明天几点出发");
+    assert_eq!(
+        d["task_constraints"],
+        json!(["早上9:30到公司", "车程40分钟", "提前15分钟到"])
+    );
+    assert_eq!(task_signal("帮我算一下明天几点出门"), (true, false));
+    assert_eq!(
+        task_signal("路上要四十分钟还得提前十五分钟到"),
+        (false, true)
+    );
+    assert_eq!(task_signal("小王说他明天几点出门"), (false, false));
+}

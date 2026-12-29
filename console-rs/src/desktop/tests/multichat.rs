@@ -18,7 +18,7 @@ fn rules() -> [Rule; 2] {
     })
 }
 
-fn screen(active: &str, first: &str, second: &str, bodies: &[&str]) -> Value {
+pub(super) fn screen(active: &str, first: &str, second: &str, bodies: &[&str]) -> Value {
     let mut data = payload();
     let nodes = &mut data["tree"]["children"];
     nodes[0]["name"] = json!(format!("{active}(8)"));
@@ -37,7 +37,7 @@ fn screen(active: &str, first: &str, second: &str, bodies: &[&str]) -> Value {
     data
 }
 
-fn display(shared: &Shared, frame: Value, after_click: Option<Value>) {
+pub(super) fn display(shared: &Shared, frame: Value, after_click: Option<Value>) {
     let mut fake = shared.lock().unwrap();
     fake.tree = frame;
     fake.on_select = after_click;

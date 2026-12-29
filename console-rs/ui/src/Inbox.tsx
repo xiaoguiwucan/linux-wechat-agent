@@ -229,7 +229,7 @@ export function Inbox({ live, overview, open, refresh, busy, notify }: Props) {
         >
           <div className="in-hint">仅显示微信可见内容 · 部分消息不提供发送者信息</div>
           {preview.map((m, i) => {
-            const me = i === preview.length - 1 && latest?.chat === chat && latest.text === m.text
+            const me = !m.quoted_target && i === preview.length - 1 && latest?.chat === chat && latest.text === m.text
             return (
               <div key={i + '-' + m.time}>
                 <div className="time-line">{(i === 0 || preview[i - 1].time !== m.time) && m.time}</div>
@@ -243,6 +243,7 @@ export function Inbox({ live, overview, open, refresh, busy, notify }: Props) {
                   )}
                   <div>
                     {m.sender && !me && <small>{m.sender}</small>}
+                    {m.quoted_target && <small>引用了 {m.quoted_target} 的消息</small>}
                     <div className="bubble">{m.text}</div>
                   </div>
                   <div className="msg-actions">
