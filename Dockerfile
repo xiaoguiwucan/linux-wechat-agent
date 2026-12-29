@@ -16,3 +16,4 @@ COPY web ./web
 COPY ai ./ai
 COPY status ./status
 COPY agent_console ./agent_console
+COPY VERSION ./VERSION

@@ -25,6 +25,7 @@ import xml.etree.ElementTree as ET
 import uuid
 import zipfile
 from collections import Counter, defaultdict
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPSConnection, HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -42,6 +43,10 @@ from message_parse import clean_text as parse_clean_text
 from message_parse import message_index_text
 from message_parse import split_group_sender
 from ai_memory_core import search_chunks
+if __package__:
+    from . import desktop_control
+else:
+    import desktop_control
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 BUILTIN_SKILLS_DIR = Path(__file__).resolve().parent / "builtin_skills"
@@ -74,7 +79,6 @@ WECHAT_SYNC_CONTAINER = "wechat-memory-sync"
 CLAWBOT_CONTAINER = "weclawbot-api"
 CLAWBOT_IMAGE = "cp0204/weclawbot-api:latest"
 CLAWBOT_PORT = "26322"
-WECHAT_DISPLAY = ":1"
 WECHAT_WINDOW_PATTERNS = ("微信", "WeChat", "wechat", "WeChatAppEx")
 WECHAT_CONTROLLER = "/opt/wechat-controller/wechat_controller.py"
 
@@ -293,6 +297,7 @@ IMAGE_AUTO_STATE_LOCK = threading.RLock()
 LOGIN_GUARD_LOCK = threading.RLock()
 SYSTEM_LOG_LOCK = threading.RLock()
 WECHAT_SEND_LOCK = threading.Lock()
+AUTO_REPLY_CYCLE_LOCK = threading.Lock()
 STYLE_PERSONA_LOCK = threading.RLock()
 STYLE_PERSONA_BUILD_STATE: dict[str, dict] = {}
 
@@ -1470,23 +1475,39 @@ def init_semantic_memory() -> None:
 
 
 def memory_status() -> dict:
-    init_semantic_memory()
-    return {
-        "messages": db_count(MEMORY_DB, "SELECT COUNT(*) FROM messages"),
-        "chats": db_count(MEMORY_DB, "SELECT COUNT(*) FROM chats"),
-        "ai_chunks": db_count(AI_DB, "SELECT COUNT(*) FROM ai_chunks"),
-        "ai_vectors": db_count(AI_DB, "SELECT COUNT(*) FROM ai_vectors"),
-        "ai_indexed_messages": db_count(AI_DB, "SELECT COUNT(*) FROM ai_indexed_messages"),
-        "ingest_runs": db_count(MEMORY_DB, "SELECT COUNT(*) FROM ingest_runs"),
-        "ai_index_runs": db_count(AI_DB, "SELECT COUNT(*) FROM ai_index_runs"),
-        "ai_memory_extract_runs": db_count(AI_DB, "SELECT COUNT(*) FROM ai_memory_extract_runs"),
-        "agent_skill_runs": db_count(AI_DB, "SELECT COUNT(*) FROM agent_skill_runs"),
-        "facts": db_count(AI_DB, "SELECT COUNT(*) FROM ai_facts"),
-        "people_profiles": db_count(AI_DB, "SELECT COUNT(*) FROM ai_people_profiles"),
-        "group_summaries": db_count(AI_DB, "SELECT COUNT(*) FROM ai_group_summaries"),
-        "graph_edges": db_count(AI_DB, "SELECT COUNT(*) FROM ai_graph_edges"),
-        "reply_outbox": db_count(AI_DB, "SELECT COUNT(*) FROM reply_outbox"),
-    }
+
+    def counts(path: Path, tables: dict[str, str]) -> dict[str, int]:
+        result = dict.fromkeys(tables, 0)
+        if not path.is_file():
+            return result
+        with closing(db_connect(path, readonly=True)) as conn:
+            # A fresh or restored database may still be missing some tables.
+            # Keep discovery and counts in the same read-only snapshot.
+            conn.execute("BEGIN")
+            present = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            columns = [
+                f"(SELECT COUNT(*) FROM {table}) AS {field}"
+                for field, table in tables.items() if table in present
+            ]
+            if columns:
+                result.update(dict(conn.execute("SELECT " + ", ".join(columns)).fetchone()))
+        return result
+
+    memory = counts(MEMORY_DB, {"messages": "messages", "chats": "chats", "ingest_runs": "ingest_runs"})
+    ai = counts(AI_DB, {
+        "ai_chunks": "ai_chunks",
+        "ai_vectors": "ai_vectors",
+        "ai_indexed_messages": "ai_indexed_messages",
+        "ai_index_runs": "ai_index_runs",
+        "ai_memory_extract_runs": "ai_memory_extract_runs",
+        "agent_skill_runs": "agent_skill_runs",
+        "facts": "ai_facts",
+        "people_profiles": "ai_people_profiles",
+        "group_summaries": "ai_group_summaries",
+        "graph_edges": "ai_graph_edges",
+        "reply_outbox": "reply_outbox",
+    })
+    return {**memory, **ai}
 
 
 MEMORY_EXPORT_MODULES = {
@@ -1612,30 +1633,6 @@ def sqlite_table_size_estimate(path: Path, tables: list[str], where_by_table: di
     except sqlite3.Error:
         return {table: 0 for table in tables}
     return estimates
-
-
-def chat_display_name_for(username: str) -> str:
-    username = str(username or "").strip()
-    if not username:
-        return ""
-    if MEMORY_DB.exists():
-        try:
-            with db_connect(MEMORY_DB, readonly=True) as conn:
-                row = conn.execute(
-                    "SELECT COALESCE(display_name, username) AS display_name FROM chats WHERE username=?",
-                    (username,),
-                ).fetchone()
-                if row and row["display_name"]:
-                    return str(row["display_name"])
-                row = conn.execute(
-                    "SELECT COALESCE(MAX(chat_display_name), ?) AS display_name FROM messages WHERE chat_username=?",
-                    (username, username),
-                ).fetchone()
-                if row and row["display_name"]:
-                    return str(row["display_name"])
-        except sqlite3.Error:
-            pass
-    return username
 
 
 def media_public_url(path_value: str) -> str:
@@ -3047,7 +3044,17 @@ def docker_exec_start(exec_id: str, timeout: int = 15) -> str:
         sock.settimeout(timeout)
         sock.connect(str(DOCKER_SOCKET))
         sock.sendall(request)
-        _, _, body_raw = read_http_response(sock, timeout)
+        status, response_headers, body_raw = read_http_response(sock, timeout)
+        if status != 200:
+            raise RuntimeError(f"Docker exec 启动失败 (HTTP {status})")
+        # Engine 28 streams multiplexed frames until EOF with no HTTP length.
+        # Headers often arrive before stdout. Closing here would lose output
+        # and inspect a still-running exec, leaving its ExitCode unset.
+        if "content-length" not in response_headers and "transfer-encoding" not in response_headers:
+            chunks = [body_raw]
+            while chunk := sock.recv(65536):
+                chunks.append(chunk)
+            body_raw = b"".join(chunks)
     if not body_raw:
         return ""
     decoded = bytearray()
@@ -3184,12 +3191,12 @@ def parse_controller_output(result: dict) -> dict:
     return parsed if isinstance(parsed, dict) else {"raw_output": output}
 
 
-def run_wechat_controller(args: list[str], timeout: int = 20) -> dict:
-    command = " ".join(["python3", WECHAT_CONTROLLER, *args])
+def run_x11_controller(args: list[str], timeout: int = 20) -> dict:
+    command = shlex.join(["python3", WECHAT_CONTROLLER, *args])
     result = run_wechat_selkies_command(command, timeout=timeout)
     payload = parse_controller_output(result)
     result.pop("command", None)
-    if result.get("ok") and payload.get("ok", True):
+    if result.get("ok") and payload.get("ok") is True:
         return {"ok": True, "controller": payload, "raw": result}
     return {
         "ok": False,
@@ -3197,6 +3204,23 @@ def run_wechat_controller(args: list[str], timeout: int = 20) -> dict:
         "controller": payload,
         "raw": result,
     }
+
+
+def run_wechat_controller(args: list[str], timeout: int = 20, **context) -> dict:
+    return desktop_control.dispatch(args, run_x11_controller, timeout=timeout, **context)
+
+
+def opened_context(verified: dict, target: str) -> dict:
+    """Pin one backend and window across a send. Never retry through another driver."""
+    opened = verified["details"]["controller"]
+    window = opened["controller"]["window"]
+    return dict(backend=opened["backend"], target=target, expected_id=window["window_id"])
+
+
+def controller_status() -> dict:
+    result = run_wechat_controller(["status"], timeout=6)
+    result.pop("raw", None)
+    return result
 
 
 def random_delay(min_value: float, max_value: float) -> float:
@@ -3464,6 +3488,7 @@ def resolve_reply_mention(chat_username: str, mention: dict | None = None, menti
         or mention_target
     )
     alias = clean_contact_text(mention.get("alias"))
+    contact = {}
     if chat_username and (member_username or alias or display):
         contacts = contact_directory(chat_username)
         contact = contacts.get(member_username, {}) if member_username else {}
@@ -3501,6 +3526,8 @@ def prepare_verified_wechat_chat(
     target_name = preferred_chat_display_name(chat_username, chat_display_name) or clean_contact_text(chat_username)
     if not chat_username:
         return {"ok": False, "error": "缺少目标群 chatroom id，拒绝切换以避免发错群"}
+    if not unique_chat_title(chat_username, target_name):
+        return {"ok": False, "error": "会话名称重复或当前会话表不可用，拒绝自动选择收件人"}
     initial_refresh = refresh_probe_session_db(force=True)
     before_position = recent_session_position(chat_username)
     if not before_position:
@@ -3595,6 +3622,9 @@ def wechat_send_failure(
     result = {"ok": False, "error": str(error or message or "微信发送失败")}
     if details is not None:
         result["details"] = details
+        if any((details.get(k) or {}).get("uncertain") for k in ("paste", "submit", "send")
+               if isinstance(details.get(k), dict)):
+            result["uncertain"] = True
     system_log_event(
         "wechat_send",
         "error",
@@ -3717,8 +3747,11 @@ def paste_reply_to_wechat(
                 "--send-delay",
                 "0",
             ]
-        result = run_wechat_controller(controller_args, timeout=35)
+        context = opened_context(verified, target_name)
+        result = run_wechat_controller(controller_args, timeout=35, **context)
         paste_attempts.append({"attempt": attempt + 1, "paste": result})
+        if not result.get("ok") and result.get("backend") == "pelorus":
+            break
         if (
             can_blue_mention
             and not mention_required
@@ -3738,6 +3771,7 @@ def paste_reply_to_wechat(
                     "0",
                 ],
                 timeout=35,
+                **context,
             )
             fallback_verify = (fallback_result.get("controller") or {}).get("input_verify") or {}
             paste_attempts.append(
@@ -3822,8 +3856,9 @@ def paste_reply_to_wechat(
             chat_display_name=target_name,
             details=details,
         )
+    context.update(expected=reply_text, mention=(result.get("controller", {}).get("mention") or {}).get("display", ""))
     if not input_verify or not input_verify.get("ok") or needs_forced_reopen:
-        clear_result = run_wechat_controller(["clear"], timeout=15)
+        clear_result = run_wechat_controller(["clear"], timeout=15, **context)
         details = {
             "stage": "input_verify",
             "target_chat": target_name,
@@ -3849,7 +3884,7 @@ def paste_reply_to_wechat(
         draft_owners = {str(owner or "") for owner in ((draft_verify or {}).get("owners") or [])}
         wrong_owner = bool(draft_owners and chat_username not in draft_owners)
         if not open_verify.get("ok") or wrong_owner:
-            clear_result = run_wechat_controller(["clear"], timeout=15)
+            clear_result = run_wechat_controller(["clear"], timeout=15, **context)
             write_sender_state(
                 {
                     "active_chat_username": "",
@@ -3908,6 +3943,7 @@ def paste_reply_to_wechat(
         submit = run_wechat_controller(
             ["submit", "--send-delay", str(float(delays.get("send_delay_seconds") or 0.0))],
             timeout=35,
+            **context,
         )
         if not submit.get("ok"):
             details = {
@@ -3923,7 +3959,7 @@ def paste_reply_to_wechat(
                 "delays": delays,
             }
             return wechat_send_failure(
-                "微信发送按键失败，已按要求不发送",
+                "微信提交结果未知，请先核实会话" if submit.get("uncertain") else "微信发送按键失败",
                 submit.get("error") or "微信窗口发送失败",
                 chat_username=chat_username,
                 chat_display_name=target_name,
@@ -3958,23 +3994,37 @@ def paste_reply_to_wechat(
     }
 
 
+def unique_chat_title(username: str, title: str) -> bool:
+    if not username or not title or not MEMORY_DB.exists():
+        return False
+    try:
+        with closing(db_connect(MEMORY_DB, readonly=True)) as conn:
+            return conn.execute(
+                "SELECT 1 FROM chats WHERE username<>? AND trim(display_name)=? LIMIT 1",
+                (username, title.strip()),
+            ).fetchone() is None
+    except sqlite3.Error:
+        return False
+
+
 def chat_display_name_for(chat_username: str) -> str:
     chat_username = str(chat_username or "").strip()
     if not chat_username or not MEMORY_DB.exists():
         return ""
     try:
-        with db_connect(MEMORY_DB, readonly=True) as conn:
+        with closing(db_connect(MEMORY_DB, readonly=True)) as conn:
+            if table_exists(conn, "chats"):
+                row = conn.execute("SELECT display_name FROM chats WHERE username=?", (chat_username,)).fetchone()
+                if row and clean_contact_text(row[0]) and row[0] != chat_username:
+                    return clean_contact_text(row[0])
             row = conn.execute(
-                """
-                SELECT COALESCE(MAX(chat_display_name), chat_username) AS chat_display_name
-                FROM messages
-                WHERE chat_username=?
-                """,
+                "SELECT chat_display_name FROM messages WHERE chat_username=? "
+                "AND trim(chat_display_name)<>'' ORDER BY create_time DESC LIMIT 1",
                 (chat_username,),
             ).fetchone()
     except sqlite3.Error:
         return ""
-    return (row["chat_display_name"] if row else "") or chat_username
+    return clean_contact_text(row[0]) if row else ""
 
 
 def preferred_chat_display_name(chat_username: str = "", fallback: str = "") -> str:
@@ -4097,7 +4147,9 @@ def auto_outbox_for_message(message_uid: str) -> dict | None:
 def is_completed_auto_outbox(outbox: dict | None) -> bool:
     if not outbox:
         return False
-    return str(outbox.get("status") or "") in {"sent", "failed", "skipped", "rejected"}
+    # If interrupted while submitting, require manual reconciliation rather
+    # than replaying a potentially successful desktop action on restart.
+    return str(outbox.get("status") or "") in {"sent", "failed", "skipped", "rejected", "submitting"}
 
 
 def auto_outbox_for_related_message(message_uid: str, *, trigger: str = "") -> dict | None:
@@ -5252,11 +5304,13 @@ def read_sync_status() -> dict:
 
 
 def login_guard_sync_probe(config: dict) -> dict:
+    sync_status = read_sync_status()
+    if sync_status.get("state") == "waiting_for_account":
+        return {"ok": False, "reason": "waiting_for_account"}
     stale_minutes = clamp_int(config.get("login_guard", {}).get("stale_sync_minutes"), 5, 1, 1440)
     latest_time = latest_memory_message_time()
     now_epoch = int(time.time())
     message_age_seconds = max(0, now_epoch - latest_time) if latest_time else None
-    sync_status = read_sync_status()
     status_time = (
         sync_status.get("finished_at")
         or sync_status.get("updated_at")
@@ -5358,12 +5412,7 @@ def login_guard_once(config: dict | None = None, force_action: bool = False, for
 
     checked_at = now_iso()
     probe = login_guard_sync_probe(config)
-    controller = run_wechat_controller(["status"], timeout=12)
-    previous = login_guard_state()
-    online = bool(probe.get("ok") and controller.get("ok"))
-    details = {"probe": probe, "controller": controller}
-
-    if probe.get("reason") == "no_sync_signal" and not force_action:
+    if probe.get("reason") in {"no_sync_signal", "waiting_for_account"} and not force_action:
         state = write_login_guard_state(
             {
                 "ok": True,
@@ -5371,12 +5420,21 @@ def login_guard_once(config: dict | None = None, force_action: bool = False, for
                 "phase": "unknown",
                 "last_checked_at": checked_at,
                 "last_error": "等待聊天同步状态文件生成，暂不判断为掉线",
-                "details": details,
+                "details": {"probe": probe},
             }
         )
-        return {"ok": True, "state": public_login_guard_state(config), "online": False, "skipped": True, "reason": "no_sync_signal"}
+        return {"ok": True, "state": public_login_guard_state(config), "online": False, "skipped": True, "reason": probe["reason"]}
 
-    if online and not force_action:
+    controller = controller_status()
+    previous = login_guard_state()
+    details = {"probe": probe, "controller": controller}
+    if not controller.get("ok"):
+        write_login_guard_state({"ok": False, "phase": "unknown", "last_checked_at": checked_at,
+                                 "last_error": controller.get("error"), "details": details})
+        return {"ok": False, "skipped": True, "reason": "controller_unavailable",
+                "state": public_login_guard_state(config)}
+    login_window = controller["controller"].get("login_window", False)
+    if probe.get("ok") and not login_window and not force_action:
         recovery_result = {}
         previously_unresolved = previous.get("phase") in {
             "suspected_logout",
@@ -5416,7 +5474,7 @@ def login_guard_once(config: dict | None = None, force_action: bool = False, for
     phase = "suspected_logout"
     action_result = {}
     error = ""
-    if guard.get("auto_click_relogin", True) or force_action:
+    if login_window and (guard.get("auto_click_relogin", True) or force_action):
         with WECHAT_SEND_LOCK:
             action_result = run_wechat_controller(["login-guard-click"], timeout=18)
         details["action"] = action_result
@@ -7782,7 +7840,7 @@ def maybe_execute_auto_skill(message: dict, config: dict, scoring: dict) -> dict
                     "details": {"mention_required": mention_required, "mention_reason": mention_plan.get("reason") or ""},
                 },
                 "auto_send",
-                status="approved",
+                status="submitting",
             )
             set_auto_reply_live("sending", message, scoring=scoring, reply_text=reply_text, details={"skill": "web-search"})
             send_started = time.time()
@@ -7895,7 +7953,7 @@ def maybe_execute_auto_skill(message: dict, config: dict, scoring: dict) -> dict
                     "details": {"mention_required": mention_required, "mention_reason": mention_plan.get("reason") or ""},
                 },
                 "auto_send",
-                status="approved",
+                status="submitting",
             )
             set_auto_reply_live("sending", message, scoring=scoring, reply_text=reply_text, details={"skill": "image-understanding"})
             send_started = time.time()
@@ -7969,7 +8027,7 @@ def maybe_execute_auto_skill(message: dict, config: dict, scoring: dict) -> dict
                     "details": {"mention_required": mention_required, "mention_reason": mention_plan.get("reason") or ""},
                 },
                 "auto_send",
-                status="approved",
+                status="submitting",
             )
             set_auto_reply_live("sending", message, scoring=scoring, reply_text=reply_text, details={"skill": "official-account-reader"})
             send_started = time.time()
@@ -8026,7 +8084,7 @@ def maybe_execute_auto_skill(message: dict, config: dict, scoring: dict) -> dict
                 "trigger": "skill:meme-sender:image-request",
             },
             "auto_send",
-            status="approved",
+            status="submitting",
         )
         result = run_meme_sender(
             {
@@ -8085,7 +8143,7 @@ def maybe_execute_auto_skill(message: dict, config: dict, scoring: dict) -> dict
                 "trigger": "skill:meme-sender",
             },
             "auto_send",
-            status="approved",
+            status="submitting",
         )
         result = run_meme_sender(
             {
@@ -8164,6 +8222,13 @@ def resume_auto_outbox_send(message: dict, outbox: dict, config: dict, scoring: 
     ):
         auto_reply_skip(message, "skip_legacy_blue_mention_failed_outbox", scoring or {})
         return {"ok": True, "sent": False, "skipped": True, "reason": "legacy_blue_mention_failed_outbox"}
+    with closing(db_connect(AI_DB)) as conn, conn:
+        claim = conn.execute(
+            "UPDATE reply_outbox SET status='submitting',updated_at=? WHERE outbox_id=? AND status=?",
+            (now_iso(), outbox["outbox_id"], outbox["status"]),
+        )
+        if not claim.rowcount:
+            return {"ok": True, "skipped": True, "reason": "already_processed"}
     mention_payload = details.get("mention") if isinstance(details.get("mention"), dict) else {}
     mention_required = bool(details.get("mention_required"))
     set_auto_reply_live(
@@ -8336,6 +8401,7 @@ def set_auto_reply_live(
     reply_text: str = "",
     error: str = "",
     details: dict | None = None,
+    state_patch: dict | None = None,
 ) -> None:
     live = {
         "phase": phase,
@@ -8353,7 +8419,7 @@ def set_auto_reply_live(
         "error": str(error or "")[:240],
         "details": details or {},
     }
-    write_auto_reply_state({"live": live, "last_action_at": now_iso()})
+    write_auto_reply_state({**(state_patch or {}), "live": live, "last_action_at": live["updated_at"]})
     if phase in {"failed", "sent", "skipped", "silent"}:
         level = "error" if phase == "failed" else "warning" if phase in {"skipped", "silent"} else "success"
         system_log_from_message(
@@ -10094,7 +10160,7 @@ def send_group_daily_report(
             "trigger": "auto_report" if send else "manual_report",
         },
         "auto_send" if send else "draft_only",
-        status="approved",
+        status="submitting" if send else "approved",
     )
     delays = reply_sender_delays(config)
     set_auto_reply_live(
@@ -10402,7 +10468,7 @@ def auto_reply_execute_message(row: dict, config: dict) -> dict:
             "details": {"mention_required": mention_required, "mention_reason": mention_plan.get("reason") or ""},
         },
         "auto_send",
-        status="approved",
+        status="submitting",
     )
     delays = reply_sender_delays(config)
     set_auto_reply_live(
@@ -10671,10 +10737,10 @@ def send_image_to_wechat(
     ]
     if send:
         controller_args.append("--send")
-    result = run_wechat_controller(controller_args, timeout=45)
+    result = run_wechat_controller(controller_args, timeout=45, **opened_context(verified, target_name))
     if not result.get("ok"):
         return wechat_send_failure(
-            "微信图片发送失败，已按要求不发送文字兜底",
+            "微信图片提交结果未知，请先核对会话" if result.get("uncertain") else "微信图片发送失败，已按要求不发送文字兜底",
             result.get("error") or "微信图片发送失败",
             chat_username=chat_username,
             chat_display_name=target_name,
@@ -10708,6 +10774,16 @@ def send_image_to_wechat(
 
 
 def auto_reply_once(config: dict | None = None) -> dict:
+    # A manual run and the timer must not both approve the same candidate.
+    if not AUTO_REPLY_CYCLE_LOCK.acquire(blocking=False):
+        return {"ok": True, "reason": "already_running", "processed": 0, "sent": 0, "failed": 0, "skipped": 0}
+    try:
+        return _auto_reply_cycle(config)
+    finally:
+        AUTO_REPLY_CYCLE_LOCK.release()
+
+
+def _auto_reply_cycle(config: dict | None = None) -> dict:
     config = config or read_config()
     sender = config.get("reply_sender", {})
     state = auto_reply_state()
@@ -10799,6 +10875,7 @@ def execute_reply_to_wechat(payload: dict, send: bool) -> dict:
     return {
         "ok": bool(result.get("ok")),
         "sent": bool(send and result.get("ok")),
+        "uncertain": bool(result.get("uncertain")),
         "status": status,
         "outbox": updated,
         "error": None if result.get("ok") else result.get("error"),
@@ -12106,9 +12183,13 @@ def write_semantic_state(payload: dict) -> None:
 
 
 def semantic_runs(limit: int = 20) -> dict:
-    init_semantic_memory()
+
     limit = clamp_int(limit, 20, 1, 100)
-    with db_connect(AI_DB, readonly=True) as conn:
+    if not AI_DB.is_file():
+        return {"ok": True, "state": semantic_state(), "runs": []}
+    with closing(db_connect(AI_DB, readonly=True)) as conn:
+        if not table_exists(conn, "ai_memory_extract_runs"):
+            return {"ok": True, "state": semantic_state(), "runs": []}
         rows = [
             dict(row)
             for row in conn.execute(
@@ -16453,6 +16534,8 @@ def auto_reply_loop() -> None:
     initialize_auto_reply_state()
     global AUTO_REPLY_LAST_ACTIVE
     AUTO_REPLY_LAST_ACTIVE = False
+    inactive_activation = None
+    next_inactive_heartbeat = 0.0
     while True:
         sleep_seconds = 5.0
         try:
@@ -16461,32 +16544,34 @@ def auto_reply_loop() -> None:
             sleep_seconds = clamp_float(sender.get("poll_interval_seconds"), 5, 1.0, 300.0)
             activation = auto_reply_activation_state(config)
             active = bool(activation.get("active"))
-            write_auto_reply_state(
-                {
-                    "enabled": bool(sender.get("enabled", False)),
-                    "running": active,
-                    "last_checked_at": now_iso(),
-                    "last_inactive_reason": activation.get("reason") or "",
-                }
-            )
-            if active and not AUTO_REPLY_LAST_ACTIVE:
-                add_auto_reply_event("enabled", "自动接话监听已恢复", {"ok": True, "resumed": True})
-                AUTO_REPLY_LAST_ACTIVE = True
+            heartbeat = {
+                "enabled": bool(sender.get("enabled", False)),
+                "running": active,
+                "last_inactive_reason": activation.get("reason") or "",
+            }
             if not active:
                 AUTO_REPLY_LAST_ACTIVE = False
-                state = auto_reply_state()
-                live = state.get("live") if isinstance(state.get("live"), dict) else {}
-                phase = "paused" if activation.get("reason") == "maintenance_paused" else "disabled"
-                if live.get("phase") != phase or live.get("details", {}).get("reason") != activation.get("reason"):
-                    set_auto_reply_live(
-                        phase,
-                        details={
-                            **activation,
-                        },
-                    )
-                write_auto_reply_state({"last_skip_reason": activation.get("reason") or "disabled"})
+                # Keep polling config at the original cadence. Only persist transitions
+                # and one heartbeat per minute while the inactive state is unchanged.
+                now = time.monotonic()
+                changed = activation != inactive_activation
+                if changed or now >= next_inactive_heartbeat:
+                    reason = activation.get("reason") or "disabled"
+                    heartbeat.update(last_checked_at=now_iso(), last_skip_reason=reason)
+                    if changed:
+                        phase = "paused" if reason == "maintenance_paused" else "disabled"
+                        set_auto_reply_live(phase, details=activation, state_patch=heartbeat)
+                    else:
+                        write_auto_reply_state(heartbeat)
+                    inactive_activation = activation
+                    next_inactive_heartbeat = now + 60.0
                 time.sleep(min(5.0, sleep_seconds))
                 continue
+            inactive_activation = None
+            write_auto_reply_state({**heartbeat, "last_checked_at": now_iso()})
+            if not AUTO_REPLY_LAST_ACTIVE:
+                add_auto_reply_event("enabled", "自动接话监听已恢复", {"ok": True, "resumed": True})
+                AUTO_REPLY_LAST_ACTIVE = True
             result = auto_reply_once(config)
             if result.get("sent") or result.get("failed"):
                 add_auto_reply_event(
@@ -16630,7 +16715,9 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         query = parse_qs(parsed.query)
         try:
-            if parsed.path == "/api/status":
+            if parsed.path == "/api/controller/status":
+                json_response(self, controller_status())
+            elif parsed.path == "/api/status":
                 json_response(self, api_status(str(query.get("chat", [""])[0] or "").strip()))
             elif parsed.path == "/api/status-lite":
                 json_response(self, api_status_lite())
@@ -16933,12 +17020,23 @@ class Handler(BaseHTTPRequestHandler):
             json_response(self, {"ok": False, "error": str(exc)}, 500)
 
 
+def ensure_first_run_memory() -> None:
+    """The console is available before the first account has been configured."""
+    if MEMORY_DB.exists():
+        return
+    from memory_ingest import init_memory_db
+    MEMORY_DB.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(MEMORY_DB, timeout=20)) as conn, conn:
+        init_memory_db(conn)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Serve local WeChat Agent console")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8078)
     args = parser.parse_args(argv)
     write_json(CONFIG_FILE, read_config())
+    ensure_first_run_memory()
     init_semantic_memory()
     backfill_fact_graph_edges(limit=160)
     initialize_semantic_state()

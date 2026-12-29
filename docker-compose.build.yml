@@ -1,15 +1,11 @@
 services:
   wechat-memory-sync:
-    build:
-      context: .
+    # The base Compose file defines the shared build context.
+    pull_policy: build
     image: local/wechat-memory-suite:latest
 
   wechat-ai-memory:
-    build:
-      context: .
     image: local/wechat-memory-suite:latest
 
   wechat-agent-console:
-    build:
-      context: .
     image: local/wechat-memory-suite:latest

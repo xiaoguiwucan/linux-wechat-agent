@@ -2,8 +2,7 @@
 """Small X11 controller for the Linux WeChat window.
 
 This script intentionally does not inspect screenshots or write WeChat databases.
-It drives the main Linux WeChat window through X11 and closes embedded web
-windows that would otherwise steal focus.
+Status checks are read-only. Display selection supports both legacy and current Selkies.
 """
 
 from __future__ import annotations
@@ -13,13 +12,24 @@ import base64
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 
-DISPLAY = ":1"
+def desktop_display() -> str:
+    explicit = os.getenv("WECHAT_DISPLAY") or os.getenv("DISPLAY")
+    if explicit:
+        return explicit
+    displays = [p.name[1:] for p in Path("/tmp/.X11-unix").glob("X*") if p.name[1:].isdigit()]
+    if len(displays) > 1:
+        raise RuntimeError("存在多个 X11 显示器，请指定 WECHAT_DISPLAY")
+    return ":" + (displays[0] if displays else "1")
+
+
+DISPLAY = desktop_display() if __name__ == "__main__" else os.getenv("DISPLAY", ":1")
+EXPECTED_WINDOW = None
 
 
 def run(args: list[str], input_text: str | None = None, check: bool = True) -> subprocess.CompletedProcess:
@@ -72,29 +82,7 @@ def window_name(window_id: str) -> str:
     return xdotool("getwindowname", window_id, check=False).strip()
 
 
-def close_non_main_wechat_windows() -> None:
-    result = run(["xdotool", "search", "--onlyvisible", "--name", "微信"], check=False)
-    for window_id in result.stdout.splitlines():
-        window_id = window_id.strip()
-        if not window_id:
-            continue
-        try:
-            geom = window_geometry(window_id)
-            props = xprop(window_id)
-        except Exception:
-            continue
-        width = int(geom.get("width") or 0)
-        height = int(geom.get("height") or 0)
-        if width * height < 20_000:
-            continue
-        if "wechat" in props:
-            continue
-        xdotool("windowclose", window_id, check=False)
-        sleep_seconds(0.2)
-
-
-def find_main_window() -> dict:
-    close_non_main_wechat_windows()
+def find_main_window(*, allow_login: bool = False) -> dict:
     result = run(["xdotool", "search", "--onlyvisible", "--class", "wechat"], check=False)
     candidates: list[dict] = []
     for window_id in result.stdout.splitlines():
@@ -105,14 +93,23 @@ def find_main_window() -> dict:
         height = int(geom.get("height") or 0)
         name = window_name(window_id.strip())
         props = xprop(window_id.strip())
-        if name != "微信" or width < 240 or height < 320 or "wechat" not in props:
+        if name not in ("微信", "WeChat") or width < 240 or height < 320 or "wechat" not in props.lower():
             continue
         geom["name"] = name
         geom["area"] = width * height
         candidates.append(geom)
     if not candidates:
         raise RuntimeError("未找到可控制的微信主聊天窗口")
-    return max(candidates, key=lambda item: int(item.get("area") or 0))
+    window = max(candidates, key=lambda item: int(item.get("area") or 0))
+    if EXPECTED_WINDOW and str(window["window_id"]) != EXPECTED_WINDOW:
+        raise RuntimeError("操作期间微信窗口已改变")
+    if not allow_login and is_login_window(window):
+        raise RuntimeError("微信仍在登录页，拒绝执行聊天操作")
+    return window
+
+
+def is_login_window(window: dict) -> bool:
+    return window["width"] <= 420 and window["height"] <= 520
 
 
 def sleep_seconds(seconds: float) -> None:
@@ -500,8 +497,8 @@ def focus_active() -> dict:
 
 
 def window_status() -> dict:
-    window = find_main_window()
-    return {"window": window, "available": True}
+    window = find_main_window(allow_login=True)
+    return {"window": window, "available": True, "login_window": is_login_window(window)}
 
 
 def clear_active() -> dict:
@@ -516,7 +513,9 @@ def clear_active() -> dict:
 
 
 def login_guard_click(ack_ratio_y: float = 0.56, login_ratio_y: float = 0.76) -> dict:
-    window = find_main_window()
+    window = find_main_window(allow_login=True)
+    if not is_login_window(window):
+        raise RuntimeError("当前窗口不是微信登录页")
     activate(window)
     width = int(window["width"])
     height = int(window["height"])
@@ -539,12 +538,13 @@ def login_guard_click(ack_ratio_y: float = 0.56, login_ratio_y: float = 0.76) ->
     }
 
 
-def main() -> int:
+def parse_action(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "action",
-        choices=["open", "paste", "mention-paste", "image", "submit", "focus", "status", "clear", "login-guard-click"],
+        choices=["open", "paste", "mention-paste", "image", "clip-image", "submit", "focus", "status", "clear", "login-guard-click"],
     )
+    parser.add_argument("--expected-window", default="")
     parser.add_argument("--chat-name-b64", default="")
     parser.add_argument("--text-b64", default="")
     parser.add_argument("--mention-alias-b64", default="")
@@ -555,7 +555,13 @@ def main() -> int:
     parser.add_argument("--send-delay", type=float, default=0.0)
     parser.add_argument("--ack-ratio-y", type=float, default=0.56)
     parser.add_argument("--login-ratio-y", type=float, default=0.76)
-    args = parser.parse_args()
+    return parser.parse_args(argv)
+
+
+def main() -> int:
+    global EXPECTED_WINDOW
+    args = parse_action()
+    EXPECTED_WINDOW = args.expected_window
     try:
         if args.action == "open":
             payload = open_chat(b64_decode(args.chat_name_b64), args.switch_delay)
@@ -569,6 +575,10 @@ def main() -> int:
                 args.send,
                 args.send_delay,
             )
+        elif args.action == "clip-image":
+            proc = start_image_clipboard(b64_decode(args.image_path_b64))
+            finish_clipboard(proc)
+            payload = {"clipboard_ready": True}
         elif args.action == "image":
             payload = paste_image_active(b64_decode(args.image_path_b64), args.send, args.send_delay)
         elif args.action == "submit":

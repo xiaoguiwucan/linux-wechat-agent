@@ -1,20 +1,21 @@
+# Build a single shared image. The other two services depend on the builder
+# service and reuse its tag without pulling or concurrently rebuilding it.
+x-agent-image: &agent-image
+  image: ${WECHAT_AGENT_IMAGE:-linux-wechat-agent:0.5.0}
+  pull_policy: never
+
 services:
   wechat-selkies:
-    image: ${WECHAT_SELKIES_IMAGE:-ghcr.io/nickrunning/wechat-selkies:0.0.12-minimal}
+    image: ${WECHAT_SELKIES_IMAGE:-ghcr.io/nickrunning/wechat-selkies:1.0.6-minimal}
     platform: ${WECHAT_SELKIES_PLATFORM:-}
     container_name: wechat-selkies
     restart: unless-stopped
-    cap_add:
-      - SYS_PTRACE
-    security_opt:
-      - seccomp=unconfined
     shm_size: "${SHM_SIZE:-1gb}"
     ports:
       - "${HTTP_BIND:-127.0.0.1}:${HTTP_PORT:-3000}:3000"
       - "${HTTPS_BIND:-127.0.0.1}:${HTTPS_PORT:-3001}:3001"
     volumes:
       - ./config:/config
-      - ./tools/wechat-decrypt:/opt/wechat-decrypt:ro
       - ./agent_console:/opt/wechat-controller:ro
       - ./runtime/wechat-decrypt:/runtime/wechat-decrypt
     environment:
@@ -24,11 +25,20 @@ services:
       - LC_ALL=${LC_ALL:-zh_CN.UTF-8}
       - AUTO_START_WECHAT=${AUTO_START_WECHAT:-true}
       - AUTO_START_QQ=${AUTO_START_QQ:-false}
-      - CUSTOM_USER=${CUSTOM_USER:-}
-      - PASSWORD=${PASSWORD}
+      - CUSTOM_USER=${CUSTOM_USER:-abc}
+      - PASSWORD=${PASSWORD:?Set a nonempty web password in .env}
+      - SELKIES_PELORUS=${SELKIES_PELORUS:-true}
+      - SELKIES_ALLOWED_ORIGINS
+      - ENABLE_WECHAT_AUTO_LOGIN=${ENABLE_WECHAT_AUTO_LOGIN:-false}
+      - AUTO_LOGIN_DELAY=${AUTO_LOGIN_DELAY:-3}
+      - ENABLE_WECHAT_NIGHTLY_RESTART=${ENABLE_WECHAT_NIGHTLY_RESTART:-false}
+      - WECHAT_NIGHTLY_STOP_TIME=${WECHAT_NIGHTLY_STOP_TIME:-23:30}
+      - WECHAT_NIGHTLY_START_TIME=${WECHAT_NIGHTLY_START_TIME:-01:30}
 
   wechat-memory-sync:
-    image: ${WECHAT_AGENT_IMAGE:-docker.io/xiaoguiwucan/linux-wechat-agent:latest}
+    <<: *agent-image
+    build: .
+    pull_policy: ${WECHAT_AGENT_PULL_POLICY:-build}
     container_name: wechat-memory-sync
     restart: unless-stopped
     depends_on:
@@ -63,7 +73,7 @@ services:
       - /app/runtime/wechat-decrypt/config.json
 
   wechat-ai-memory:
-    image: ${WECHAT_AGENT_IMAGE:-docker.io/xiaoguiwucan/linux-wechat-agent:latest}
+    <<: *agent-image
     container_name: wechat-ai-memory
     restart: unless-stopped
     depends_on:
@@ -72,7 +82,6 @@ services:
       - "${AI_MEMORY_BIND:-127.0.0.1}:${AI_MEMORY_PORT:-8090}:8090"
     volumes:
       - ./runtime:/app/runtime
-      - /var/run/docker.sock:/var/run/docker.sock:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
     command:
@@ -92,7 +101,7 @@ services:
       - /app/runtime/ai-memory/ai_status.json
 
   wechat-agent-console:
-    image: ${WECHAT_AGENT_IMAGE:-docker.io/xiaoguiwucan/linux-wechat-agent:latest}
+    <<: *agent-image
     container_name: wechat-agent-console
     restart: unless-stopped
     depends_on:
@@ -103,6 +112,10 @@ services:
       - ./runtime:/app/runtime
       - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
+      - WECHAT_CONTROL_BACKEND=${WECHAT_CONTROL_BACKEND:-auto}
+      - PELORUS_BASE_URL=http://wechat-selkies:3000
+      - PELORUS_USER=${CUSTOM_USER:-abc}
+      - PELORUS_PASSWORD=${PASSWORD:?Set a nonempty web password in .env}
       - WECHAT_SOURCE_DB_DIR=/app/config/xwechat_files/${WECHAT_ACCOUNT_DIR_NAME:-PLEASE_SET_WECHAT_ACCOUNT_DIR}/db_storage
     extra_hosts:
       - "host.docker.internal:host-gateway"

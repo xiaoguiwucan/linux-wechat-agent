@@ -224,6 +224,13 @@
                     <button id="saveLoginGuardBtn" class="btn primary" type="button">保存守护</button>
                   </div>
                 </div>
+                <div id="controllerStatus" class="login-guard-status controller-status">
+                  <div role="status" aria-live="polite">
+                    <strong id="controllerTitle">微信桌面控制</strong>
+                    <span id="controllerDetail">仅查看窗口和控件状态，不会点击登录或发送消息。</span>
+                  </div>
+                  <button id="controllerCheckBtn" class="btn tiny" type="button">检测控制器</button>
+                </div>
                 <div class="login-guard-grid">
                   <label class="switch-label"><input id="loginGuardEnabled" type="checkbox" /><span>启用登录守护</span></label>
                   <label class="switch-label"><input id="loginGuardAutoClick" type="checkbox" /><span>掉线自动点登录</span></label>

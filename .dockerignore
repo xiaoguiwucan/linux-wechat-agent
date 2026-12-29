@@ -6,3 +6,9 @@ runtime
 tools
 __pycache__
 *.pyc
+
+dist
+backups
+exports
+tmp
+.env.*

@@ -3840,6 +3840,9 @@ mark {
 .login-guard-status.ok { border-color: rgba(155,244,210,.25); background: rgba(155,244,210,.07); }
 .login-guard-status.warn { border-color: rgba(255,211,123,.26); background: rgba(255,211,123,.06); }
 .login-guard-status.bad { border-color: rgba(255,125,125,.32); background: rgba(255,125,125,.075); }
+.controller-status { flex-wrap: wrap; }
+.controller-status > div { flex: 1 1 200px; overflow-wrap: anywhere; }
+.controller-status button { flex-shrink: 0; }
 .login-guard-status strong,
 .login-guard-status span { display: block; }
 .login-guard-status span {

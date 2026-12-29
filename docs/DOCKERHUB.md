@@ -61,20 +61,23 @@ docker.io/xiaoguiwucan/linux-wechat-agent:latest
 
 ## 多架构发布
 
-默认已经同时发布 amd64 和 arm64。如需调整平台，可设置 `PLATFORMS`：
+发布脚本默认构建 amd64 和 arm64。如需调整平台，可设置 `PLATFORMS`：
 
 ```bash
 PLATFORMS=linux/amd64,linux/arm64 ./scripts/publish-dockerhub.sh docker.io/xiaoguiwucan/linux-wechat-agent 0.3.1
 ```
 
-`wechat-selkies` 微信 GUI 镜像 `ghcr.io/nickrunning/wechat-selkies:0.0.12-minimal` 也已验证包含 `linux/amd64` 和 `linux/arm64`。
+`wechat-selkies` 微信 GUI 镜像 `ghcr.io/nickrunning/wechat-selkies:1.0.6-minimal` 也已验证包含 `linux/amd64` 和 `linux/arm64`。
 
-## 部署机器如何使用镜像
+## 部署机器如何使用已发布的镜像
+
+本版 Compose 默认使用当前源码。仅在已确认所需版本已发布后使用下列预构建配置，避免把旧版 latest 当作新版。
 
 `.env` 中配置：
 
 ```env
-WECHAT_AGENT_IMAGE=docker.io/xiaoguiwucan/linux-wechat-agent:latest
+WECHAT_AGENT_IMAGE=docker.io/xiaoguiwucan/linux-wechat-agent:已发布版本号
+WECHAT_AGENT_PULL_POLICY=missing
 ```
 
 启动：

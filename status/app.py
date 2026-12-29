@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from socket import AF_UNIX, SOCK_STREAM, socket
+from socket import SOCK_STREAM, socket
 from urllib.parse import unquote, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -147,6 +147,7 @@ def probe_http(host: str, port: int, path: str = "/", timeout: float = 1.5) -> d
 def docker_request(method: str, path: str, timeout: float = 1.5) -> tuple[int, dict | list | str]:
     if not DOCKER_SOCK.exists():
         return 0, {"error": "docker socket not mounted"}
+    from socket import AF_UNIX
     sock = socket(AF_UNIX, SOCK_STREAM)
     sock.settimeout(timeout)
     try:

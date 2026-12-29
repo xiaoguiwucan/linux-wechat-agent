@@ -204,6 +204,15 @@ async function fetchJson(url, options) {
   return payload;
 }
 
+// Share only concurrent reads. A completed request must never mask new data.
+const pendingReads = new Map();
+function readOnce(url) {
+  if (!pendingReads.has(url)) {
+    pendingReads.set(url, fetchJson(url).finally(() => pendingReads.delete(url)));
+  }
+  return pendingReads.get(url);
+}
+
 function activeProfile() {
   const profiles = state.config?.llm_profiles || [];
   return profiles.find((item) => item.id === state.activeProfileId) || profiles[0] || {};
@@ -293,7 +302,13 @@ function updateTop() {
   renderModeCards();
   renderOverviewServices();
   renderOverviewMemory();
-  if (semantic.graph) renderGraph(semantic.graph || { nodes: [], edges: [] });
+  // The lightweight status response carries no graph. Preserve zoom and layout
+  // while the graph and the fallback summary's message count are unchanged.
+  if (semantic.graph && (state.graph.source !== semantic.graph || state.graph.messageCount !== memory.messages)) {
+    renderGraph(semantic.graph);
+    state.graph.source = semantic.graph;
+    state.graph.messageCount = memory.messages;
+  }
   renderAutoReplyLive();
 }
 
@@ -383,7 +398,8 @@ async function loadSystemLogs() {
   if (filter.category && filter.category !== "all") params.set("category", filter.category);
   if (filter.level && filter.level !== "all") params.set("level", filter.level);
   if (filter.query) params.set("q", filter.query);
-  const payload = await fetchJson(`/api/system-logs?${params.toString()}`);
+  const payload = await readOnce(`/api/system-logs?${params.toString()}`);
+  if (filter !== state.systemLogFilter) return;
   state.systemLogs = payload;
   renderSystemLogs();
 }
@@ -430,7 +446,9 @@ function renderSystemLogs() {
   const levels = [{ level: "all", label: "全部等级" }, ...(payload.levels || [])];
   const activeCategory = state.systemLogFilter?.category || "all";
   const activeLevel = state.systemLogFilter?.level || "all";
-  if ($("systemLogSearch")) $("systemLogSearch").value = state.systemLogFilter?.query || "";
+  if ($("systemLogSearch") && document.activeElement !== $("systemLogSearch")) {
+    $("systemLogSearch").value = state.systemLogFilter?.query || "";
+  }
   const categoryFilters = categories
     .map((item) => {
       const active = activeCategory === item.category;
@@ -1295,7 +1313,7 @@ function renderClawbotStatus() {
 }
 
 async function refreshClawbotStatus() {
-  const payload = await fetchJson("/api/clawbot/status");
+  const payload = await readOnce("/api/clawbot/status");
   state.clawbot = payload.clawbot || state.clawbot;
   renderClawbotStatus();
 }
@@ -1323,7 +1341,7 @@ async function clawbotAction(action, button) {
     if (action === "login") {
       let remaining = 12;
       const timer = setInterval(() => {
-        refreshClawbotStatus().catch(() => {});
+        if (state.view === "services") poll(refreshClawbotStatus);
         remaining -= 1;
         if (remaining <= 0) clearInterval(timer);
       }, 2500);
@@ -3963,17 +3981,19 @@ async function load() {
 }
 
 async function refreshStatus() {
+  const view = state.view;
   const payload = await fetchJson(statusLiteUrl());
+  if (document.hidden) return;
   mergeRuntimeStatus(payload);
   updateTop();
   renderProfiles();
   renderSemanticRuns();
-  if (state.view === "services") await loadSuiteStatus();
-  if (state.view === "chat") await loadChats(true);
-  if (state.view === "skills") await loadSkills();
-  if (state.view === "database") await loadDatabaseOverview();
-  if (state.view === "photos") await loadPhotos();
-  if (state.view === "logs") await loadSystemLogs().catch(() => {});
+  if (view !== state.view) return;
+  if (view === "services") await loadSuiteStatus();
+  else if (view === "chat") await loadChats(true);
+  else if (view === "skills") await loadSkills();
+  else if (view === "database") await loadDatabaseOverview();
+  else if (view === "photos") await loadPhotos();
 }
 
 async function refreshFullStatus() {
@@ -3989,14 +4009,18 @@ async function refreshFullStatus() {
 }
 
 async function refreshAutoReplyLive() {
+  const previous = state.autoReply;
   const payload = await fetchJson("/api/reply/auto-state");
+  if (document.hidden || state.autoReply !== previous) return;
   state.autoReply = payload.auto_reply || state.autoReply;
   renderAutoReplyStatus();
   renderAutoReplyLive();
 }
 
 async function loadChats(refreshMessages = false) {
-  const [summary, data, types] = await Promise.all([fetchJson("/api/chats/summary"), fetchJson("/api/chats"), fetchJson("/api/chats/types")]);
+  const [summary, data, types] = await Promise.all([readOnce("/api/chats/summary"), readOnce("/api/chats"), readOnce("/api/chats/types")]);
+  if (refreshMessages && (document.hidden || state.view !== "chat")) return;
+  const previousGroups = new Map(groupChatsForReply().map((chat) => [chat.username, chat.display_name]));
   state.chatSummary = summary;
   state.chats = data.chats || [];
   state.chatTypes = types.types || [];
@@ -4007,14 +4031,20 @@ async function loadChats(refreshMessages = false) {
   renderTypeFilter();
   renderChatStats();
   renderChatList();
-  renderReplyAllowedChats();
-  renderReplyExcludedChatOptions();
-  if ($("replyExcludedChat") && !$("replyExcludedChat").disabled) {
-    loadExcludedMembersForSelectedChat().catch((error) => {
-      if ($("replyExcludedMembers")) $("replyExcludedMembers").innerHTML = `<div class="empty-state compact">成员加载失败：${escapeHtml(error.message)}</div>`;
-    });
+  // Incoming messages reorder chats. Refresh the reply forms and member list
+  // only when the groups themselves change, not on every message poll.
+  const groups = groupChatsForReply();
+  if (!refreshMessages || groups.length !== previousGroups.size ||
+      groups.some((chat) => !previousGroups.has(chat.username) || previousGroups.get(chat.username) !== chat.display_name)) {
+    renderReplyAllowedChats();
+    renderReplyExcludedChatOptions();
+    if ($("replyExcludedChat") && !$("replyExcludedChat").disabled) {
+      loadExcludedMembersForSelectedChat().catch((error) => {
+        if ($("replyExcludedMembers")) $("replyExcludedMembers").innerHTML = `<div class="empty-state compact">成员加载失败：${escapeHtml(error.message)}</div>`;
+      });
+    }
+    fillChatReplyForm();
   }
-  fillChatReplyForm();
   renderMemoryChatSelects();
   if (!state.selectedChat && state.chats.length) await selectChat(state.chats[0].username);
   else if (refreshMessages && state.selectedChat) await loadCurrentMessages();
@@ -4837,8 +4867,8 @@ async function recognizeImageMessage(messageUid) {
 
 async function loadSuiteStatus() {
   const [payload, clawbotPayload] = await Promise.all([
-    fetchJson("/api/suite-status"),
-    fetchJson("/api/clawbot/status").catch(() => null),
+    readOnce("/api/suite-status"),
+    readOnce("/api/clawbot/status").catch(() => null),
   ]);
   state.suite = payload;
   if (clawbotPayload?.clawbot) state.clawbot = clawbotPayload.clawbot;
@@ -4950,6 +4980,46 @@ async function cleanupLogs() {
   } finally {
     button.disabled = false;
     button.textContent = original;
+  }
+}
+
+async function checkControllerStatus() {
+  const button = $("controllerCheckBtn");
+  if (!button || button.disabled) return;
+  const panel = $("controllerStatus");
+  const title = $("controllerTitle");
+  const detail = $("controllerDetail");
+  button.disabled = true;
+  panel.classList.remove("ok", "warn", "bad");
+  title.textContent = "正在检测微信桌面";
+  detail.textContent = "正在读取控制器状态…";
+  try {
+    const payload = await fetchJson("/api/controller/status", { cache: "no-store" });
+    if (!payload.ok) throw new Error(payload.error || "控制器未响应");
+    const { available, window: win, login_window: login, accessibility, fallback_reason: fallback } = payload.controller || {};
+    const backend = { pelorus: "Pelorus", x11: "X11" }[payload.backend] || "微信桌面";
+    const windowLabel = !available ? "未发现微信窗口" : login ? "微信登录窗口" : "微信窗口可用";
+    const parts = [];
+    if (Number.isFinite(payload.latency_ms)) parts.push(`耗时 ${Math.round(payload.latency_ms)} ms`);
+    if (win?.width && win?.height) parts.push(`${win.width} × ${win.height}`);
+    if (available && !login && accessibility) {
+      if (accessibility.available) {
+        parts.push(accessibility.search ? "已识别搜索框" : "未识别搜索框");
+        parts.push(accessibility.input ? "已识别输入框" : "未识别输入框");
+      } else {
+        parts.push("无障碍接口不可用");
+      }
+    }
+    if (fallback) parts.push(`回退原因 ${fallback}`);
+    title.textContent = `${backend} · ${windowLabel}`;
+    detail.textContent = parts.join(" · ");
+    panel.classList.add(available && !login && !fallback ? "ok" : "warn");
+  } catch (error) {
+    title.textContent = "微信桌面检测失败";
+    detail.textContent = error.message;
+    panel.classList.add("bad");
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -5320,7 +5390,7 @@ async function pushReplyToWechat(send = false) {
   }
   if (send) {
     const target = payload.chat_display_name || payload.chat || "目标群";
-    const ok = confirm(`确认要发送到「${target}」吗？\n\n系统会先在 3000 的微信窗口里切到这个群，随机等待后粘贴并按回车。`);
+    const ok = confirm(`确认要发送到「${target}」吗？\n\n系统会先在微信窗口里切到这个群，随机等待后粘贴并按回车。`);
     if (!ok) return;
   }
   button.disabled = true;
@@ -5527,6 +5597,7 @@ function bindEvents() {
     $(id)?.addEventListener("change", updateChatReplyEffective);
   });
   $("saveLoginGuardBtn")?.addEventListener("click", () => saveAll($("saveLoginGuardBtn"), "保存守护"));
+  $("controllerCheckBtn")?.addEventListener("click", checkControllerStatus);
   $("loginGuardRunBtn")?.addEventListener("click", runLoginGuardOnce);
   $("clawbotStartBtn")?.addEventListener("click", (event) => clawbotAction("start", event.currentTarget));
   $("clawbotLoginBtn")?.addEventListener("click", (event) => clawbotAction("login", event.currentTarget));
@@ -5618,15 +5689,39 @@ function bindEvents() {
   });
 }
 
+const polling = new Set();
+async function poll(task) {
+  if (document.hidden || !state.config || polling.has(task)) return;
+  polling.add(task);
+  try {
+    await task();
+  } catch {
+    // Background requests are retried on the next tick. Keep the current form.
+  } finally {
+    polling.delete(task);
+  }
+}
+
+function startPolling() {
+  setInterval(() => poll(refreshStatus), 5000);
+  setInterval(() => {
+    // status-lite already updates the live card while the sender is idle.
+    if (state.autoReply?.active && !polling.has(refreshStatus)) poll(refreshAutoReplyLive);
+  }, 1500);
+  setInterval(() => {
+    if (state.view === "logs") poll(loadSystemLogs);
+  }, 2000);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) return;
+    poll(refreshStatus);
+    if (state.view === "logs") poll(loadSystemLogs);
+  });
+}
+
 bindEvents();
 switchView("overview");
 load().catch((error) => {
   $("testOutput").textContent = error.message;
   $("testState").className = "pill bad";
   $("testState").textContent = "加载失败";
-});
-setInterval(() => refreshStatus().catch(() => {}), 5000);
-setInterval(() => refreshAutoReplyLive().catch(() => {}), 1500);
-setInterval(() => {
-  if (state.view === "logs") loadSystemLogs().catch(() => {});
-}, 2000);
+}).finally(startPolling);

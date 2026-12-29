@@ -15,12 +15,12 @@
   <a href="https://hub.docker.com/r/xiaoguiwucan/linux-wechat-agent">
     <img alt="DockerHub" src="https://img.shields.io/badge/DockerHub-xiaoguiwucan%2Flinux--wechat--agent-2496ED?style=for-the-badge&logo=docker&logoColor=white">
   </a>
-  <img alt="Release" src="https://img.shields.io/badge/Release-v0.4.2-00A86B?style=for-the-badge">
+  <img alt="Release" src="https://img.shields.io/badge/Release-v0.5.0-00A86B?style=for-the-badge">
   <img alt="Platforms" src="https://img.shields.io/badge/Platforms-amd64%20%7C%20arm64-6C5CE7?style=for-the-badge">
 </p>
 
 <p>
-  <code>微信窗口 3000</code>
+  <code>微信窗口 HTTPS 3001</code>
   ·
   <code>控制台 8078</code>
   ·
@@ -57,10 +57,24 @@ WeChatAgent 把 Linux 微信窗口、聊天同步、长期记忆、AI 接话、�
 <table>
   <tr>
     <td width="20%" align="center">
+      <h3>v0.5.0</h3><strong>Pelorus 桌面控制</strong><br>
+      <sub>2026-12-29</sub><br>
+    </td>
+    <td>
+      <ul>
+        <li>适配 wechat-selkies 1.0.6。优先从控件树精确选择会话，支持按完整名称搜索。</li>
+        <li>发送前复核标题、窗口焦点与草稿。遇到重名或结果不明时停止，保留 X11 兼容模式。</li>
+        <li>新增控制器检测，减少数据库连接、闲置写盘和后台页面请求。</li>
+      </ul>
+      <a href="docs/PELORUS.md">查看控制方式、性能测试与限制</a> · <a href="docs/DEPLOY_NAS.md">升级及回滚</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="20%" align="center">
       <h3>v0.4.2</h3>
       <strong>接话稳定与人格蒸馏</strong><br>
       <sub>2026-06-20</sub><br><br>
-      <img alt="v0.4.2" src="https://img.shields.io/badge/current-stable-00A86B?style=flat-square">
+      <img alt="v0.4.2" src="https://img.shields.io/badge/previous-808080?style=flat-square">
     </td>
     <td>
       <strong>新增</strong>
@@ -258,96 +272,36 @@ flowchart LR
 
 ## 快速部署
 
-### 1. 准备环境
+### 新安装
 
-需要一台已安装 Docker 和 Docker Compose 的机器。
-
-当前发布镜像支持 `linux/amd64` 和 `linux/arm64`。x86 NAS、Intel/AMD Linux 服务器、ARM NAS、Apple Silicon 都使用同一套 Compose；默认会自动按宿主机架构拉取镜像。
+需要 Docker Compose V2。微信桌面镜像提供 AMD64 和 ARM64 架构，三个 Python 服务共用一份从当前源码构建的应用镜像。已有部署先阅读 [NAS 迁移与回滚说明](docs/DEPLOY_NAS.md)，避免旧版 `.env` 覆盖新镜像版本。
 
 ```bash
 git clone https://github.com/xiaoguiwucan/linux-wechat-agent.git
 cd linux-wechat-agent
+umask 077
 cp .env.example .env
 ```
 
-完整部署需要 GitHub 仓库里的 `docker-compose.yml`、脚本和解密工具；DockerHub 镜像只承载项目服务程序。
-
-默认端口只绑定本机 `127.0.0.1`。如果要让局域网访问，把 `.env` 里的这些值改成 `0.0.0.0`：
-
-```env
-HTTP_BIND=0.0.0.0
-AGENT_CONSOLE_BIND=0.0.0.0
-AI_MEMORY_BIND=0.0.0.0
-```
-
-### 2. 启动微信窗口并登录
+编辑 `.env`，设置非空的独立网页密码 `PASSWORD`。保留本机回环绑定。管理控制台可操作 Docker，请只通过受保护的网络入口访问。
 
 ```bash
-docker compose up -d wechat-selkies
-```
-
-打开：
-
-- 微信窗口：[http://127.0.0.1:3000](http://127.0.0.1:3000)
-
-扫码登录微信，进入几个常用群，让微信把最近会话和数据库文件落到 `config/`。
-
-### 3. 自动检测微信账号目录
-
-```bash
-./scripts/detect-wechat-account.sh
-```
-
-脚本会在 `.env` 写入：
-
-```env
-WECHAT_ACCOUNT_DIR_NAME=wxid_xxx_xxxx
-```
-
-### 4. 提取数据库 key
-
-保持微信窗口在线，然后运行：
-
-```bash
-./scripts/extract-wechat-keys.sh
-```
-
-成功后会生成：
-
-```text
-runtime/wechat-decrypt/keys/all_keys.json
-runtime/wechat-decrypt/config.json
-```
-
-### 5. 启动完整套件
-
-```bash
+docker compose config --quiet
 docker compose up -d
+docker compose ps
 ```
 
-打开控制台：
+1. 打开 [微信桌面](https://localhost:3001/)，用网页凭据登录后由本人扫码。
+2. 进入 [控制台](http://127.0.0.1:8078/) 的“服务状态”，点击“检测控制器”。控制器状态也可通过 `GET /api/controller/status` 查看。
+3. 确认自己的数据源和同步状态，再配置模型。登录微信不会自动配置聊天历史和模型。
+4. 使用自动回复前核对目标群、白名单和成员排除设置。首次验证建议使用测试群并先检查草稿。
 
-- Agent 控制台：[http://127.0.0.1:8078](http://127.0.0.1:8078)
-- AI 记忆 API：[http://127.0.0.1:8090](http://127.0.0.1:8090)
-
-进入控制台后，先在“模型”页面配置自己的 LLM。模型跑在宿主机时，容器里推荐填：
-
-```text
-http://host.docker.internal:端口/v1
-```
-
-## 本地开发
-
-发布部署默认拉 DockerHub 镜像。开发当前源码时使用 build 覆盖文件：
+### 本地开发和测试
 
 ```bash
+python -m unittest discover -s tests
+node --test tests/test_console.cjs
 ./scripts/dev-up.sh
-```
-
-或手动执行：
-
-```bash
-docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 ```
 
 ## 常用命令
@@ -377,12 +331,7 @@ docker compose restart wechat-agent-console
 ./scripts/restore.sh backups/wechat-agent-backup-YYYYMMDD-HHMMSS.tar.gz
 ```
 
-升级镜像：
-
-```bash
-docker compose pull
-docker compose up -d
-```
+升级前请按 [NAS 部署指南](docs/DEPLOY_NAS.md) 备份并核对镜像配置。
 
 ## 发布到 DockerHub
 
@@ -395,7 +344,7 @@ docker login
 构建并推送：
 
 ```bash
-./scripts/publish-dockerhub.sh docker.io/xiaoguiwucan/linux-wechat-agent 0.4.2
+./scripts/publish-dockerhub.sh docker.io/xiaoguiwucan/linux-wechat-agent 0.5.0
 ```
 
 如果你的 DockerHub 用户名不同，把命令和 `.env` 里的 `WECHAT_AGENT_IMAGE` 改成你的镜像名。
