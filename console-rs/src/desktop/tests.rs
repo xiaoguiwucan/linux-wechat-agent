@@ -148,6 +148,133 @@ fn ambiguous_or_spoofed_previews_never_identify_a_sender() {
 }
 
 #[test]
+fn native_self_mention_requires_one_unread_and_an_exact_selected_preview() {
+    for (badges, body, name) in [
+        ("[1条] \n[有人@我] ", "@林禾\u{2005} 在吗？", "林禾"),
+        (
+            "[有人＠我]\n[1条] \n",
+            "早，＠雾岚 🌿\u{2005} 请看",
+            "雾岚 🌿",
+        ),
+        ("[有人@我][1条未读消息] ", "@Robin Lee\u{2005}", "Robin Lee"),
+        (
+            "[1条]\t[有人＠我]　",
+            "@阿蓝（测试）\u{2005}你好",
+            "阿蓝（测试）",
+        ),
+    ] {
+        let mut data = payload();
+        let nodes = &mut data["tree"]["children"];
+        nodes[3]["children"][0]["name"] = json!(format!("演练甲群\n{badges}小禾：{body}\n09:18"));
+        nodes[4]["children"][4]["name"] = json!(body);
+        let frame = read(&data).summary();
+        assert_eq!(frame["sessions"][0]["unread"], 1);
+        let rows = frame["messages"].as_array().unwrap();
+        assert_eq!(rows[2]["sender"], "小禾");
+        assert_eq!(rows[2]["self_mention"], name, "{badges:?}");
+        assert_eq!(rows[2]["text"], body);
+        assert!(rows[2]["own"].is_null());
+        assert!(rows[..2].iter().all(|r| r["self_mention"] == ""));
+
+        // A previous snapshot's badge must never bind to the current message.
+        data["tree"]["children"][3]["children"][0]["name"] =
+            json!(format!("演练甲群\n[1条] 小禾：{body}\n09:18"));
+        assert_eq!(read(&data).summary()["messages"][2]["self_mention"], "");
+    }
+}
+
+#[test]
+fn mention_only_tail_must_be_the_last_row_even_when_the_clock_is_absent() {
+    let mut data = payload();
+    let body = "@林禾\u{2005}";
+    let nodes = &mut data["tree"]["children"];
+    nodes[3]["children"][0]["name"] = json!(format!("演练甲群\n[有人@我] [1条] 小禾：{body}"));
+    nodes[4]["children"][4]["name"] = json!(body);
+    assert_eq!(read(&data).summary()["messages"][2]["self_mention"], "林禾");
+    data["tree"]["children"][4]["children"]
+        .as_array_mut()
+        .unwrap()
+        .push(item("当前视口以下还有消息", 710, 80));
+    assert_eq!(read(&data).summary()["messages"][2]["self_mention"], "");
+}
+
+#[test]
+fn stale_or_ambiguous_mention_badges_never_bind_to_the_tail() {
+    let body = "@林禾\u{2005} 早";
+    for prefix in [
+        "小禾: ",
+        "[有人@我] 小禾: ",
+        "[1条] 小禾: ",
+        "[2条] [有人@我] 小禾: ",
+        "[有人@我] [01条] 小禾: ",
+        "[有人@我] [1+条] 小禾: ",
+        "[1条] [有人@我] [1条] 小禾: ",
+        "[有人@我] [1条] [有人@我] 小禾: ",
+        "[1条] [有人@我] ",
+        "[1条] [有人@我] 我：",
+        "[1条] [有人@我] 小禾: 另一人: ",
+        "[1条]\n转发\n[有人@我] 小禾: ",
+        "[1条]\n[有人@我] 小禾: 前文",
+    ] {
+        let mut data = payload();
+        let nodes = &mut data["tree"]["children"];
+        nodes[3]["children"][0]["name"] = json!(format!("演练甲群\n{prefix}{body}\n09:18"));
+        nodes[4]["children"][4]["name"] = json!(body);
+        assert_eq!(
+            read(&data).summary()["messages"][2]["self_mention"],
+            "",
+            "{prefix:?}"
+        );
+    }
+    let mut data = payload();
+    let nodes = &mut data["tree"]["children"];
+    nodes[3]["children"][0]["name"] =
+        json!(format!("演练甲群\n[1条] [有人@我] 小禾: {body}\n09:18"));
+    nodes[4]["children"][3]["name"] = json!(body);
+    nodes[4]["children"][4]["name"] = json!(body);
+    assert!(read(&data).summary()["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["self_mention"] == ""));
+}
+
+#[test]
+fn native_self_mention_rejects_plain_multiple_broadcast_and_malformed_names() {
+    let check = |body: &str| {
+        let mut data = payload();
+        let nodes = &mut data["tree"]["children"];
+        nodes[3]["children"][0]["name"] =
+            json!(format!("演练甲群\n[1条] [有人@我] 小禾: {body}\n09:18"));
+        nodes[4]["children"][4]["name"] = json!(body);
+        read(&data).summary()["messages"][2]["self_mention"].clone()
+    };
+    for body in [
+        "林禾\u{2005}你好",
+        "@林禾 你好",
+        "@林禾\u{2004}你好",
+        "@林禾\u{2005} ＠小叶\u{2005}早",
+        "@林禾\u{2005} 邮件 a@b",
+        "@所有人\u{2005}",
+        "＠全体成员\u{2005}",
+        "@全体\u{2005}好",
+        "@ALL\u{2005}",
+        "@Everyone\u{2005}",
+        "@所 有 人\u{2005}",
+        "@\u{2005}好",
+        "@ 林禾\u{2005}你好",
+        "@林\n禾\u{2005}你好",
+        "@林\u{2028}禾\u{2005}你好",
+        "@林\u{200b}禾\u{2005}你好",
+    ] {
+        assert_eq!(check(body), "", "{body:?}");
+    }
+    let boundary = "林".repeat(64);
+    assert_eq!(check(&format!("@{boundary}\u{2005}早")), boundary);
+    assert_eq!(check(&format!("@{boundary}禾\u{2005}早")), "");
+}
+
+#[test]
 fn duplicate_or_disputed_recipient_blocks_write() {
     for i in 0..5 {
         let mut data = payload();
@@ -419,10 +546,11 @@ async fn persona_plan(State(plans): State<Requests>, Json(input): Json<Value>) -
             "poll_interval_seconds":5,"allowed":true,"configured":false
         }));
     };
-    let reply = body == "小风";
+    let explicit = body == "@演练助手\u{2005}在吗" && input["self_mention"] == "演练助手";
+    let reply = body == "小风" || explicit;
     plans.lock().unwrap().push(input);
     Json(json!({
-        "ok":true,"decision":if reply {"reply"} else {"silent"},
+        "ok":true,"decision":if reply {"reply"} else {"silent"},"self_mention":explicit,
         "reason":if reply {"提到机器人昵称"} else {"未达门槛"},
         "score":if reply {45} else {0},"threshold":38,"mode":"normal","mode_label":"正常",
         "hits":[],"reply":if reply {"模拟答复"} else {""},
@@ -600,6 +728,55 @@ async fn monitor_auto_submits_once_and_does_not_reply_to_its_own_echo() {
 #[tokio::test]
 async fn monitor_without_trigger_waits_for_sender_then_submits_only_once() {
     monitor_flow("auto", "", true).await;
+}
+
+#[tokio::test]
+async fn only_explicitly_rechecked_latest_mention_can_resume_once_after_binding() {
+    use crate::workspace;
+    let MonitorFixture {
+        app,
+        shared,
+        plans,
+        server,
+        _tmp,
+        ..
+    } = monitor_fixture().await;
+    let chat = "演练甲群";
+    let mut rule = json!({"rule":{"strategy":"persona","mode":"auto","chat":chat,"trigger":"小助手","cooldown":120},"confirm_chat":chat});
+    workspace::configure(&app, rule.clone()).await.unwrap();
+    workspace::poll(&app).await.unwrap();
+    {
+        let mut state = shared.lock().unwrap();
+        let controls = &mut state.tree["tree"]["children"];
+        controls[3]["children"][0]["name"] = json!("演练甲群\n小禾: @演练助手\u{2005}在吗\n09:19");
+        controls[4]["children"].as_array_mut().unwrap().push(item(
+            "@演练助手\u{2005}在吗",
+            411,
+            56,
+        ));
+    }
+    workspace::poll(&app).await.unwrap();
+    assert!(shared.lock().unwrap().actions.is_empty());
+    rule["rule"]["self_name"] = json!("演练助手");
+    rule["recheck_received_id"] = json!(1);
+    rule["revision"] = json!("old");
+    assert!(workspace::configure(&app, rule.clone()).await.is_err());
+    rule["revision"] = json!(workspace::revision(&app.desktop.snapshot().await.unwrap()));
+    workspace::configure(&app, rule.clone()).await.unwrap();
+    workspace::poll(&app).await.unwrap();
+    workspace::poll(&app).await.unwrap();
+    assert!(workspace::configure(&app, rule).await.is_err());
+    assert_eq!(shared.lock().unwrap().actions.len(), 2);
+    let summary = app.store.summary().await.unwrap();
+    assert_eq!(summary["received"], 1);
+    assert_eq!(summary["sent"], 1);
+    assert_eq!(summary["drafts"], 1);
+    assert_eq!(plans.lock().unwrap()[1]["evaluate_only"], true);
+    assert_eq!(
+        app.monitor.lock().await.info()["last_decision"]["self_mention"],
+        true
+    );
+    server.abort();
 }
 
 #[tokio::test]

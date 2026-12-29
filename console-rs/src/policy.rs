@@ -66,19 +66,21 @@ fn restricted(cfg: &Value, (elapsed, hourly, streak): (i64, i64, i64)) -> Option
 pub async fn plan(
     s: &App,
     chat: &str,
-    sender: &str,
-    body: &str,
+    newest: &Value,
+    self_name: &str,
     recent: &Value,
     counts: (i64, i64, i64),
+    recheck: bool,
 ) -> R<Value> {
     let cfg = settings(s, chat).await?;
     available(&cfg)?;
-    if let Some(reason) = restricted(&cfg, counts) {
-        return Ok(
-            json!({"decision":"silent","reason":reason,"threshold":cfg["threshold"],
-            "mode_label":cfg["mode_label"],"hits":[],"poll_interval_seconds":interval(&cfg)}),
-        );
-    }
+    let sender = text(newest, "sender");
+    let body = text(newest, "text");
+    let binding = if !self_name.is_empty() {
+        self_name
+    } else {
+        text(newest, "self_mention")
+    };
     let now = chrono::Utc::now().timestamp();
     let mut history:Vec<_>=recent["items"].as_array().into_iter().flatten()
         .filter(|item|item["chat"]==chat && matches!(text(item,"kind"),"received"|"sent"))
@@ -90,11 +92,26 @@ pub async fn plan(
                 "sender":text(item,"sender"),"is_self_message":item["kind"]=="sent","age_seconds":age}))
         }).collect();
     history.reverse();
-    let mut result = request(
-        s,
-        json!({"chat":chat,"text":body,"sender":sender,"recent":history}),
-    )
-    .await?;
+    let input =
+        json!({"chat":chat,"text":body,"sender":sender,"recent":history,"self_mention":binding});
+    let limit = restricted(&cfg, counts);
+    let check_mention = recheck || limit.is_some();
+    if check_mention {
+        let mut probe = input.clone();
+        probe["evaluate_only"] = json!(true);
+        let evaluated = request(s, probe).await?;
+        if evaluated["self_mention"] != true || evaluated["decision"] != "reply" {
+            let reason = limit.unwrap_or("仅允许复核明确提及本人的消息");
+            return Ok(
+                json!({"decision":"silent","reason":reason,"threshold":cfg["threshold"],
+                "mode_label":cfg["mode_label"],"hits":[],"poll_interval_seconds":interval(&cfg)}),
+            );
+        }
+    }
+    let mut result = request(s, input).await?;
+    if check_mention && result["self_mention"] != true {
+        return Err("无法再次核实提及对象，已取消本次回复".into());
+    }
     if !matches!(text(&result, "decision"), "reply" | "ignore" | "silent") {
         return Err("接话判定不完整，已停止本次回复".into());
     }
@@ -105,7 +122,7 @@ pub async fn plan(
 pub fn decision(v: &Value, chat: &str) -> Value {
     json!({"time":chrono::Utc::now().to_rfc3339(),"chat":chat,"score":v["score"],
         "threshold":v["threshold"],"mode_label":v["mode_label"],"decision":v["decision"],
-        "reason":v["reason"],"hits":v["hits"]})
+        "reason":v["reason"],"hits":v["hits"],"self_mention":v["self_mention"]==true})
 }
 #[cfg(test)]
 mod tests {

@@ -284,6 +284,9 @@ pub(super) struct Session {
 #[derive(Serialize)]
 struct Message {
     sender: String,
+    // A native mention of this account requires evidence from this exact row
+    // and this snapshot's selected session. Never reuse a previous badge.
+    self_mention: String,
     text: String,
     kind: &'static str,
     // Qt exposes each message as a full-width row. Horizontal alignment
@@ -298,13 +301,26 @@ static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
 ).expect("valid time regex")
 });
 static UNREAD: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\[([0-9]{1,6})\+?条(?:未读(?:消息)?)?\]").expect("valid unread regex")
+    Regex::new(
+        r"^(?:\[有人[@＠]我\][\p{Zs}\t]*\n?[\p{Zs}\t]*)?\[([0-9]{1,6})\+?条(?:未读(?:消息)?)?\]",
+    )
+    .expect("valid unread regex")
 });
-// Only strip one known Qt badge when attributing a message. A display count
-// alone (UNREAD) is insufficient evidence to discard arbitrary preview text.
+// A display count (UNREAD) alone is insufficient evidence to discard arbitrary
+// preview text. Accept one strict count, optionally paired with one Qt alert.
 static PREVIEW_BADGE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\[[1-9][0-9]{0,5}条(?:未读消息)?\](?:[ \t　]*\n|[ \t　]+)")
         .expect("valid preview badge regex")
+});
+static MENTION_BADGES: LazyLock<Regex> = LazyLock::new(|| {
+    let alert = r"\[有人[@＠]我\]";
+    let count = r"\[[1-9][0-9]{0,5}条(?:未读消息)?\]";
+    let gap = r"[\p{Zs}\t]*\n?[\p{Zs}\t]*";
+    let separator = r"(?:[\p{Zs}\t]*\n|[\p{Zs}\t]+)";
+    Regex::new(&format!(
+        "^(?:{alert}{gap}{count}|{count}{gap}{alert}){separator}"
+    ))
+    .expect("valid paired mention badges")
 });
 
 fn single_line(text: &str) -> bool {
@@ -313,11 +329,48 @@ fn single_line(text: &str) -> bool {
     ])
 }
 
+fn native_mention_name(text: &str) -> Option<&str> {
+    let mut markers = text.match_indices(['@', '＠']);
+    let (start, marker) = markers.next()?;
+    if markers.next().is_some() {
+        return None;
+    }
+    // U+2005 is the terminator used by WeChat for a native mention. Ordinary
+    // spaces in the nickname must survive, including between Latin words.
+    let (name, _) = text[start + marker.len()..].split_once('\u{2005}')?;
+    if name.is_empty()
+        || name.trim() != name
+        || name.chars().count() > 64
+        || name.chars().any(|c| {
+            c.is_control()
+                || matches!(c,
+            '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' |
+            '\u{2060}'..='\u{2069}' | '\u{feff}' | '\u{fffc}')
+        })
+    {
+        return None;
+    }
+    let compact = name
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if compact.starts_with("所有人")
+        || compact.starts_with("全体")
+        || matches!(compact.as_str(), "all" | "allmembers" | "everyone")
+    {
+        return None;
+    }
+    Some(name)
+}
+
 fn sessions(window: &Window, root: Rect, list: &Value) -> Vec<Session> {
     let mut rows = Vec::new();
     let mut counts = HashMap::new();
     for item in children(list).filter(|i| role(i) == "list item") {
-        let mut lines = name(item).lines();
+        // A mention-only preview can end in U+2005 when Qt omits its clock.
+        // Trimming the whole row would remove the native terminator.
+        let mut lines = item["name"].as_str().unwrap_or_default().lines();
         let Some(primary) = lines.next().map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
         };
@@ -355,11 +408,19 @@ fn sessions(window: &Window, root: Rect, list: &Value) -> Vec<Session> {
     rows
 }
 
-fn messages(window: &Window, root: Rect, list: &Value, session: &Session) -> Vec<Message> {
+fn messages(
+    window: &Window,
+    root: Rect,
+    list: &Value,
+    session: &Session,
+    group: bool,
+) -> Vec<Message> {
     let mut rows = Vec::new();
     let mut time = String::new();
-    for item in children(list).filter(|i| role(i) == "list item" && visible(i)) {
-        if window.point(root, item, Some(list)).is_none() {
+    let mut at_bottom = false;
+    for item in children(list).filter(|i| role(i) == "list item") {
+        at_bottom = false;
+        if !visible(item) || window.point(root, item, Some(list)).is_none() {
             continue;
         }
         let Some(text) = item["name"].as_str().filter(|s| !s.is_empty()) else {
@@ -378,17 +439,20 @@ fn messages(window: &Window, root: Rect, list: &Value, session: &Session) -> Vec
             "[动画表情]" | "[表情]" | "[Sticker]" => "sticker",
             _ => "text",
         };
+        at_bottom = true;
         rows.push(Message {
             sender: String::new(),
+            self_mention: String::new(),
             text: text.replace("\r\n", "\n"),
             kind,
             own: None,
             time: time.clone(),
         });
     }
-    if let Some(last) = rows.last_mut() {
-        let preview = PREVIEW_BADGE
-            .find(&session.preview)
+    if let Some((last, history)) = rows.split_last_mut() {
+        let paired = MENTION_BADGES.find(&session.preview);
+        let preview = paired
+            .or_else(|| PREVIEW_BADGE.find(&session.preview))
             .map_or(session.preview.as_str(), |m| &session.preview[m.end()..]);
         if single_line(&last.text) && single_line(preview) {
             let prefix = preview.strip_suffix(&last.text).unwrap_or("").trim_end();
@@ -396,6 +460,17 @@ fn messages(window: &Window, root: Rect, list: &Value, session: &Session) -> Vec
                 if !sender.is_empty() && !sender.contains([':', '：']) && !sender.starts_with('[')
                 {
                     last.sender = sender.to_owned();
+                    if group
+                        && at_bottom
+                        && paired.is_some()
+                        && session.unread == 1
+                        && !matches!(sender, "我" | "自己" | "Me" | "You")
+                        && !history.iter().any(|row| row.text == last.text)
+                    {
+                        last.self_mention = native_mention_name(&last.text)
+                            .unwrap_or_default()
+                            .to_owned();
+                    }
                 }
             }
             if (preview == last.text || !last.sender.is_empty()) && !session.time.is_empty() {
@@ -453,7 +528,9 @@ impl Frame {
         };
         let verified = title_matches && editor.is_some() && selected.is_some_and(|s| !s.duplicate);
         let messages = match (selected, parts.transcripts.as_slice()) {
-            (Some(row), [list]) if verified => messages(&window, root, list, row),
+            (Some(row), [list]) if verified => {
+                messages(&window, root, list, row, members.is_some())
+            }
             _ => Vec::new(),
         };
         let send_enabled = match parts.send.as_slice() {

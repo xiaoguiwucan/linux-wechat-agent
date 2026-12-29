@@ -26,6 +26,7 @@ type Rule = {
   strategy: 'persona' | 'simple'
   mode: 'off' | 'draft' | 'auto'
   chat: string
+  self_name?: string
   trigger: string
   instruction: string
   cooldown: number
@@ -84,6 +85,7 @@ const initial: Rule = {
   strategy: 'simple',
   mode: 'off',
   chat: '',
+  self_name: '',
   trigger: '小助手',
   instruction: '',
   cooldown: 120,
@@ -91,6 +93,14 @@ const initial: Rule = {
 const validTrigger = (text: string) => {
   const length = Array.from(text).length
   return length >= 2 && length <= 32 && text.trim() === text
+}
+function selfNameError(name = '') {
+  if (Array.from(name).length > 64) return '群昵称最多 64 个字。'
+  if (/[@＠\p{Cc}\p{Zl}\p{Zp}]/u.test(name) || name.trim() !== name)
+    return '群昵称不能包含 @、换行或首尾空格。'
+  if (name === '所有人' || name === '全体成员')
+    return '请输入自己的群昵称，不能使用「所有人」或「全体成员」。'
+  return ''
 }
 const same = (a: Rule, b: Rule) => (Object.keys(initial) as (keyof Rule)[]).every((k) => a[k] === b[k])
 const err = (e: unknown) => (e instanceof Error ? e.message : '请求失败，请重新核对状态')
@@ -394,7 +404,9 @@ export function Automation({ live, overview, onChange, notify }: Props) {
   const dialog = useRef<HTMLDialogElement>(null)
   const persona = edit.strategy === 'persona'
   // Don't persist a partially edited trigger as an opt-in to every message.
-  const candidate: Rule = persona ? { ...saved, strategy: 'persona', mode: edit.mode, chat: edit.chat } : edit
+  const candidate: Rule = persona
+    ? { ...saved, strategy: 'persona', mode: edit.mode, chat: edit.chat, self_name: edit.self_name || '' }
+    : { ...edit, self_name: edit.chat === saved.chat ? saved.self_name : '' }
   const dirty = !same(candidate, saved) || (!persona && withoutTrigger !== (saved.trigger === ''))
   const { policy, error: policyError } = usePolicy(persona ? edit.chat : '', overview)
   const policyVersion = JSON.stringify(policy)
@@ -406,8 +418,9 @@ export function Automation({ live, overview, onChange, notify }: Props) {
   const activeModel = models?.profiles?.find((m: { id: string }) => m.id === models.active_id)
   const checkModel = models && !activeModel?.configured
   const mode = modes.find((m) => m.id === edit.mode) ?? modes[0]
+  const nameError = persona ? selfNameError(edit.self_name) : ''
   const fieldsError = persona
-    ? ''
+    ? nameError
     : !withoutTrigger && !validTrigger(edit.trigger)
       ? '触发词需为 2 到 32 个字，首尾不能包含空格。'
       : !Number.isInteger(edit.cooldown) || edit.cooldown < 30 || edit.cooldown > 3600
@@ -471,10 +484,11 @@ export function Automation({ live, overview, onChange, notify }: Props) {
     try {
       const body = { rule: next, confirm_chat: next.mode === 'auto' ? confirmation : undefined }
       const data = await api<{ rule: Rule }>('/v1/rule', body)
-      if (!data.rule || !same(data.rule, next)) throw new Error('服务返回的规则与提交内容不同，请刷新核对。')
-      setSaved(data.rule)
-      setEdit(data.rule)
-      setWithoutTrigger(data.rule.trigger === '')
+      const confirmed = { self_name: '', ...data.rule }
+      if (!data.rule || !same(confirmed, next)) throw new Error('服务返回的规则与提交内容不同，请刷新核对。')
+      setSaved(confirmed)
+      setEdit(confirmed)
+      setWithoutTrigger(confirmed.trigger === '')
       setConflict(false)
       notify(next.mode === 'off' ? '接话已关闭' : next.mode === 'draft' ? '已启用草稿模式' : '已启用自动发送')
     } catch (e) {
@@ -577,7 +591,14 @@ export function Automation({ live, overview, onChange, notify }: Props) {
                     type="button"
                     className="btn"
                     disabled={!!groupError || !live}
-                    onClick={() => live && !groupError && patch({ chat: live.active })}
+                    onClick={() =>
+                      live &&
+                      !groupError &&
+                      patch({
+                        chat: live.active,
+                        self_name: live.active === saved.chat ? saved.self_name : '',
+                      })
+                    }
                   >
                     使用当前群
                   </button>
@@ -596,7 +617,38 @@ export function Automation({ live, overview, onChange, notify }: Props) {
               </button>
             </div>
             {persona ? (
-              <PolicyDetails policy={policy} chat={edit.chat} error={policyError} refresh={onChange} />
+              <>
+                <div className="au-self-name">
+                  <div className="au-head">
+                    <label htmlFor="au-self-name">我在本群的昵称</label>
+                    <small>选填 · {Array.from(edit.self_name || '').length} / 64</small>
+                  </div>
+                  {/* Retain pasted newlines for validation instead of silently joining two names. */}
+                  <textarea
+                    id="au-self-name"
+                    className="input"
+                    rows={1}
+                    wrap="off"
+                    disabled={!edit.chat}
+                    autoComplete="off"
+                    placeholder={edit.chat ? '填写本群名片中的昵称，不含 @' : '请先选择目标群'}
+                    aria-invalid={!!nameError}
+                    aria-describedby={nameError ? 'au-self-error' : 'au-self-help'}
+                    value={edit.self_name ?? ''}
+                    onChange={(e) => patch({ self_name: e.target.value })}
+                  />
+                  {nameError && (
+                    <p id="au-self-error" className="au-warning" role="alert">
+                      {nameError}
+                    </p>
+                  )}
+                  <small id="au-self-help">
+                    只用于匹配明确 @
+                    本人的消息，单独提到昵称不算点名。群名片变更后请在这里更新。留空也可启用，普通提问按本群评分策略处理。
+                  </small>
+                </div>
+                <PolicyDetails policy={policy} chat={edit.chat} error={policyError} refresh={onChange} />
+              </>
             ) : (
               <>
                 <div className="au-trigger-option" data-enabled={withoutTrigger}>
@@ -658,7 +710,7 @@ export function Automation({ live, overview, onChange, notify }: Props) {
               </>
             )}
           </fieldset>
-          {(error || blocking) && (
+          {(error || (blocking && blocking !== nameError)) && (
             <p className="au-warning" role="alert">
               <CircleAlert size={15} />
               {error || blocking}
@@ -746,6 +798,7 @@ export function Automation({ live, overview, onChange, notify }: Props) {
         )}
         <div className="au-summary">
           <strong>{edit.chat}</strong>
+          {persona && edit.self_name && <span>匹配 @{edit.self_name}</span>}
           {persona && policy ? (
             <span>
               <Bot size={14} />

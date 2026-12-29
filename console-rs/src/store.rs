@@ -31,6 +31,8 @@ pub struct Rule {
     pub strategy: String,
     #[serde(default)]
     pub chat: String,
+    #[serde(default)]
+    pub self_name: String,
     // Empty explicitly opts into all eligible texts. An omitted field must
     // never widen a rule submitted by an older or incomplete client.
     pub trigger: String,
@@ -48,6 +50,14 @@ impl Rule {
         }
         if !matches!(self.mode.as_str(), "off" | "draft" | "auto") {
             return Err("请选择接话模式".into());
+        }
+        if self.self_name.chars().count() > 64
+            || self.self_name.trim() != self.self_name
+            || self.self_name.contains(['@', '＠'])
+            || self.self_name.chars().any(char::is_control)
+            || matches!(self.self_name.as_str(), "所有人" | "全体成员" | "全体")
+        {
+            return Err("请填写本群的完整昵称，无需 @ 符号".into());
         }
         if self.mode != "off"
             && (self.chat.trim().is_empty()

@@ -16679,9 +16679,30 @@ def workspace_policy(title: str, group_id: str, config: dict) -> tuple[dict, dic
     return summary, scoped
 
 
-def workspace_sender(group_id: str, title: str, sender: str, config: dict) -> tuple[str, str]:
+def workspace_members(group_id: str) -> tuple[str, dict[str, set[str]]]:
+    """Resolve the saved account by ID, never by a guessed or cross-group nickname."""
+    if not group_id or not AI_DB.exists():
+        return "", {}
+    with closing(db_connect(AI_DB, readonly=True)) as conn:
+        if not table_exists(conn, "chat_member_identity_map"):
+            return "", {}
+        rows = conn.execute(
+            """SELECT member_username,group_nickname,nickname,remark,alias
+               FROM chat_member_identity_map WHERE chat_username=?""", (group_id,)
+        )
+        members = {
+            row["member_username"]: {clean_contact_text(v).casefold() for v in row if clean_contact_text(v)}
+            for row in rows if row["member_username"]
+        }
+    return (local_wechat_account_username() if members else ""), members
+
+
+def workspace_sender(
+    group_id: str, title: str, sender: str, config: dict,
+    owner: str, members: dict[str, set[str]], binding: str,
+) -> tuple[str, str]:
     """Resolve only within the bound group. Never use a first fuzzy contact match."""
-    aliases = unique_texts(["我", "自己", "Me", "You", *configured_bot_names(config)])
+    aliases = unique_texts(["我", "自己", "Me", "You", binding, *configured_bot_names(config)])
     own = {normalize_alias_match_text(v) for v in aliases}
     excluded = {normalize_alias_match_text(v) for v in excluded_members_for_chat(config, group_id, title)}
     names = {normalize_alias_match_text(sender)}
@@ -16689,26 +16710,65 @@ def workspace_sender(group_id: str, title: str, sender: str, config: dict) -> tu
         return "", "本人或无法识别的发言者"
     if excluded & names:
         return "", "已排除该成员"
-    matches = []
-    if group_id and AI_DB.exists():
-        with closing(db_connect(AI_DB, readonly=True)) as conn:
-            if table_exists(conn, "chat_member_identity_map"):
-                matches = conn.execute(
-                    """SELECT member_username,group_nickname,nickname,remark,alias
-                       FROM chat_member_identity_map WHERE chat_username=?
-                       AND ? IN (group_nickname,nickname,remark,alias,member_username) LIMIT 2""",
-                    (group_id, sender),
-                ).fetchall()
+    matches = [uid for uid, labels in members.items() if sender.casefold() in labels]
     if len(matches) > 1 or (excluded and not matches):
         return "", "无法唯一核对群成员"
     if not matches:
         return "", ""
-    names.update(normalize_alias_match_text(v) for v in matches[0] if v)
-    if own & names:
+    uid = matches[0]
+    names.update(normalize_alias_match_text(v) for v in members[uid])
+    if uid == owner or own & names:
         return "", "跳过本人消息"
     if excluded & names:
         return "", "已排除该成员"
-    return matches[0]["member_username"], ""
+    return uid, ""
+
+
+def workspace_mention(
+    text: str, aliases: list[str], owner: str, members: dict[str, set[str]], binding: str,
+) -> tuple[dict, bool]:
+    """Reject ambiguous @ targets before applying classic score or priority.
+
+    Ordinary name matching deliberately receives only the original bot aliases.
+    A binding from Rust is never treated as evidence that the text contains @.
+    """
+    markers = list(re.finditer(r"[@＠]", text))
+    if not markers:
+        return match_bot_mention(text, aliases), False
+    compact = normalize_alias_match_text(text).replace("＠", "@")
+    if any(tag in compact for tag in ("@所有人", "@全体", "@all", "@everyone")):
+        return {}, False
+    own_names = members.get(owner, set())
+    bound = binding.casefold()
+    bot_names = {name.casefold(): name for name in aliases}
+    # Include other members when selecting the longest match. A short bot alias
+    # must not capture the prefix of a longer group nickname containing spaces.
+    indexed: dict[str, set[str]] = {}
+    for uid, labels in members.items():
+        for name in labels:
+            indexed.setdefault(name, set()).add(uid)
+    candidates = sorted((set(indexed) | set(bot_names) | {bound}) - {""}, key=len, reverse=True)
+    personal = False
+    target = ""
+    for mark in markers:
+        if mark.start() and not re.fullmatch(r"[\s,，:：。!！?？、;；(（【\[“]", text[mark.start()-1]):
+            return {}, False
+        tail = text[mark.end():].lstrip().casefold()
+        name = next((value for value in candidates if tail.startswith(value)
+                     and re.match(r"(?:$|[\s,，:：。!！?？、;；)）】\]”]|[.](?:\s|$))", tail[len(value):])), "")
+        owners = indexed.get(name, set())
+        if not name or len(owners) > 1 or (owners and owner and owner not in owners):
+            return {}, False
+        if name in own_names or (name == bound and not own_names):
+            personal = True
+        elif name in bot_names and not owners:
+            target = bot_names[name]
+        else:
+            return {}, False
+    return {
+        "mentions_bot": True, "mentions_bot_explicit": True,
+        "bot_alias": "登录账号" if personal else target,
+    }, personal
 
 
 def workspace_recent(items: list, now: int) -> list[dict]:
@@ -16726,7 +16786,7 @@ def workspace_recent(items: list, now: int) -> list[dict]:
     return rows
 
 
-def workspace_text_only(text: str, aliases: list[str]) -> bool:
+def workspace_text_only(text: str) -> bool:
     if is_daily_report_request(text) or extract_first_url(text):
         return False
     if any(w in text for w in IMAGE_UNDERSTANDING_REQUEST_WORDS):
@@ -16737,11 +16797,7 @@ def workspace_text_only(text: str, aliases: list[str]) -> bool:
         return False
     if re.fullmatch(r"\[(?:图片|文件|视频|语音|动画表情|表情|Image|Video|Voice|Sticker)\]", text):
         return False
-    # Existing blue mention handling belongs to the classic sender. Only an
-    # incoming mention of the bot itself may be answered as plain text.
-    for alias in sorted(aliases, key=len, reverse=True):
-        text = re.sub(r"[@＠]\s*" + re.escape(alias) + r"(?=[\s,，:：?？!！]|$)", "", text, flags=re.I)
-    return not re.search(r"[@＠]|(?:帮我|请|给我)(?:转发|发文件|提醒|艾特)", text)
+    return not re.search(r"(?:帮我|请|给我)(?:转发|发文件|提醒|艾特)", text)
 
 
 def workspace_plan(payload: dict, config: dict | None = None) -> dict:
@@ -16760,7 +16816,7 @@ def workspace_plan(payload: dict, config: dict | None = None) -> dict:
     result = {k: policy[k] for k in (
         "mode", "mode_label", "threshold", "poll_interval_seconds", "min_interval_seconds", "hourly_limit", "streak_limit"
     )}
-    result.update(ok=True, decision="ignore", score=0, hits=[], reply="", send_delay_seconds=0)
+    result.update(ok=True, decision="ignore", score=0, hits=[], reply="", send_delay_seconds=0, self_mention=False)
 
     def skip(reason: str) -> dict:
         return {**result, "reason": reason}
@@ -16782,14 +16838,21 @@ def workspace_plan(payload: dict, config: dict | None = None) -> dict:
     if not policy["allowed"]:
         return skip("当前群不在允许范围或缺少群标识")
     sender, text = sender.strip(), text.strip()
-    sender_id, blocked = workspace_sender(group_id, title, sender, scoped)
+    binding = payload.get("self_mention", "")
+    if (not isinstance(binding, str) or len(binding) > 128 or binding != binding.strip()
+            or re.search(r"[@＠\x00-\x1f\x7f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]", binding)):
+        return skip("请核对本群的本人昵称")
+    owner, members = workspace_members(group_id)
+    sender_id, blocked = workspace_sender(group_id, title, sender, scoped, owner, members, binding)
     if blocked:
         return skip(blocked)
     aliases = unique_texts(policy["aliases"] + DEFAULT_BOT_ALIASES)
-    mention = match_bot_mention(text, aliases)
+    mention, personal = workspace_mention(text, aliases, owner, members, binding)
+    if not mention:
+        return skip("提及其他成员或目标不明确")
     if not mention["mentions_bot"] and not (policy["enabled"] and policy["auto_reply_enabled"]):
         return skip("仅回应提及助手的消息")
-    if not workspace_text_only(text, aliases):
+    if not workspace_text_only(text):
         return skip("需要经典技能或原生提及，已跳过")
     if not group_id and is_memory_task_text(text):
         return skip("缺少本群历史证据")
@@ -16824,7 +16887,8 @@ def workspace_plan(payload: dict, config: dict | None = None) -> dict:
     )
     if result["decision"] != "reply":
         return skip("评分低于当前阈值" if result["decision"] == "silent" else "当前策略不接话")
-    result["reason"] = "提及助手" if mention["mentions_bot"] else "达到接话阈值"
+    result["self_mention"] = personal
+    result["reason"] = "明确提及登录账号" if personal else ("提及助手" if mention["mentions_bot"] else "达到接话阈值")
     if evaluate_only:
         return result
     debug = {

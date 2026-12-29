@@ -283,6 +283,25 @@
   border-color: color-mix(in srgb, var(--green) 56%, var(--line));
   background: var(--au-tint);
 }
+.au-self-name {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 7px;
+  margin-bottom: 15px;
+}
+.au-self-name .au-head {
+  flex-wrap: wrap;
+}
+.au-self-name textarea {
+  resize: none;
+  line-height: 20px;
+}
+.au-self-name textarea[aria-invalid='true'] {
+  border-color: var(--au-action);
+}
+.au-root .au-self-name .au-warning {
+  margin-top: 0;
+}
 .au-policy,
 .au-decision {
   font-size: 13px;

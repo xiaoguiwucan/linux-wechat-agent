@@ -120,7 +120,8 @@ async function browserTest() {
       if (key === 'GET /v1/live') return json(snapshot())
       if (key === 'GET /v1/overview') return json(overview)
       if (key === 'GET /v1/policy') {
-        if (url.searchParams.get('chat') !== primary) return fail(route, 'Unexpected policy target')
+        if (![primary, other].includes(url.searchParams.get('chat')))
+          return fail(route, 'Unexpected policy target')
         return json(policy)
       }
       if (key === 'POST /v1/rule') {
@@ -367,7 +368,11 @@ async function browserTest() {
     await button('人格与评分').click()
     const details = page.locator('.au-policy')
     const decision = page.locator('.au-decision')
+    const selfName = page.getByLabel('我在本群的昵称', { exact: true })
     await details.getByText(policy.personality).waitFor()
+    assert.equal(await selfName.inputValue(), '')
+    assert.match(await page.locator('#au-self-help').innerText(), /单独提到昵称不算点名.*留空也可启用/)
+    assert.doesNotMatch(await page.locator('.au-self-name').innerText(), /已自动识别/)
     assert.equal(await trigger.count(), 0)
     assert.equal(await skip.count(), 0)
     assert.equal(await page.getByLabel('冷却时间（秒）').count(), 0)
@@ -396,6 +401,7 @@ async function browserTest() {
     assert.deepEqual(rules[3], {
       rule: { ...rules[0].rule, trigger: '交接助手', strategy: 'persona' },
     })
+    assert.equal(rules[3].rule.self_name, '')
     await page.reload()
     await details.getByText(policy.personality).waitFor()
     assert.equal(await button('人格与评分').getAttribute('aria-pressed'), 'true')
@@ -451,9 +457,70 @@ async function browserTest() {
     await button('立即停止').click()
     await state.getByText('接话已关闭').waitFor()
     assert.deepEqual(rules[5], { rule: { ...rules[3].rule, mode: 'off' } })
+    console.log('PASS  人格与评分、历史判定、频控、策略变更保护和急停')
+
+    policy.sender_enabled = false
+    await refresh()
+    await details.getByText(/请先在「接话策略」中关闭/).waitFor({ state: 'hidden' })
+    assert.ok(await save.isDisabled())
+    for (const invalid of [
+      '@阿禾',
+      '阿＠禾',
+      '阿\n禾',
+      ' 阿禾',
+      '阿禾 ',
+      '所有人',
+      '全体成员',
+      '禾'.repeat(65),
+    ]) {
+      await selfName.fill(invalid)
+      assert.ok(await page.locator('#au-self-error').isVisible())
+      assert.ok(await save.isDisabled())
+    }
+    await selfName.fill('禾'.repeat(64))
+    assert.ok(await save.isEnabled())
+    const nickname = '阿禾 🌿'
+    await selfName.fill(nickname)
+    await button('仅生成草稿').click()
+    await save.click()
+    await state.getByText(/仅生成草稿.*人格与评分/).waitFor()
+    assert.deepEqual(rules[6], { rule: { ...rules[3].rule, self_name: nickname } })
+    await page.reload()
+    await details.getByText(policy.personality).waitFor()
+    assert.equal(await selfName.inputValue(), nickname)
+    assert.ok(await save.isDisabled())
+    await selfName.fill('')
+    assert.ok(await save.isEnabled())
+    await button('取消编辑').click()
+    assert.equal(await selfName.inputValue(), nickname)
+    await button('自动发送').click()
+    await verify.click()
+    await page
+      .locator('dialog .au-summary')
+      .getByText('匹配 @' + nickname)
+      .waitFor()
+    await button('返回修改').click()
+    await button('取消编辑').click()
+    chat = other
+    await refresh()
+    await button('使用当前群').click()
+    await details.getByText(policy.personality).waitFor()
+    assert.equal(await selfName.inputValue(), '')
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+    await button('取消编辑').click()
+    assert.equal(await selfName.inputValue(), nickname)
+    await button('简单规则').click()
+    assert.equal(await selfName.count(), 0)
+    await button('使用当前群').click()
+    await button('人格与评分').click()
+    await details.getByText(policy.personality).waitFor()
+    assert.equal(await selfName.inputValue(), '')
+    await save.click()
+    await state.getByText(new RegExp(other)).waitFor()
+    assert.deepEqual(rules[7], { rule: { ...rules[3].rule, chat: other, self_name: '' } })
     assert.equal(sends.length, 2)
     assert.deepEqual(errors, [])
-    console.log('PASS  人格与评分、历史判定、频控、策略变更保护和急停。所有请求均由本地模拟接口处理。')
+    console.log('PASS  群昵称选填、校验、保存和跨群隔离。所有请求均由本地模拟接口处理。')
   } finally {
     await browser.close()
   }

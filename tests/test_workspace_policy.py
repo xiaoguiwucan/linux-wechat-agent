@@ -30,6 +30,7 @@ class WorkspacePolicyTests(unittest.TestCase):
         self.config["chat_reply_settings"] = {}
         self.enterContext(patch.multiple(app, MEMORY_DB=self.memory, AI_DB=self.ai))
         self.enterContext(patch.object(app, "read_config", return_value=self.config))
+        self.owner = self.enterContext(patch.object(app, "local_wechat_account_username", return_value="id-self"))
         self.llm = self.enterContext(patch.object(app, "request_llm", return_value={"ok": True, "message": "模拟回复"}))
         self.logs = self.enterContext(patch.object(app, "system_log_event"))
         self.enterContext(patch.object(app, "system_log_from_message"))
@@ -109,6 +110,79 @@ class WorkspacePolicyTests(unittest.TestCase):
         ):
             with self.subTest(field=field), patch.dict(self.config[section], {field: value}):
                 self.assertEqual(self.plan("@团子 你在吗？", evaluate_only=False)["decision"], "ignore")
+        self.llm.assert_not_called()
+
+    def indexed_people(self, *extra):
+        self.index(("a@chatroom", "演练群", 1))
+        with closing(sqlite3.connect(self.ai)) as db, db:
+            db.execute("""CREATE TABLE chat_member_identity_map(
+                          chat_username,member_username,group_nickname,nickname,remark,alias)""")
+            db.executemany("INSERT INTO chat_member_identity_map VALUES (?,?,?,?,?,?)", [
+                ("a@chatroom", "id-self", "小禾", "禾同学", "", "my-account"),
+                ("a@chatroom", "id-1", "小李", "小李同学", "", "li"),
+                ("a@chatroom", "id-2", "小禾 同事", "小白鱼", "", "other"),
+                ("other@chatroom", "id-self", "另一群名片", "", "", ""),
+                *extra,
+            ])
+
+    def test_saved_group_identity_only_matches_explicit_self_mentions(self):
+        self.indexed_people()
+        self.config["agent"]["auto_reply_enabled"] = False
+        self.config["talk_modes"]["normal"]["threshold"] = 100
+        for text in ("@小禾\u2005嗯", "＠禾同学，嗯", "@my-account 你好", "请问，@小禾。", "@小禾"):
+            with self.subTest(text=text):
+                result = self.plan(text)
+                self.assertTrue(result["self_mention"])
+                self.assertEqual(result["decision"], "reply")
+                self.assertNotIn("id-self", str(result))
+        for text in ("小禾今天在吗？", "禾同学", "@另一群名片 在吗？", "@小禾苗 在吗？", "@小禾 同事 在吗？"):
+            with self.subTest(text=text):
+                self.assertEqual(self.plan(text)["decision"], "ignore")
+        for sender in ("小禾", "禾同学", "my-account", "id-self"):
+            self.assertEqual(self.plan("@小白 在吗？", sender=sender)["decision"], "ignore")
+        self.assertFalse(self.plan("@小白\u2005嗯")["self_mention"])
+        self.assertNotIn("小禾", app.workspace_plan({"chat": "演练群"})["aliases"])
+        self.llm.assert_not_called()
+
+    def test_explicit_self_binding_never_becomes_a_loose_alias(self):
+        self.config["agent"]["auto_reply_enabled"] = False
+        binding = {"self_mention": "小禾"}
+        for text in ("@小禾\u2005嗯", "＠小禾：嗯"):
+            result = self.plan(text, **binding)
+            self.assertTrue(result["self_mention"])
+            self.assertEqual(result["decision"], "reply")
+        for text in ("提到小禾", "小禾，你在吗？", "@小禾苗 你好", "abc@小禾.test", "@小白鱼 你好",
+                     "@小禾\u2005@小李 帮忙", "＠所有人 在吗？", "@小禾 @所有人", "@全体成员 你好", "@小禾\u200b苗"):
+            with self.subTest(text=text):
+                result = self.plan(text, **binding)
+                self.assertFalse(result["self_mention"])
+                self.assertEqual(result["decision"], "ignore")
+        self.assertEqual(self.plan("@小白 嗯", sender="小禾", **binding)["decision"], "ignore")
+        self.assertFalse(self.plan("@小白 嗯", **binding)["self_mention"])
+        self.assertFalse(self.plan("小白在吗？", **binding)["self_mention"])
+        self.assertEqual(self.plan("@小禾 嗯", self_mention=True)["decision"], "ignore")
+        self.assertEqual(self.plan("@所有人 嗯", self_mention="所有人")["decision"], "ignore")
+        self.owner.assert_not_called()
+        self.llm.assert_not_called()
+
+    def test_ambiguous_or_conflicting_target_cannot_earn_priority(self):
+        self.indexed_people(("a@chatroom", "id-3", "小禾", "", "", ""))
+        for name in ("小禾", "小白鱼", "小李同学", "未确认"):
+            result = self.plan("@" + name + " 在吗？", self_mention=name, evaluate_only=False)
+            self.assertFalse(result["self_mention"])
+            self.assertEqual(result["decision"], "ignore")
+        self.llm.assert_not_called()
+
+    def test_explicit_self_mention_cannot_bypass_eligibility_or_capability(self):
+        self.indexed_people()
+        for field, value in (("enabled", True), ("maintenance_paused", True),
+                             ("excluded_members_by_chat", {"a@chatroom": ["id-1"]}),
+                             ("allowed_chats", ["b@chatroom"])):
+            with patch.dict(self.config["reply_sender"], {field: value}):
+                result = self.plan("@小禾 在吗？", evaluate_only=False)
+                self.assertFalse(result["self_mention"])
+                self.assertEqual(result["decision"], "ignore")
+        self.assertEqual(self.plan("@小禾 识图", evaluate_only=False)["decision"], "ignore")
         self.llm.assert_not_called()
 
     def test_never_trust_message_policy_overrides_or_self(self):

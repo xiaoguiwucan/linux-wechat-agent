@@ -144,6 +144,7 @@ pub async fn configure(s: &App, value: Value) -> R<Value> {
     let _lock = s.write.lock().await;
     let r: Rule = serde_json::from_value(value["rule"].clone()).map_err(|_| "规则参数无效")?;
     r.validate()?;
+    let mut recheck = None;
     if r.mode != "off" {
         let frame = s.desktop.snapshot().await?;
         require(&frame, &r.chat)?;
@@ -168,15 +169,50 @@ pub async fn configure(s: &App, value: Value) -> R<Value> {
         if r.strategy == "persona" {
             policy::available(&policy::settings(s, &r.chat).await?)?;
         }
+        // An explicit, single-use correction for a missed mention. Never infer
+        // permission from changing a name, restarting, or simply saving a rule.
+        if let Some(id) = value["recheck_received_id"].as_i64() {
+            let prior = s.store.rule().await?;
+            let latest = s.store.recent(r.chat.clone(), String::new(), 1).await?;
+            let row = &latest["items"][0];
+            let msg = frame["messages"]
+                .as_array()
+                .and_then(|rows| rows.last())
+                .ok_or("没有可复核的消息")?;
+            if prior.chat != r.chat
+                || prior.self_name == r.self_name
+                || r.self_name.is_empty()
+                || r.strategy != "persona"
+                || value["confirm_chat"] != r.chat
+                || value["revision"] != revision(&frame)
+                || !matches_received(row, msg, id)
+            {
+                return Err("只能在更新本群昵称时复核刚收到、尚未答复的最新消息".into());
+            }
+            recheck = Some((id, revision(&frame)));
+        }
     }
     s.store.save(&r).await?;
     let mut m = s.monitor.lock().await;
     m.reset();
+    m.recheck = recheck;
     Ok(json!({"ok":true,"rule":r}))
+}
+fn matches_received(record: &Value, msg: &Value, id: i64) -> bool {
+    id > 0
+        && record["id"] == id
+        && record["kind"] == "received"
+        && record["text"] == msg["text"]
+        && !text(msg, "sender").is_empty()
+        && record["sender"] == msg["sender"]
+        && text(msg, "text").contains(['@', '＠'])
+        && chrono::DateTime::parse_from_rfc3339(text(record, "time"))
+            .is_ok_and(|at| (0..=900).contains(&(chrono::Utc::now().timestamp() - at.timestamp())))
 }
 #[derive(Default)]
 pub struct Monitor {
     last: Option<Vec<String>>,
+    recheck: Option<(i64, String)>,
     preview_retries: u8,
     last_decision: Value,
     next_poll: Option<f64>,
@@ -189,6 +225,7 @@ pub struct Monitor {
 impl Monitor {
     fn reset(&mut self) {
         self.last = None;
+        self.recheck = None;
         self.last_decision = Value::Null;
         self.next_poll = None;
         self.refreshed = None;
@@ -272,6 +309,7 @@ pub(crate) async fn poll(s: &Arc<App>) -> R<()> {
         return Ok(());
     }
     m.checked = chrono::Utc::now().to_rfc3339();
+    let recheck = m.recheck.take().filter(|(_, rev)| *rev == revision(&frame));
     if require(&frame, &rule.chat).is_err() || frame["editable"] != true || frame["draft"] == true {
         m.last = None;
         m.status = "请保持目标群打开，输入框为空".into();
@@ -285,7 +323,7 @@ pub(crate) async fn poll(s: &Arc<App>) -> R<()> {
     let named = rows
         .last()
         .is_some_and(|msg| !text(msg, "sender").is_empty());
-    if !m.incoming(now, named) {
+    if !m.incoming(now, named) && recheck.is_none() {
         return Ok(());
     }
     let newest = rows.last().unwrap();
@@ -294,6 +332,9 @@ pub(crate) async fn poll(s: &Arc<App>) -> R<()> {
     let sender = text(newest, "sender");
     if sender.is_empty()
         || matches!(sender, "我" | "Me" | "You")
+        || (rule.strategy == "persona"
+            && !rule.self_name.is_empty()
+            && sender.eq_ignore_ascii_case(&rule.self_name))
         || newest["own"] == true
         || newest["kind"] != "text"
     {
@@ -301,7 +342,15 @@ pub(crate) async fn poll(s: &Arc<App>) -> R<()> {
     }
     let chat = rule.chat.clone();
     drop(m);
-    let recent = s.store.recent(chat.clone(), "".into(), 30).await?;
+    let mut recent = s.store.recent(chat.clone(), "".into(), 30).await?;
+    if let Some((id, _)) = &recheck {
+        if !matches_received(&recent["items"][0], newest, *id) {
+            return Ok(());
+        }
+        if let Some(items) = recent["items"].as_array_mut() {
+            items.remove(0);
+        }
+    }
     if recent["items"].as_array().is_some_and(|rows| {
         rows.iter()
             .any(|r| r["kind"] == "sent" && r["text"] == body)
@@ -314,13 +363,24 @@ pub(crate) async fn poll(s: &Arc<App>) -> R<()> {
     } else {
         (0, 0, 0)
     };
-    s.store
-        .note_from(chat.clone(), "received", body.into(), sender.into())
-        .await?;
+    if recheck.is_none() {
+        s.store
+            .note_from(chat.clone(), "received", body.into(), sender.into())
+            .await?;
+    }
     let mut delay = 0.;
     let mut checked_config = Value::Null;
     let out = if persona {
-        let result = policy::plan(s, &chat, sender, body, &recent, counts).await?;
+        let result = policy::plan(
+            s,
+            &chat,
+            newest,
+            &rule.self_name,
+            &recent,
+            counts,
+            recheck.is_some(),
+        )
+        .await?;
         let mut m = s.monitor.lock().await;
         if m.epoch != epoch {
             return Ok(());
@@ -402,6 +462,18 @@ pub async fn watcher(s: Arc<App>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_mention_recheck_is_bound_to_recent_sender_and_row() {
+        let msg = json!({"text":"@模拟账号\u{2005}在吗","sender":"小禾"});
+        let mut row = json!({"id":3,"kind":"received","text":msg["text"],"sender":"小禾","time":chrono::Utc::now().to_rfc3339()});
+        assert!(matches_received(&row, &msg, 3));
+        assert!(!matches_received(&row, &msg, 2));
+        row["kind"] = json!("draft");
+        assert!(!matches_received(&row, &msg, 3));
+        row["kind"] = json!("received");
+        row["time"] = json!((chrono::Utc::now() - chrono::Duration::minutes(16)).to_rfc3339());
+        assert!(!matches_received(&row, &msg, 3));
+    }
     #[test]
     fn keyword_and_plain_text_are_distinct() {
         assert_eq!(question("普通消息", "助手"), None);
