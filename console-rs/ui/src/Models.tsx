@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import {
+  Activity,
   Check,
   ChevronDown,
   CircleAlert,
@@ -9,6 +10,7 @@ import {
   Cpu,
   FlaskConical,
   KeyRound,
+  ListFilter,
   LoaderCircle,
   MessageSquareText,
   Orbit,
@@ -36,6 +38,15 @@ type Profile = {
   health_check_interval_seconds: number
 }
 type Catalog = { profiles: Profile[]; active_id: string }
+type RemoteCatalog = { models?: unknown; elapsed_ms?: number }
+type ProbeResult = {
+  ok: boolean
+  profile_id: string
+  model: string
+  elapsed_ms?: number
+  checked_epoch?: number
+}
+type Feedback = { text: string; error?: boolean }
 type Completion = {
   text: string
   model: string
@@ -44,7 +55,7 @@ type Completion = {
 }
 
 const examples = [
-  ['连通测试', '请用一句简短的中文回复，确认模型可以正常工作。'],
+  ['简短回复', '请用一句简短的中文回复，确认模型可以正常工作。'],
   ['润色通知', '请把这句话改成清楚、友好的群通知。明天早上九点交接值班，大家别忘了带好记录。'],
   ['提取待办', '请提取两条待办，分别写明时间和事项。今天下班前核对排班，明天上午十点前更新交接表。'],
 ]
@@ -67,6 +78,22 @@ type Draft = ReturnType<typeof formFor>
 const message = (error: unknown) => (error instanceof Error ? error.message : '操作失败，请稍后再试')
 const label = (p: Profile) => p.name || p.model
 
+function remoteIds(models: unknown): string[] {
+  if (!Array.isArray(models)) return []
+  const unique = new Set<string>()
+  for (const item of models) {
+    const id = typeof item === 'string' ? item : item?.id
+    if (typeof id !== 'string' || !id.trim() || id.length > 200) continue
+    if (/[\u0000-\u001f\u007f]|^\s*(?:sk-|bearer\s)|[?&](?:key|token|api_key)=/i.test(id)) continue
+    unique.add(id.trim())
+  }
+  return [...unique].sort((a, b) => a.localeCompare(b, 'zh-CN', { numeric: true }))
+}
+
+function latency(ms?: number) {
+  return typeof ms === 'number' && Number.isFinite(ms) && ms >= 0 ? ' · ' + Math.round(ms) + ' ms' : ''
+}
+
 function ModelIcon({ model }: { model: string }) {
   const deepseek = /deepseek/i.test(model)
   const Icon = deepseek ? Waves : Orbit
@@ -81,19 +108,24 @@ export function Models({ onChange }: { onChange: () => void }) {
   const [catalog, setCatalog] = useState<Catalog>()
   const [selected, setSelected] = useState('')
   const [draft, setDraft] = useState(formFor())
-  const [busy, setBusy] = useState<'loading' | 'saving' | 'testing' | 'switching' | ''>('loading')
+  const [busy, setBusy] = useState<'loading' | 'saving' | 'testing' | 'switching' | 'listing' | 'probing' | ''>('loading')
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [prompt, setPrompt] = useState(examples[0][1])
   const [response, setResponse] = useState<Completion>()
+  const [available, setAvailable] = useState<string[]>([])
+  const [listState, setListState] = useState<Feedback>()
+  const [health, setHealth] = useState<Feedback>()
   const [testError, setTestError] = useState('')
   const [copied, setCopied] = useState('')
   const [reload, setReload] = useState(0)
   const form = useRef<HTMLFormElement>(null)
+  const mounted = useRef(false)
   const current = catalog?.profiles.find((p) => p.id === selected)
   const active = catalog?.profiles.find((p) => p.id === catalog.active_id)
   const dirty = JSON.stringify(draft) !== JSON.stringify(formFor(current))
   const blockTest = !current || dirty ? '请先保存模型配置' : !current.configured ? '请先填写并保存密钥' : ''
+  const blockListing = !current?.active ? '仅当前启用的配置可读取远端列表' : blockTest
 
   function resetTest() {
     setResponse(undefined)
@@ -105,10 +137,14 @@ export function Models({ onChange }: { onChange: () => void }) {
     setDraft(formFor(p))
     setError('')
     setNotice('')
+    setAvailable([])
+    setListState(undefined)
+    setHealth(undefined)
     resetTest()
   }
   useEffect(() => {
     let live = true
+    mounted.current = true
     setBusy('loading')
     setError('')
     api<Catalog>('/v1/models')
@@ -125,6 +161,7 @@ export function Models({ onChange }: { onChange: () => void }) {
       })
     return () => {
       live = false
+      mounted.current = false
     }
   }, [reload])
 
@@ -141,6 +178,11 @@ export function Models({ onChange }: { onChange: () => void }) {
     setDraft((prev) => ({ ...prev, [key]: value }))
     setError('')
     setNotice('')
+    setHealth(undefined)
+    if (key === 'base_url' || key === 'api_key') {
+      setAvailable([])
+      setListState(undefined)
+    }
     resetTest()
   }
   async function persist(activate?: Profile) {
@@ -178,6 +220,47 @@ export function Models({ onChange }: { onChange: () => void }) {
   function submit(e: FormEvent) {
     e.preventDefault()
     if (dirty) void persist()
+  }
+  async function inspect(action: 'listing' | 'probing') {
+    const listing = action === 'listing'
+    if (busy || !current || (listing ? blockListing : blockTest)) return
+    const report = listing ? setListState : setHealth
+    const changed = { error: true, text: '配置已变化，请刷新页面后重试' }
+    setBusy(action)
+    report(undefined)
+    if (listing) setAvailable([])
+    try {
+      // The legacy listing always uses the active profile. Its health endpoint
+      // also falls back to that profile when an ID no longer exists.
+      const matches = async () => {
+        const fresh = await api<Catalog>('/v1/models')
+        const saved = fresh.profiles.find((p) => p.id === current.id)
+        return mounted.current && saved?.configured && saved.base_url === current.base_url &&
+          saved.model === current.model && (!listing || fresh.active_id === current.id)
+      }
+      if (!(await matches())) return report(changed)
+      if (listing) {
+        const result = await api<RemoteCatalog>('/api/models')
+        if (!(await matches())) return report(changed)
+        const ids = remoteIds(result.models)
+        setAvailable(ids)
+        report({ text: ids.length ? `可选模型 ${ids.length} 个${latency(result.elapsed_ms)}` : '远端未返回可用模型，可手动填写模型 ID' })
+      } else {
+        const result = await api<ProbeResult>('/api/check-llm', { profile_id: current.id })
+        if (result.profile_id !== current.id || result.model !== current.model) return report(changed)
+        if (result.ok !== true) return report({ error: true, text: '探测未成功，请核对模型配置' })
+        const time = typeof result.checked_epoch === 'number' ? new Date(result.checked_epoch * 1000) : null
+        const at = time && !Number.isNaN(time.getTime())
+          ? ' · ' + time.toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) + ' 北京时间'
+          : ''
+        report({ text: '连接正常' + latency(result.elapsed_ms) + at })
+      }
+    } catch {
+      // Provider errors may include diagnostics and request details.
+      report({ error: true, text: listing ? '未能获取远端列表，请核对接口地址和访问权限' : '未能确认模型健康状态，请核对接口、模型和访问权限' })
+    } finally {
+      setBusy('')
+    }
   }
   async function test() {
     if (busy || blockTest || !current || !prompt.trim()) return
@@ -352,6 +435,24 @@ export function Models({ onChange }: { onChange: () => void }) {
                     />
                   </span>
                 </label>
+                <div className="mc-wide mc-remote">
+                  <button className="btn" type="button" disabled={!!blockListing || !!busy}
+                    onClick={() => void inspect('listing')}>
+                    {busy === 'listing' ? <LoaderCircle size={15} className="mc-spin" /> : <ListFilter size={15} />}
+                    {busy === 'listing' ? '正在获取…' : '获取远端模型'}
+                  </button>
+                  <small role="status" className={listState?.error ? 'mc-error' : ''}>
+                    {listState?.text || blockListing || '从已保存的服务地址获取模型 ID'}
+                  </small>
+                  {available.length > 0 && (
+                    <select className="input" aria-label="远端模型 ID"
+                      value={available.includes(draft.model) ? draft.model : ''}
+                      onChange={(e) => update('model', e.target.value)}>
+                      <option value="" disabled>选择模型 ID，保存后生效</option>
+                      {available.map((id) => <option key={id} value={id}>{id}</option>)}
+                    </select>
+                  )}
+                </div>
               </div>
               <details className="mc-advanced">
                 <summary>
@@ -429,6 +530,18 @@ export function Models({ onChange }: { onChange: () => void }) {
             <Cpu size={15} />
             <span>{current ? label(current) : '新模型'}</span>
             {current && !current.active && <small>本次单独测试</small>}
+          </div>
+          <div className="mc-probe">
+            <div>
+              <strong>单次健康检查</strong>
+              <small>{blockTest || '发送一次简短请求，可能消耗模型额度'}</small>
+            </div>
+            <button className="btn" type="button" disabled={!!busy || !!blockTest}
+              onClick={() => void inspect('probing')}>
+              {busy === 'probing' ? <LoaderCircle className="mc-spin" size={15} /> : <Activity size={15} />}
+              {busy === 'probing' ? '探测中…' : '立即探测'}
+            </button>
+            {health && <span role="status" className={health.error ? 'mc-error' : ''}>{health.text}</span>}
           </div>
           <label htmlFor="mc-prompt" className="mc-prompt-label">
             测试内容

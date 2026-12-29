@@ -96,6 +96,203 @@ class WorkspacePolicyTests(unittest.TestCase):
         self.assertEqual(self.plan("为什么？", recent=[{"text": "为什么", "sender": "小明"}])["score"], 42)
         self.llm.assert_not_called()
 
+    def test_policy_overlays_are_stable_scoped_and_do_not_mutate_the_classic_engine(self):
+        query = {"chat": "演练群"}
+        defaults = app.workspace_plan(query)
+        self.assertEqual(defaults, app.workspace_plan({**query, "policy": {}}))
+        self.assertEqual(defaults, app.workspace_plan({**query, "policy": None}))
+        self.assertEqual(defaults["followup_seconds"], 0)
+        self.assertFalse(defaults["semantic"])
+        self.assertEqual((defaults["semantic_low"], defaults["semantic_high"]), (20, 64))
+        original = deepcopy(self.config)
+        policy = {
+            "mode": "quiet", "threshold": 25, "instruction": "每次只说一句。",
+            "min_interval_seconds": 4, "hourly_limit": 7, "streak_limit": 2,
+            "send_delay_min_seconds": 45, "send_delay_max_seconds": 45.0, "followup_seconds": 30,
+            "semantic": True, "semantic_low": 5, "semantic_high": 15,
+        }
+        summary = app.workspace_plan({**query, "policy": policy})
+        self.assertEqual(summary, app.workspace_plan({**query, "policy": dict(reversed(list(policy.items())))}))
+        self.assertNotEqual(summary["policy_revision"], defaults["policy_revision"])
+        self.assertEqual({k: summary[k] for k in policy}, policy)
+        self.assertNotIn("reply", summary)
+        self.assertEqual(self.plan("为什么？")["decision"], "silent")
+        self.assertEqual(self.plan("为什么？", policy={"mode": "active"})["decision"], "reply")
+        reply = self.plan("为什么？", policy=policy, evaluate_only=False)
+        self.assertEqual(reply["source"], "score")
+        self.assertEqual(reply["decision"], "reply")
+        self.assertEqual(reply["send_delay_seconds"], 45.0)
+        self.assertEqual(reply["threshold"], 25)
+        self.assertEqual(reply["mode"], "quiet")
+        self.llm.assert_called_once()
+        system = self.llm.call_args.args[2]
+        for value in ("保持简洁", "不要透露隐私", "每次只说一句。"):
+            self.assertIn(value, system)
+        self.assertEqual(self.config, original)
+        self.assertEqual(defaults, app.workspace_plan(query))
+
+    def test_invalid_overrides_never_change_permissions_or_cost_a_model_call(self):
+        for policy in (
+            {"agent_enabled": True}, {"sender_enabled": False}, {"mode": "unknown"},
+            {"threshold": True}, {"semantic": "yes"}, {"semantic_high": 101},
+            {"semantic_low": 30, "semantic_high": 29}, {"streak_limit": -1},
+            {"send_delay_min_seconds": float("nan")}, {"send_delay_max_seconds": 121},
+            {"send_delay_min_seconds": 10, "send_delay_max_seconds": 1},
+            {"followup_seconds": 3601}, {"instruction": "长" * 1201}, [],
+        ):
+            with self.subTest(policy=policy):
+                result = self.plan(policy=policy, evaluate_only=False)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["decision"], "ignore")
+        self.assertEqual(self.plan(classify_only="false", evaluate_only=False)["decision"], "ignore")
+        self.llm.assert_not_called()
+
+    @staticmethod
+    def conversation():
+        return [
+            {"sender": "小李", "text": "能举例吗？", "is_self_message": False, "age_seconds": 24},
+            {"sender": "", "text": "可以先选甲方案。", "is_self_message": True, "age_seconds": 8},
+        ]
+
+    def test_followup_uses_real_ordered_messages_low_score_and_no_semantic_pass(self):
+        options = {"recent": self.conversation(), "policy": {"followup_seconds": 24, "semantic": True}}
+        result = self.plan("再具体点", **options)
+        self.assertTrue(result["followup"])
+        self.assertFalse(result["self_mention"])
+        self.assertLess(result["score"], result["threshold"])
+        self.assertEqual(result["source"], "followup")
+        self.assertEqual(result["decision"], "reply")
+        self.assertEqual(self.plan("为什么？", **options, evaluate_only=False, classify_only=True)["reply"], "")
+        self.llm.assert_not_called()
+        final = self.plan("然后呢", **options, evaluate_only=False)
+        self.assertEqual(final["reply"], "模拟回复")
+        self.llm.assert_called_once()
+        self.assertIn("可以先选甲方案", self.llm.call_args.args[1])
+        self.assertIn("建议: reply", self.llm.call_args.args[1])
+
+    def test_followup_never_bridges_an_interruption_unknown_sender_or_timeout(self):
+        question, answer = self.conversation()
+        other = {**question, "sender": "第三人", "age_seconds": 5}
+        for recent in (
+            [], [answer], [other, answer], [question, answer, other], [question, other, answer],
+            [question, answer, {}], [question, answer, None], [question, answer, answer],
+            [{**question, "sender": ""}, answer], [{**question, "age_seconds": 61}, answer],
+            [question, {**answer, "age_seconds": 40}], [question, {**answer, "age_seconds": None}],
+            [question, {**answer, "is_self_message": "true"}], [question, {**answer, "text": ""}],
+        ):
+            with self.subTest(recent=recent):
+                result = self.plan("再具体点", recent=recent, policy={"followup_seconds": 60})
+                self.assertFalse(result["followup"])
+                self.assertEqual(result["decision"], "silent")
+        options = {"recent": self.conversation(), "policy": {"followup_seconds": 60}}
+        self.assertFalse(self.plan("谢谢啦", **options)["followup"])
+        self.assertFalse(self.plan("然后呢", recent=self.conversation())["followup"])
+        self.config["agent"]["auto_reply_enabled"] = False
+        self.assertEqual(self.plan("然后呢", **options)["decision"], "ignore")
+        self.llm.assert_not_called()
+
+    def test_personal_mentions_and_gates_precede_semantic_review_and_followup(self):
+        options = {
+            "recent": self.conversation(), "policy": {
+                "semantic": True, "semantic_low": 0, "semantic_high": 100, "followup_seconds": 60,
+            }, "self_mention": "阿禾", "classify_only": True, "evaluate_only": False,
+        }
+        direct = self.plan("＠阿禾\u2005嗯", **options)
+        self.assertTrue(direct["self_mention"])
+        self.assertFalse(direct["followup"])
+        self.assertEqual((direct["decision"], direct["source"]), ("reply", "direct"))
+        self.assertEqual(self.plan("@小白 嗯", **options)["source"], "score")
+        self.assertEqual(self.plan("@别人 嗯", **options)["source"], "ignore")
+        self.assertEqual(self.plan("帮我发一张图片", **options)["source"], "ignore")
+        for sender_patch in (
+            {"maintenance_paused": True}, {"enabled": True}, {"allowed_chats": ["另一群"]},
+            {"excluded_members_by_chat": {"演练群": ["小李"]}},
+        ):
+            with patch.dict(self.config["reply_sender"], sender_patch):
+                self.assertEqual(self.plan("@阿禾 然后呢？", **options)["source"], "ignore")
+        self.llm.assert_not_called()
+
+    def test_semantic_band_boundaries_and_evaluate_only_precedence(self):
+        options = {"policy": {"semantic": True, "semantic_low": 30, "semantic_high": 52}, "classify_only": True}
+        self.assertEqual(self.plan("为什么？", **options)["decision"], "silent")
+        self.assertEqual(self.plan("大家觉得怎么做？", **options)["source"], "score")
+        self.assertEqual(self.plan("收到", **options, evaluate_only=False)["source"], "score")
+        high = self.plan("哈哈，大家觉得怎么做？", **options, evaluate_only=False)
+        self.assertGreater(high["score"], 52)
+        self.assertEqual((high["source"], high["decision"]), ("score", "reply"))
+        self.llm.assert_not_called()
+        self.llm.return_value = {"ok": True, "message": '{"decision":"reply","confidence":0.75}'}
+        for text in ("为什么？", "大家觉得怎么做？"):
+            plan = self.plan(text, **options, evaluate_only=False)
+            self.assertEqual((plan["source"], plan["decision"], plan["confidence"]), ("semantic", "reply", 0.75))
+            self.assertEqual(plan["reply"], "")
+        self.assertEqual(self.llm.call_count, 2)
+
+    def test_semantic_only_pass_uses_bounded_anonymous_context_and_active_profile(self):
+        self.config["llm_profiles"] = [
+            {"id": "other", "model": "unused"},
+            {"id": "chosen", "model": "test-model", "temperature": 0.8, "timeout_seconds": 60},
+        ]
+        self.config["active_llm_profile_id"] = "chosen"
+        self.llm.return_value = {"ok": True, "message": '{"decision":"silent","confidence":0.96,"reason":"隐藏说明"}'}
+        history = [
+            {"text": "过早的记录", "sender": "小李", "age_seconds": 900},
+            {"text": "演练群小李 12345678901 api_key=private-data a@example.invalid", "sender": "小赵", "age_seconds": 30},
+            {"text": "小赵说" + "很" * 300 + "不传的尾部", "sender": "小李", "age_seconds": 15},
+        ]
+        result = self.plan(
+            "小李为什么？" + "长" * 350 + "多余部分", recent=history, policy={"semantic": True},
+            classify_only=True, evaluate_only=False,
+        )
+        self.assertEqual((result["decision"], result["source"]), ("silent", "semantic"))
+        self.assertNotIn("隐藏说明", str(result))
+        self.llm.assert_called_once()
+        profile, prompt, system = self.llm.call_args.args
+        self.assertEqual(profile["model"], "test-model")
+        self.assertEqual(profile["temperature"], 0)
+        self.assertLessEqual(profile["timeout_seconds"], 20)
+        self.assertLessEqual(profile["max_tokens"], 256)
+        self.assertNotIn("保持简洁", system)
+        for fragment in ("过早的记录", "演练群", "小李", "小赵", "12345678901", "private-data", "example.invalid", "不传的尾部", "多余部分"):
+            self.assertNotIn(fragment, prompt)
+        self.assertLessEqual(len(json.loads(prompt)["current"]), 320)
+
+    def test_semantic_failure_or_ambiguous_response_is_conservative(self):
+        for outcome in (
+            {"ok": False}, {"ok": True, "message": "reply"},
+            {"ok": True, "message": '{"decision":"reply","confidence":0.74}'},
+            {"ok": True, "message": '{"decision":"reply","confidence":true}'},
+            {"ok": True, "message": '{"decision":"reply","confidence":NaN}'},
+            {"ok": True, "message": '{"decision":"reply","confidence":2}'},
+            {"ok": True, "message": '{"decision":"silent","decision":"reply","confidence":1}'},
+            {"ok": True, "message": '{"decision":"reply","confidence":1,"send":true}'},
+            {"ok": True, "message": '{"decision":"reply","confidence":1}', "finish_reason": "length"},
+            TimeoutError("private timeout"),
+        ):
+            with self.subTest(outcome=outcome):
+                self.llm.reset_mock()
+                self.llm.side_effect = [outcome]
+                plan = self.plan("大家觉得怎么做？", policy={"semantic": True}, evaluate_only=False)
+                self.assertEqual((plan["source"], plan["decision"], plan["reply"]), ("semantic", "silent", ""))
+                self.assertNotIn("private timeout", str(plan))
+                self.llm.assert_called_once()
+
+    def test_semantic_acceptance_uses_existing_personality_only_for_generation(self):
+        self.llm.side_effect = [
+            {"ok": True, "message": '{"decision":"reply","confidence":0.94}'},
+            {"ok": True, "message": "经过人格的回复"},
+        ]
+        result = self.plan("为什么？", policy={"semantic": True, "instruction": "不绕弯"}, evaluate_only=False)
+        self.assertEqual(result["source"], "semantic")
+        self.assertEqual(result["confidence"], 0.94)
+        self.assertEqual(result["reply"], "经过人格的回复")
+        self.assertEqual(self.llm.call_count, 2)
+        classifier, writer = self.llm.call_args_list
+        self.assertNotIn("不绕弯", classifier.args[2])
+        self.assertIn("不绕弯", writer.args[2])
+        self.assertIn("保持简洁", writer.args[2])
+        self.assertIn("建议: reply", writer.args[1])
+
     def test_group_and_global_switches_keep_mention_exception(self):
         self.config["agent"]["auto_reply_enabled"] = False
         self.assertEqual(self.plan()["decision"], "ignore")

@@ -4,6 +4,7 @@ mod guard;
 #[cfg(test)]
 mod http_tests;
 mod models;
+mod multichat;
 mod policy;
 mod store;
 mod workspace;
@@ -53,19 +54,37 @@ async fn view(
         "live" => s.desktop.snapshot().await.map(workspace::annotated),
         "models" => s.models.list().await,
         "rule" => s.store.rule().await.map(|r| json!({"rule":r})),
+        "rules" => match s.store.rules().await {
+            Ok(rules) => {
+                let monitors = s.monitor.lock().await.groups(&rules);
+                Ok(json!({"rules":rules,"monitors":monitors}))
+            }
+            Err(e) => Err(e),
+        },
         "policy" => policy::settings(&s, text(&params, "chat")).await,
         "overview" => {
             let (a, d, r, models) = tokio::join!(
                 s.archive.overview(),
                 s.store.summary(),
-                s.store.rule(),
+                s.store.rules(),
                 s.models.list()
             );
+            let rules = r.unwrap_or_default();
+            let r = rules
+                .iter()
+                .find(|r| r.mode == "auto")
+                .or_else(|| rules.iter().find(|r| r.mode != "off"))
+                .or_else(|| rules.first())
+                .cloned();
+            let selected = match r {
+                Some(r) => r,
+                None => s.store.rule().await.unwrap_or_default(),
+            };
             let m = s.monitor.lock().await.info();
             let model = models.unwrap_or_else(|e| json!({"error":e,"profiles":[]}));
             Ok(
                 json!({"version":VERSION,"archive":a.unwrap_or_else(|e|json!({"error":e})),"deliveries":d.unwrap_or_else(|e|json!({"error":e})),
- "rule":r.unwrap_or_default(),"monitor":m,"models":model}),
+ "rule":selected,"active_rules":rules.iter().filter(|r|r.mode!="off").count(),"monitor":m,"models":model}),
             )
         }
         "archive" => s.archive.search(params).await,
@@ -94,6 +113,9 @@ async fn update(
         "models" => s.models.save(v).await,
         "capture" => workspace::capture(&s, &v).await,
         "rule" => workspace::configure(&s, v).await,
+        "remove-rule" => workspace::manage(&s, Some(text(&v, "chat"))).await,
+        "stop-all" => workspace::manage(&s, None).await,
+        "simulate" => policy::simulate(&s, &v).await,
         "send" => tokio::spawn(workspace::deliver(s, v, "manual"))
             .await
             .unwrap_or_else(|_| {
@@ -138,12 +160,7 @@ async fn protect(req: Request, next: Next) -> Response {
 // host, credentials, upstream redirects, or cookie headers pass through here.
 async fn compat(State(s): State<Shared>, req: Request) -> Response {
     let path = req.uri().path().to_string();
-    let classic = path == "/classic" || path == "/classic/";
-    let resource = if classic {
-        "/".to_string()
-    } else {
-        req.uri().path_and_query().unwrap().as_str().to_owned()
-    };
+    let resource = req.uri().path_and_query().unwrap().as_str().to_owned();
     if resource.starts_with("//")
         || resource.contains('\\')
         || path.contains("..")
@@ -193,7 +210,11 @@ async fn compat(State(s): State<Shared>, req: Request) -> Response {
             }
         }
         if (path == "/api/reply/auto-run-once" || cfg["reply_sender"]["enabled"] == true)
-            && !s.store.rule().await.is_ok_and(|r| r.mode == "off")
+            && !s
+                .store
+                .rules()
+                .await
+                .is_ok_and(|rs| rs.iter().all(|r| r.mode == "off"))
         {
             return error(StatusCode::CONFLICT, "请先关闭工作台自动接话");
         }
@@ -215,23 +236,12 @@ async fn compat(State(s): State<Shared>, req: Request) -> Response {
             b = b.header(k, v);
         }
     }
-    let body = if classic {
-        let Ok(html) = up.text().await else {
-            return error(StatusCode::BAD_GATEWAY, "无法读取兼容界面");
-        };
-        Body::from(html.replace("</body>",r#"<a style="position:fixed;right:22px;bottom:18px;z-index:10000;background:#a3f3c4;color:#15271f;font:600 14px sans-serif;padding:10px 18px;border-radius:30px" href="/">返回工作台</a><script>function openPanel(){const key=location.hash.slice(1);const el=Array.from(document.querySelectorAll('nav button')).find(b=>b.dataset.view===key);if(el)el.click()}window.addEventListener('hashchange',openPanel);window.addEventListener('load',openPanel)</script></body>"#))
-    } else {
-        Body::from_stream(up.bytes_stream())
-    };
+    let body = Body::from_stream(up.bytes_stream());
     b.body(body).unwrap()
 }
 fn app(s: Shared, public: PathBuf) -> Router {
     Router::new()
         .route("/v1/{page}", get(view).post(update))
-        .route("/classic", get(compat))
-        .route("/classic/", get(compat))
-        .route("/app.js", get(compat))
-        .route("/styles.css", get(compat))
         .route("/api/{*path}", get(compat).post(compat))
         .route("/media/{*path}", get(compat))
         .fallback_service(ServeDir::new(public))

@@ -297,6 +297,34 @@
 .ws-footer > .ws-alert {
   color: var(--ws-warn);
 }
+.ws-maintenance {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 16px;
+}
+.ws-maintenance > div {
+  flex: 1 1 210px;
+  overflow-wrap: anywhere;
+}
+.ws-maintenance .ws-warning-text {
+  color: var(--ws-warn);
+}
+.ws-retention {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(116px, 100%), 1fr));
+  background: var(--bg);
+  margin-top: 18px;
+  padding: 14px;
+  gap: 14px;
+  border-radius: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.ws-retention strong {
+  font-size: 13px;
+}
 .ws-footer > .ws-saved,
 .ws-checks .ws-saved {
   color: var(--green);

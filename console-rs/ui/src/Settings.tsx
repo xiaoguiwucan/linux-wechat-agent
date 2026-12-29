@@ -14,6 +14,7 @@ import {
   Server,
   ShieldCheck,
   Sunrise,
+  Trash2,
 } from 'lucide-react'
 import { api, desktopLink, timeLabel } from './api'
 import './settings.css'
@@ -35,7 +36,24 @@ type Guard = {
   recovery_notify_enabled: boolean
   notify_repeat_minutes: number
 }
-type Config = { config: { login_guard: Guard } }
+type GuardStatus = { phase?: string; last_checked_at?: string }
+type Config = { config: { login_guard: Guard }; login_guard?: GuardStatus }
+const phases: Record<string, string> = {
+  disabled: '守护已关闭',
+  online: '微信在线',
+  suspected_logout: '疑似掉线，请核对微信窗口',
+  clicked_login: '已点击登录',
+  waiting_mobile_confirm: '已点击登录，等待手机确认',
+  notify_failed: '通知失败，请检查通知设置',
+  paused: '守护已暂停',
+  error: '登录操作失败，请检查微信桌面',
+  unknown: '暂时无法判断登录状态',
+}
+function lastCheck(state?: GuardStatus) {
+  if (!state?.phase) return '暂无检查结果'
+  const time = state.last_checked_at ? timeLabel(state.last_checked_at) + ' · ' : ''
+  return time + (phases[state.phase] || '暂时无法判断登录状态')
+}
 type Overview = {
   version: string
   archive?: { ready?: boolean; sync_state?: string; messages?: number; chats?: number; sync_time?: string }
@@ -234,7 +252,9 @@ function Preferences() {
   const [draft, setDraft] = useState<Policy>()
   const [savedGuard, setSavedGuard] = useState<Guard>()
   const [guard, setGuard] = useState<Guard>()
-  const [busy, setBusy] = useState<'load' | 'guard' | 'desktop' | ''>('load')
+  const [busy, setBusy] = useState<'load' | 'guard' | 'desktop' | 'check' | ''>('load')
+  const [guardCheck, setGuardCheck] = useState('')
+  const [checkError, setCheckError] = useState('')
   const [desktopError, setDesktopError] = useState('')
   const [guardError, setGuardError] = useState('')
   const [saved, setSaved] = useState('')
@@ -245,11 +265,16 @@ function Preferences() {
     setSaved('')
     Promise.allSettled([
       api<DesktopState>('/api/desktop-settings').then(verifiedPolicy),
-      api<Config>('/api/status-lite').then(guardFields),
+      api<Config>('/api/status-lite').then((data) => ({
+        guard: guardFields(data),
+        status: lastCheck(data.login_guard),
+      })),
     ]).then(([policy, config]) => {
       if (!active) return
       const p = policy.status === 'fulfilled' ? policy.value : undefined
-      const g = config.status === 'fulfilled' ? config.value : undefined
+      const g = config.status === 'fulfilled' ? config.value.guard : undefined
+      setGuardCheck(config.status === 'fulfilled' ? config.value.status : '')
+      setCheckError('')
       setStored(p)
       setDraft(p?.settings)
       setSavedGuard(g)
@@ -344,9 +369,43 @@ function Preferences() {
       const current = guardFields(data)
       setGuard(current)
       setSavedGuard(current)
+      setGuardCheck('')
+      setCheckError('')
       setSaved('guard')
     } catch (e) {
       setGuardError(errorText(e))
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const checkBlocked = !savedGuard?.enabled || guardBlocked || guardDirty || desktopDirty || !!guardHint
+  async function checkGuard() {
+    if (!savedGuard || busy || checkBlocked) return
+    if (!window.confirm([
+      '立即执行一次登录守护？',
+      savedGuard.auto_click_relogin ? '检测到登录窗口时可能点击登录。' : '不会自动点击登录。',
+      savedGuard.notify_enabled ? '可能按通知设置发送掉线或恢复提醒。' : '通知已关闭。',
+      '本次按已保存的设置和提醒间隔执行。',
+    ].join('\n'))) return
+    setBusy('check')
+    setCheckError('')
+    try {
+      const [desktop, current] = await Promise.all([
+        api<DesktopState>('/api/desktop-settings').then(verifiedPolicy),
+        api<Config>('/api/status-lite').then(guardFields),
+      ])
+      if (desktop.running || isOn(desktop.settings) || JSON.stringify(current) !== JSON.stringify(savedGuard))
+        throw new Error('桌面计划或守护设置已改变，已取消检查。请刷新页面后核对。')
+      const result = await api<{ state?: GuardStatus; skipped?: boolean; reason?: string }>(
+        '/api/login-guard/run-once',
+        { force_action: false, force_notify: false, confirm_action: true },
+      )
+      setGuardCheck(result.skipped
+        ? result.reason === 'disabled' ? '守护已关闭，本次未执行' : '等待聊天同步信号，本次已跳过'
+        : lastCheck(result.state))
+    } catch (e) {
+      setCheckError(errorText(e))
     } finally {
       setBusy('')
     }
@@ -547,9 +606,25 @@ function Preferences() {
               </div>
             )}
           </fieldset>
-          <a className="ws-more" href="/classic#settings">
+          <a className="ws-more" href="#notifications">
             Clawbot 与 Webhook 通知设置 <ArrowUpRight size={14} />
           </a>
+          <div className="ws-maintenance">
+            <div>
+              <strong>立即检查登录状态</strong>
+              <small role="status" className={checkError ? 'ws-warning-text' : ''}>
+                {busy === 'check' ? '正在核对并执行守护…'
+                  : guardDirty || desktopDirty ? '请先保存或撤销修改'
+                  : !savedGuard.enabled ? '启用并保存登录守护后可执行'
+                  : guardBlocked ? '请先核对桌面计划'
+                  : checkError || guardCheck || '按已保存的守护设置执行'}
+              </small>
+            </div>
+            <button className="btn" type="button" onClick={checkGuard} disabled={!!busy || checkBlocked}>
+              <RefreshCw size={15} className={busy === 'check' ? 'ws-spin' : ''} />
+              {busy === 'check' ? '检查中' : '检查一次'}
+            </button>
+          </div>
           <Footer
             label="保存守护设置"
             dirty={guardDirty}
@@ -620,6 +695,78 @@ const syncLabels: Record<string, string> = {
   error: '同步异常',
   stale: '同步延迟',
   unknown: '暂无同步状态',
+}
+
+// Send the displayed retention counts with the request so the confirmation
+// reflects the operation even if a server changes its defaults.
+const retention = [
+  ['ingest_runs', '消息导入', 1000],
+  ['ai_index_runs', '索引构建', 1000],
+  ['ai_memory_extract_runs', '记忆提取', 300],
+  ['agent_skill_runs', '技能运行', 500],
+  ['reply_outbox', '回复发件箱', 300],
+] as const
+
+function RuntimeCleanup() {
+  const [busy, setBusy] = useState(false)
+  const [deleted, setDeleted] = useState<number[]>()
+  const [error, setError] = useState('')
+  async function clean() {
+    if (busy || !window.confirm([
+      '永久删除超过以下保留数量的旧记录？',
+      ...retention.map(([, title, n]) => title + '保留最近 ' + n + ' 条'),
+      '包含回复发件箱中的旧草稿和发送记录。此操作无法撤销。',
+      '聊天消息、记忆内容和媒体文件会保留。',
+    ].join('\n'))) return
+    setBusy(true)
+    setError('')
+    setDeleted(undefined)
+    try {
+      const data = await api<{ deleted?: Record<string, number>; dry_run?: boolean }>(
+        '/api/maintenance/cleanup',
+        { confirm_action: true, limits: Object.fromEntries(retention.map(([key, , count]) => [key, count])) },
+      )
+      const counts = retention.map(([key]) => data.deleted?.[key] ?? -1)
+      if (data.dry_run || counts.some((n) => !Number.isSafeInteger(n) || n < 0))
+        throw new Error('未能核对清理结果，请检查服务记录')
+      setDeleted(counts)
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <section className="panel ws-panel">
+      <div className="ws-title">
+        <span className="ws-icon ws-neutral"><Trash2 size={19} /></span>
+        <div>
+          <h3>清理运行记录</h3>
+          <small>永久删除超过保留数量的旧记录，包括回复发件箱里的旧草稿和发送记录。</small>
+        </div>
+      </div>
+      <div className="ws-retention">
+        {retention.map(([key, title, count], index) => (
+          <div key={key}>
+            <strong>{title}</strong>
+            <small>保留最近 {count} 条</small>
+            {deleted && <small>已清理 {deleted[index]} 条</small>}
+          </div>
+        ))}
+      </div>
+      <div className="ws-maintenance">
+        <div role="status">
+          {error && <small className="ws-warning-text">{error}</small>}
+          {deleted && <strong>共清理 {deleted.reduce((a, b) => a + b, 0)} 条记录</strong>}
+          <small>保留聊天消息、记忆内容和媒体文件。</small>
+        </div>
+        <button className="btn" type="button" disabled={busy} onClick={clean}>
+          {busy ? <LoaderCircle className="ws-spin" size={15} /> : <Trash2 size={15} />}
+          {busy ? '清理中' : '清理旧记录'}
+        </button>
+      </div>
+    </section>
+  )
 }
 
 function Diagnostics() {
@@ -800,6 +947,7 @@ function Diagnostics() {
           <p>{loading ? '正在获取容器状态…' : '未获取到服务列表，请重新检测。'}</p>
         )}
       </section>
+      <RuntimeCleanup />
     </div>
   )
 }

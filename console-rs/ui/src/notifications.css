@@ -1,0 +1,295 @@
+.nt-page,
+.nt-card,
+.nt-stack,
+.nt-grid,
+.nt-scan,
+.nt-code,
+.nt-field,
+.nt-stats {
+  display: grid;
+  min-width: 0;
+}
+.nt-page,
+.nt-grid {
+  gap: 18px;
+}
+.nt-card,
+.nt-summary,
+.nt-empty {
+  padding: 22px;
+}
+.nt-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+}
+.nt-card {
+  align-content: start;
+  gap: 20px;
+}
+.nt-line,
+.nt-between,
+.nt-actions,
+.nt-summary,
+.nt-empty,
+.nt-footer,
+.nt-interval,
+.nt-tabs,
+.nt-note {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.nt-between,
+.nt-footer,
+.nt-empty {
+  justify-content: space-between;
+}
+.nt-footer {
+  flex-wrap: wrap;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+.nt-summary {
+  flex-wrap: wrap;
+  gap: 18px;
+}
+.nt-summary-copy {
+  flex: 1 1 200px;
+}
+.nt-symbol {
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  background: var(--soft);
+  color: var(--green);
+  border-radius: 13px;
+}
+.nt-line svg {
+  color: var(--green);
+}
+.nt-stats {
+  grid-template-columns: repeat(3, auto);
+  gap: clamp(12px, 2vw, 28px);
+  margin: 0 12px;
+}
+.nt-stats strong {
+  display: block;
+  margin-top: 5px;
+  white-space: nowrap;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.nt-actions {
+  flex-wrap: wrap;
+  gap: 14px;
+}
+.nt-page p,
+.nt-dialog p,
+.nt-page small {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.nt-between p,
+.nt-summary-copy p {
+  margin-top: 4px;
+}
+.nt-page strong,
+.nt-page label {
+  font-weight: 550;
+}
+.nt-page label p {
+  font-weight: 400;
+}
+.nt-tag {
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--muted);
+  font-size: 12px;
+}
+.nt-ok {
+  background: var(--soft);
+  color: var(--green);
+}
+.nt-tabs {
+  padding: 4px;
+  background: var(--bg);
+  border-radius: 10px;
+  gap: 4px;
+}
+.nt-tabs button {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  border-radius: 7px;
+  height: 34px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.nt-tabs button[aria-pressed='true'] {
+  background: var(--card);
+  color: var(--green);
+  font-weight: 600;
+  box-shadow: 0 1px 4px #15352b14;
+}
+.nt-stack {
+  gap: 17px;
+  font-size: 13px;
+}
+.nt-field {
+  gap: 8px;
+}
+.nt-field .input {
+  width: 100%;
+  font-size: 13px;
+  font-weight: 400;
+}
+.nt-field textarea.input {
+  height: auto;
+  min-height: 100px;
+  line-height: 1.65;
+  padding: 10px 12px;
+  resize: vertical;
+}
+.nt-select {
+  position: relative;
+  min-width: 0;
+}
+.nt-select select.input {
+  appearance: none;
+  padding-right: 32px;
+  text-overflow: ellipsis;
+}
+.nt-select svg {
+  position: absolute;
+  right: 11px;
+  top: 50%;
+  transform: translateY(-50%);
+  pointer-events: none;
+  color: var(--muted);
+}
+.nt-interval {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+.nt-interval .input {
+  width: 78px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+.nt-stack input[role='switch'] {
+  appearance: none;
+  width: 36px;
+  height: 21px;
+  padding: 3px;
+  background: #cad4cf;
+  border-radius: 22px;
+  margin: 0;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.nt-stack input[role='switch']::before {
+  display: block;
+  content: '';
+  width: 15px;
+  height: 15px;
+  background: #fff;
+  border-radius: 50%;
+  box-shadow: 0 1px 3px #22352f26;
+}
+.nt-stack input[role='switch']:checked {
+  background: var(--green);
+}
+.nt-stack input[role='switch']:checked::before {
+  transform: translateX(15px);
+}
+.nt-stack input:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.nt-note {
+  background: #fff8eb;
+  color: #815b26;
+  line-height: 1.65;
+  font-size: 12px;
+  border-radius: 9px;
+  padding: 10px 12px;
+}
+.nt-scan {
+  background: var(--bg);
+  gap: 9px;
+  padding: 10px 14px 14px;
+  border-radius: 11px;
+}
+.nt-code {
+  justify-items: center;
+  gap: 12px;
+}
+.nt-code svg {
+  background: white;
+  max-height: 290px;
+  width: min(100%, 290px);
+}
+.nt-dialog {
+  width: min(410px, calc(100% - 32px));
+  padding: 24px;
+  border-radius: 16px;
+  border: 1px solid var(--line);
+  color: var(--ink);
+  box-shadow: 0 18px 70px #182f2d33;
+}
+.nt-dialog::backdrop {
+  background: #192b2866;
+}
+.nt-dialog p {
+  font-size: 14px;
+  margin: 14px 0 23px;
+}
+.nt-dialog .nt-actions {
+  justify-content: flex-end;
+}
+@media (max-width: 1100px) {
+  .nt-stats {
+    order: 1;
+    width: 100%;
+    margin: 0;
+  }
+}
+@media (max-width: 920px) {
+  .nt-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 560px) {
+  .nt-summary,
+  .nt-card,
+  .nt-empty {
+    padding: 16px;
+    gap: 14px;
+  }
+  .nt-summary-copy {
+    flex-basis: calc(100% - 65px);
+  }
+  .nt-summary .nt-actions {
+    order: 2;
+    width: 100%;
+    justify-content: space-between;
+  }
+  .nt-stats {
+    grid-template-columns: minmax(0, 0.85fr) repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .nt-stats strong {
+    white-space: normal;
+    font-size: 12px;
+  }
+  .nt-page .btn {
+    padding: 0 11px;
+  }
+}

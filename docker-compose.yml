@@ -1,7 +1,7 @@
 # The three Python services share a single image built by wechat-memory-sync.
 # The browser-facing Rust workspace is built separately.
 x-agent-image: &agent-image
-  image: ${WECHAT_AGENT_IMAGE:-linux-wechat-agent:0.6.0}
+  image: ${WECHAT_AGENT_IMAGE:-linux-wechat-agent:0.7.0}
   pull_policy: never
 
 services:
@@ -131,7 +131,7 @@ services:
       - "8078"
 
   wechat-workspace:
-    image: ${WECHAT_WORKSPACE_IMAGE:-linux-wechat-workspace:0.6.0}
+    image: ${WECHAT_WORKSPACE_IMAGE:-linux-wechat-workspace:0.7.0}
     pull_policy: ${WECHAT_WORKSPACE_PULL_POLICY:-build}
     build:
       context: .

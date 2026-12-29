@@ -10,7 +10,14 @@ import {
   Activity,
   ScrollText,
   Settings2,
-  ExternalLink,
+  UserRound,
+  SlidersHorizontal,
+  Brain,
+  Images,
+  Database,
+  BookOpen,
+  Bell,
+  Puzzle,
   ArrowUpRight,
   ChevronRight,
   Search,
@@ -36,7 +43,16 @@ import { History as Registry } from './History'
 import { Automation } from './Automation'
 import { Tools } from './Tools'
 import { Inbox } from './Inbox'
+import { Talk } from './Talk'
+import { lazy, Suspense } from 'react'
 import './app.css'
+const Persona = lazy(() => import('./Persona').then((m) => ({ default: m.Persona })))
+const Notifications = lazy(() => import('./Notifications').then((m) => ({ default: m.Notifications })))
+const ReplyLab = lazy(() => import('./ReplyLab').then((m) => ({ default: m.ReplyLab })))
+const DataVault = lazy(() => import('./DataVault').then((m) => ({ default: m.DataVault })))
+const MemoryHub = lazy(() => import('./MemoryHub').then((m) => ({ default: m.MemoryHub })))
+const SkillStudio = lazy(() => import('./SkillStudio').then((m) => ({ default: m.SkillStudio })))
+
 import './inbox.css'
 
 const items = [
@@ -44,12 +60,32 @@ const items = [
   { id: 'inbox', name: '消息中心', icon: MessagesSquare, area: '工作空间' },
   { id: 'history', name: '消息归档', icon: History, area: '工作空间' },
   { id: 'automation', name: '自动接话', icon: Workflow, area: '智能助手' },
+  { id: 'talk', name: '全局接话策略', icon: SlidersHorizontal, area: '智能助手' },
+  { id: 'persona', name: '人格设置', icon: UserRound, area: '智能助手' },
+  { id: 'test', name: '回复调试', icon: BookOpen, area: '智能助手' },
   { id: 'models', name: '模型管理', icon: BrainCircuit, area: '智能助手' },
-  { id: 'tools', name: '扩展中心', icon: Boxes, area: '智能助手' },
+  { id: 'memory', name: '群记忆', icon: Brain, area: '数据与扩展' },
+  { id: 'database', name: '记忆数据库', icon: Database, area: '数据与扩展' },
+  { id: 'photos', name: '照片库', icon: Images, area: '数据与扩展' },
+  { id: 'tools', name: '扩展中心', icon: Boxes, area: '数据与扩展' },
+  { id: 'skills', name: '技能管理', icon: Puzzle, area: '数据与扩展' },
+  { id: 'notifications', name: '通知设置', icon: Bell, area: '系统管理' },
   { id: 'services', name: '服务状态', icon: Activity, area: '系统管理' },
   { id: 'logs', name: '运行日志', icon: ScrollText, area: '系统管理' },
   { id: 'settings', name: '系统设置', icon: Settings2, area: '系统管理' },
 ]
+const groups = [
+  ['automation', 'talk', 'persona', 'test'],
+  ['memory', 'database', 'photos'],
+  ['tools', 'skills'],
+  ['settings', 'notifications'],
+]
+const parents: Record<string, string> = {
+  test: 'automation',
+  database: 'memory',
+  skills: 'tools',
+  notifications: 'settings',
+}
 const route = () => items.find((i) => i.id === location.hash.slice(1)) ?? items[0]
 const nav = (id: string) => {
   location.hash = id
@@ -126,7 +162,9 @@ function Home({ live, data, onOpen, err }: HomeProps) {
     ['AI 模型', profile?.configured ? profile.model : '未配置', profile?.configured, 'models', Sparkles],
     [
       '自动接话',
-      ({ draft: '仅草稿', off: '已关闭', auto: '自动发送' } as any)[rule?.mode] || '待读取',
+      data?.active_rules > 1
+        ? data.active_rules + ' 个群监听中'
+        : ({ draft: '仅草稿', off: '已关闭', auto: '自动发送' } as any)[rule?.mode] || '待读取',
       rule?.mode === 'auto',
       'automation',
       Workflow,
@@ -205,9 +243,9 @@ function Home({ live, data, onOpen, err }: HomeProps) {
               </button>
             </div>
           </div>
-          {live?.sessions?.slice(0, 6).map((s, i) => (
-            <SessionRow key={s.name + i} row={s} hide={hide} onClick={() => onOpen(s)} />
-          ))}
+          {live?.sessions
+            ?.slice(0, 6)
+            .map((s, i) => <SessionRow key={s.name + i} row={s} hide={hide} onClick={() => onOpen(s)} />)}
           {!live?.sessions.length && (
             <div className="empty">
               <MessagesSquare />
@@ -401,15 +439,15 @@ function App() {
           </div>
         </a>
         <nav>
-          {['工作空间', '智能助手', '系统管理'].map((group) => (
+          {['工作空间', '智能助手', '数据与扩展', '系统管理'].map((group) => (
             <div key={group} className="navgroup">
               <div className="nav-label">{group}</div>
               {items
-                .filter((i) => i.area === group)
+                .filter((i) => i.area === group && !parents[i.id])
                 .map((i) => (
                   <a
                     key={i.id}
-                    className={'navlink' + (id === i.id ? ' active' : '')}
+                    className={'navlink' + ((parents[id] || id) === i.id ? ' active' : '')}
                     aria-current={id === i.id ? 'page' : undefined}
                     href={'#' + i.id}
                     onClick={() => setDrawer(false)}
@@ -424,17 +462,13 @@ function App() {
           ))}
         </nav>
         <div className="sidebar-foot">
-          <a className="classic" href="/classic" title="经典控制台">
-            <ExternalLink size={16} />
-            <span>经典控制台</span>
-          </a>
           <div className="instance">
             <span className="instance-icon">
               <Monitor size={18} />
             </span>
             <div>
               <strong>本地服务</strong>
-              <small>Rust · v{data?.version || '0.6.0'}</small>
+              <small>Rust · v{data?.version || '0.7.0'}</small>
             </div>
             <i className={live ? 'dot' : 'dot quiet'} />
           </div>
@@ -500,6 +534,17 @@ function App() {
               </a>
             </div>
           )}
+          {groups
+            .filter((g) => g.includes(id))
+            .map((g) => (
+              <nav aria-label="相关功能" className="workspace-tabs" key={g[0]}>
+                {g.map((r) => (
+                  <a key={r} href={'#' + r} aria-current={id === r ? 'page' : undefined}>
+                    {items.find((i) => i.id === r)?.name}
+                  </a>
+                ))}
+              </nav>
+            ))}
           {err && (
             <div className="errorbar">
               <AlertCircle size={16} />
@@ -518,6 +563,15 @@ function App() {
             <Automation live={live} overview={data} onChange={refresh} notify={notify} />
           )}
           {id === 'tools' && <Tools />}
+          {id === 'talk' && <Talk notify={notify} />}
+          <Suspense fallback={<div className="panel talk-loading">正在加载…</div>}>
+            {id === 'persona' && <Persona notify={notify} />}
+            {id === 'notifications' && <Notifications notify={notify} />}
+            {id === 'test' && <ReplyLab notify={notify} />}
+            {id === 'memory' && <MemoryHub notify={notify} />}
+            {(id === 'photos' || id === 'database') && <DataVault key={id} page={id} notify={notify} />}
+            {id === 'skills' && <SkillStudio notify={notify} />}
+          </Suspense>
         </main>
       </div>
       {modal && (
@@ -542,9 +596,7 @@ function App() {
             </div>
             {live?.sessions
               .filter((s) => s.name.includes(q.trim()))
-              .map((s, i) => (
-                <SessionRow key={i} row={s} hide onClick={() => open(s)} />
-              ))}
+              .map((s, i) => <SessionRow key={i} row={s} hide onClick={() => open(s)} />)}
             {items
               .filter((i) => i.name.includes(q.trim()))
               .map((i) => (

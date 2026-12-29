@@ -1,0 +1,1262 @@
+.panel-DataVault {
+  --dv-green: #07a35a;
+  --dv-green-deep: #05804a;
+  --dv-green-soft: #e8f6ee;
+  --dv-green-line: #bfe3cd;
+  --dv-warm: #faf6ee;
+  --dv-card: #fffdf9;
+  --dv-line: #ebe4d6;
+  --dv-ink: #1f2a24;
+  --dv-muted: #7d847b;
+  --dv-amber: #b97c0c;
+  --dv-amber-soft: #fdf3dc;
+  --dv-red: #cf4339;
+  --dv-red-soft: #fdecea;
+  --dv-radius: 14px;
+  --dv-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  color: var(--dv-ink);
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+.panel-DataVault *,
+.panel-DataVault *::before,
+.panel-DataVault *::after {
+  box-sizing: border-box;
+}
+
+/* ---------- base ---------- */
+
+.panel-DataVault .panel {
+  min-width: 0;
+  padding: 12px;
+  background: var(--dv-card);
+  border: 1px solid var(--dv-line);
+  border-radius: var(--dv-radius);
+  box-shadow: 0 1px 2px rgba(60, 48, 20, 0.04), 0 8px 20px -16px rgba(60, 48, 20, 0.25);
+}
+
+.panel-DataVault .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 12px;
+  border: 1px solid var(--dv-line);
+  border-radius: 10px;
+  background: #fff;
+  color: var(--dv-ink);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, color 0.15s, box-shadow 0.15s;
+}
+
+.panel-DataVault .btn:hover:not(:disabled) {
+  border-color: var(--dv-green-line);
+  background: var(--dv-green-soft);
+  color: var(--dv-green-deep);
+}
+
+.panel-DataVault .btn:focus-visible {
+  outline: 2px solid var(--dv-green);
+  outline-offset: 2px;
+}
+
+.panel-DataVault .btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.panel-DataVault .btn.primary {
+  border-color: var(--dv-green);
+  background: var(--dv-green);
+  color: #fff;
+  box-shadow: 0 4px 12px -6px rgba(7, 163, 90, 0.6);
+}
+
+.panel-DataVault .btn.primary:hover:not(:disabled) {
+  border-color: var(--dv-green-deep);
+  background: var(--dv-green-deep);
+  color: #fff;
+}
+
+.panel-DataVault .btn.danger {
+  border-color: #f0c5c1;
+  background: #fff;
+  color: var(--dv-red);
+}
+
+.panel-DataVault .btn.danger:hover:not(:disabled) {
+  border-color: var(--dv-red);
+  background: var(--dv-red);
+  color: #fff;
+}
+
+.panel-DataVault .btn.ghost {
+  height: 28px;
+  padding: 0 8px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--dv-muted);
+  font-size: 12px;
+}
+
+.panel-DataVault .btn.ghost:hover:not(:disabled) {
+  background: var(--dv-green-soft);
+  color: var(--dv-green-deep);
+}
+
+.panel-DataVault .dv-icon-btn {
+  width: 34px;
+  padding: 0;
+  flex: none;
+}
+
+.panel-DataVault .dv-full {
+  width: 100%;
+}
+
+.panel-DataVault select,
+.panel-DataVault input[type='search'],
+.panel-DataVault textarea {
+  border: 1px solid var(--dv-line);
+  border-radius: 10px;
+  background: #fff;
+  color: inherit;
+  font: inherit;
+  outline: none;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.panel-DataVault select {
+  height: 34px;
+  min-width: 0;
+  padding: 0 10px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.panel-DataVault select:focus,
+.panel-DataVault input[type='search']:focus,
+.panel-DataVault textarea:focus {
+  border-color: var(--dv-green);
+  box-shadow: 0 0 0 3px rgba(7, 163, 90, 0.14);
+}
+
+.panel-DataVault textarea {
+  width: 100%;
+  min-height: 110px;
+  margin: 0;
+  padding: 8px 10px;
+  resize: vertical;
+  font-family: var(--dv-mono);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.panel-DataVault .dv-spin {
+  animation: dv-spin 0.9s linear infinite;
+}
+
+.panel-DataVault .dv-muted {
+  color: var(--dv-muted);
+}
+
+@keyframes dv-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ---------- toolbar ---------- */
+
+.panel-DataVault .dv-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+  background: linear-gradient(135deg, #eef8f2 0%, var(--dv-card) 65%);
+}
+
+.panel-DataVault .dv-field {
+  display: flex;
+  flex: 1 1 200px;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.panel-DataVault .dv-field > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--dv-muted);
+  font-size: 12px;
+}
+
+.panel-DataVault .dv-scope {
+  display: flex;
+  flex: 1 1 120px;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  min-width: 0;
+}
+
+.panel-DataVault .dv-scope small {
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--dv-muted);
+  font-size: 12px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.panel-DataVault .dv-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--dv-green-soft);
+  color: var(--dv-green-deep);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* ---------- sections ---------- */
+
+.panel-DataVault .dv-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.panel-DataVault .dv-stack > * {
+  margin: 0;
+}
+
+.panel-DataVault .dv-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+}
+
+.panel-DataVault .dv-head h3 {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.panel-DataVault .dv-head h3 svg {
+  color: var(--dv-green);
+}
+
+.panel-DataVault .dv-head h3 small {
+  color: var(--dv-muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.panel-DataVault .dv-head-actions {
+  display: flex;
+  gap: 2px;
+}
+
+.panel-DataVault .dv-hint {
+  margin: 0;
+  color: var(--dv-muted);
+  font-size: 12px;
+}
+
+.panel-DataVault .dv-foot {
+  color: var(--dv-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.panel-DataVault .dv-empty {
+  display: flex;
+  grid-column: 1 / -1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 26px 12px;
+  color: var(--dv-muted);
+  font-size: 13px;
+  text-align: center;
+}
+
+.panel-DataVault .dv-empty svg {
+  color: var(--dv-green-line);
+}
+
+/* ---------- stats ---------- */
+
+.panel-DataVault .dv-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.panel-DataVault .dv-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px;
+}
+
+.panel-DataVault .dv-stat svg {
+  margin-bottom: 2px;
+  color: var(--dv-green);
+}
+
+.panel-DataVault .dv-stat span {
+  overflow: hidden;
+  color: var(--dv-muted);
+  font-size: 11px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.panel-DataVault .dv-stat b {
+  overflow: hidden;
+  font-size: 16px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.panel-DataVault .dv-stat b small {
+  color: var(--dv-muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+/* ---------- database cards ---------- */
+
+.panel-DataVault .dv-db-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 8px;
+}
+
+.panel-DataVault .dv-db-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--dv-line);
+  border-left: 3px solid var(--dv-green);
+  border-radius: 12px;
+  background: var(--dv-warm);
+}
+
+.panel-DataVault .dv-db-card.ai {
+  border-left-color: var(--dv-amber);
+}
+
+.panel-DataVault .dv-db-card strong {
+  font-size: 13px;
+}
+
+.panel-DataVault .dv-db-card b {
+  color: var(--dv-green-deep);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.panel-DataVault .dv-db-card.ai b {
+  color: var(--dv-amber);
+}
+
+.panel-DataVault .dv-path {
+  grid-column: 1 / -1;
+  overflow: hidden;
+  color: var(--dv-muted);
+  font-family: var(--dv-mono);
+  font-size: 11px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.panel-DataVault .dv-db-card small {
+  grid-column: 1 / -1;
+  color: var(--dv-muted);
+  font-size: 11.5px;
+}
+
+/* ---------- modules ---------- */
+
+.panel-DataVault .dv-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.panel-DataVault .dv-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.panel-DataVault .dv-group-head > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--dv-green-deep);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.panel-DataVault .dv-group.ai .dv-group-head > span {
+  color: var(--dv-amber);
+}
+
+.panel-DataVault .dv-group-head em {
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--dv-warm);
+  color: var(--dv-muted);
+  font-size: 11px;
+  font-style: normal;
+  font-weight: 500;
+}
+
+.panel-DataVault .dv-modules {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 340px;
+  overflow: auto;
+}
+
+.panel-DataVault .dv-module {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--dv-line);
+  border-radius: 10px;
+  background: #fff;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.panel-DataVault .dv-module:hover {
+  border-color: var(--dv-green-line);
+}
+
+.panel-DataVault .dv-module.on {
+  border-color: var(--dv-green-line);
+  background: var(--dv-green-soft);
+}
+
+.panel-DataVault .dv-module input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--dv-green);
+}
+
+.panel-DataVault .dv-module-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.panel-DataVault .dv-module-main strong,
+.panel-DataVault .dv-module-main small {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.panel-DataVault .dv-module-main strong {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.panel-DataVault .dv-module-main small {
+  color: var(--dv-muted);
+  font-family: var(--dv-mono);
+  font-size: 11px;
+}
+
+.panel-DataVault .dv-module-num {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  font-variant-numeric: tabular-nums;
+}
+
+.panel-DataVault .dv-module-num em {
+  font-size: 12px;
+  font-style: normal;
+}
+
+.panel-DataVault .dv-module-num b {
+  color: var(--dv-muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+/* ---------- import / export ---------- */
+
+.panel-DataVault .dv-io {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 12px;
+}
+
+.panel-DataVault .dv-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.panel-DataVault .dv-actions .btn:not(.ghost) {
+  flex: 1 1 auto;
+}
+
+.panel-DataVault .dv-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--dv-amber-soft);
+  color: #8a5d07;
+  font-size: 12px;
+}
+
+.panel-DataVault .dv-note svg {
+  flex: none;
+  margin-top: 1px;
+}
+
+.panel-DataVault .dv-state {
+  margin: 0;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--dv-green-soft);
+  color: var(--dv-green-deep);
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.panel-DataVault .dv-file {
+  position: relative;
+  overflow: hidden;
+}
+
+.panel-DataVault .dv-file input {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.panel-DataVault .dv-file:focus-within {
+  outline: 2px solid var(--dv-green);
+  outline-offset: 2px;
+}
+
+.panel-DataVault .dv-output {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.panel-DataVault .dv-output-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.panel-DataVault .dv-output-bar > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--dv-muted);
+  font-family: var(--dv-mono);
+  font-size: 11px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.panel-DataVault .dv-output-bar > div {
+  display: flex;
+  flex: none;
+}
+
+.panel-DataVault .dv-output textarea {
+  background: var(--dv-warm);
+}
+
+/* ---------- photos: filters & search ---------- */
+
+.panel-DataVault .dv-filters {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.panel-DataVault .dv-filters::-webkit-scrollbar {
+  display: none;
+}
+
+.panel-DataVault .dv-pill {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 11px;
+  border: 1px solid var(--dv-line);
+  border-radius: 999px;
+  background: #fff;
+  color: var(--dv-ink);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+
+.panel-DataVault .dv-pill:hover {
+  border-color: var(--dv-green-line);
+}
+
+.panel-DataVault .dv-pill:focus-visible {
+  outline: 2px solid var(--dv-green);
+  outline-offset: 2px;
+}
+
+.panel-DataVault .dv-pill b {
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--dv-warm);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.panel-DataVault .dv-pill.failed b {
+  color: var(--dv-red);
+}
+
+.panel-DataVault .dv-pill.pending b {
+  color: var(--dv-amber);
+}
+
+.panel-DataVault .dv-pill.on {
+  border-color: var(--dv-green);
+  background: var(--dv-green);
+  color: #fff;
+}
+
+.panel-DataVault .dv-pill.on b {
+  background: rgba(255, 255, 255, 0.24);
+  color: #fff;
+}
+
+.panel-DataVault .dv-search {
+  position: relative;
+  display: flex;
+  flex: 1 1 220px;
+  align-items: center;
+  min-width: 0;
+}
+
+.panel-DataVault .dv-search > svg {
+  position: absolute;
+  left: 10px;
+  color: var(--dv-muted);
+  pointer-events: none;
+}
+
+.panel-DataVault .dv-search input {
+  width: 100%;
+  height: 34px;
+  padding: 0 32px;
+  font-size: 13px;
+}
+
+.panel-DataVault .dv-search input::-webkit-search-cancel-button {
+  display: none;
+}
+
+.panel-DataVault .dv-search button {
+  position: absolute;
+  right: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dv-muted);
+  cursor: pointer;
+}
+
+.panel-DataVault .dv-search button:hover {
+  background: var(--dv-warm);
+  color: var(--dv-ink);
+}
+
+/* ---------- photos: auto ---------- */
+
+.panel-DataVault .dv-auto {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 10px;
+}
+
+.panel-DataVault .dv-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+}
+
+.panel-DataVault .dv-switch input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+}
+
+.panel-DataVault .dv-switch-track {
+  position: relative;
+  flex: none;
+  width: 40px;
+  height: 22px;
+  border-radius: 999px;
+  background: #d9d2c4;
+  transition: background 0.2s;
+}
+
+.panel-DataVault .dv-switch-track::after {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
+  content: '';
+  transition: transform 0.2s;
+}
+
+.panel-DataVault .dv-switch input:checked + .dv-switch-track {
+  background: var(--dv-green);
+}
+
+.panel-DataVault .dv-switch input:checked + .dv-switch-track::after {
+  transform: translateX(18px);
+}
+
+.panel-DataVault .dv-switch input:focus-visible + .dv-switch-track {
+  outline: 2px solid var(--dv-green);
+  outline-offset: 2px;
+}
+
+.panel-DataVault .dv-switch input:disabled + .dv-switch-track {
+  opacity: 0.55;
+}
+
+.panel-DataVault .dv-switch-text strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 13px;
+}
+
+.panel-DataVault .dv-switch-text strong svg {
+  color: var(--dv-green);
+}
+
+.panel-DataVault .dv-switch-text small {
+  display: block;
+  color: var(--dv-muted);
+  font-size: 11px;
+}
+
+.panel-DataVault .dv-auto-state {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
+  min-width: 0;
+  margin: 0;
+  color: var(--dv-muted);
+  font-size: 12px;
+}
+
+.panel-DataVault .dv-auto-state .dv-action {
+  flex-basis: 100%;
+  color: var(--dv-green-deep);
+}
+
+.panel-DataVault .dv-retry {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.panel-DataVault .dv-retry .btn {
+  flex: 1 1 auto;
+}
+
+/* ---------- photos: gallery ---------- */
+
+.panel-DataVault .dv-photo-layout {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 12px;
+}
+
+.panel-DataVault .dv-gallery {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.panel-DataVault .dv-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--dv-line);
+  border-radius: 12px;
+  background: #fff;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: transform 0.15s, box-shadow 0.15s, border-color 0.15s;
+}
+
+.panel-DataVault .dv-card:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 10px 20px -14px rgba(30, 60, 40, 0.45);
+}
+
+.panel-DataVault .dv-card:focus-visible {
+  outline: 2px solid var(--dv-green);
+  outline-offset: 2px;
+}
+
+.panel-DataVault .dv-card.active {
+  border-color: var(--dv-green);
+  box-shadow: 0 0 0 2px rgba(7, 163, 90, 0.22);
+}
+
+.panel-DataVault .dv-thumb {
+  position: relative;
+  display: block;
+  aspect-ratio: 4 / 3;
+  background: var(--dv-warm);
+}
+
+.panel-DataVault .dv-thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.panel-DataVault .dv-noimg {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: 100%;
+  height: 100%;
+  min-height: 80px;
+  color: var(--dv-muted);
+  font-size: 11px;
+}
+
+.panel-DataVault .dv-badge {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.92);
+  backdrop-filter: blur(4px);
+  font-size: 10.5px;
+  font-style: normal;
+  font-weight: 600;
+}
+
+.panel-DataVault .dv-badge.success {
+  color: var(--dv-green-deep);
+}
+
+.panel-DataVault .dv-badge.failed {
+  color: var(--dv-red);
+}
+
+.panel-DataVault .dv-badge.pending {
+  color: var(--dv-amber);
+}
+
+.panel-DataVault .dv-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  padding: 8px 9px 10px;
+}
+
+.panel-DataVault .dv-card-body strong,
+.panel-DataVault .dv-card-body small {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.panel-DataVault .dv-card-body strong {
+  font-size: 12.5px;
+}
+
+.panel-DataVault .dv-card-body small {
+  color: var(--dv-muted);
+  font-size: 10.5px;
+}
+
+.panel-DataVault .dv-card-sum {
+  display: -webkit-box;
+  overflow: hidden;
+  color: #4a544d;
+  font-size: 11.5px;
+  line-height: 1.45;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.panel-DataVault .dv-card.failed .dv-card-sum {
+  color: var(--dv-red);
+}
+
+.panel-DataVault .dv-card.pending .dv-card-sum {
+  color: var(--dv-muted);
+}
+
+.panel-DataVault .dv-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.panel-DataVault .dv-tags span {
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--dv-green-soft);
+  color: var(--dv-green-deep);
+  font-size: 10.5px;
+}
+
+.panel-DataVault .dv-tags.strong span {
+  padding: 3px 8px;
+  font-size: 12px;
+}
+
+.panel-DataVault .dv-tags span.none {
+  background: var(--dv-warm);
+  color: var(--dv-muted);
+}
+
+/* ---------- photos: detail ---------- */
+
+.panel-DataVault .dv-detail {
+  gap: 8px;
+  scroll-margin-top: 12px;
+}
+
+.panel-DataVault .dv-detail-img {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 140px;
+  overflow: hidden;
+  border-radius: 12px;
+  background: var(--dv-warm);
+}
+
+.panel-DataVault .dv-detail-img a {
+  display: block;
+  cursor: zoom-in;
+}
+
+.panel-DataVault .dv-detail-img img {
+  display: block;
+  max-width: 100%;
+  max-height: 300px;
+  object-fit: contain;
+}
+
+.panel-DataVault .dv-detail-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.panel-DataVault .dv-detail-meta strong {
+  font-size: 14px;
+}
+
+.panel-DataVault .dv-detail-meta small {
+  flex-basis: 100%;
+  color: var(--dv-muted);
+  font-family: var(--dv-mono);
+  font-size: 11px;
+  word-break: break-all;
+}
+
+.panel-DataVault .dv-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.panel-DataVault .dv-status.success {
+  background: var(--dv-green-soft);
+  color: var(--dv-green-deep);
+}
+
+.panel-DataVault .dv-status.failed {
+  background: var(--dv-red-soft);
+  color: var(--dv-red);
+}
+
+.panel-DataVault .dv-status.pending {
+  background: var(--dv-amber-soft);
+  color: var(--dv-amber);
+}
+
+.panel-DataVault .dv-detail h4 {
+  margin: 4px 0 0;
+  color: var(--dv-muted);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.panel-DataVault .dv-text {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--dv-warm);
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.panel-DataVault .dv-text.bad {
+  background: var(--dv-red-soft);
+  color: var(--dv-red);
+}
+
+.panel-DataVault .dv-json summary {
+  color: var(--dv-muted);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.panel-DataVault .dv-json pre {
+  max-height: 220px;
+  margin: 6px 0 0;
+  padding: 10px;
+  overflow: auto;
+  border-radius: 10px;
+  background: #1f2a24;
+  color: #d4f0de;
+  font-family: var(--dv-mono);
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+/* ---------- photos: backup ---------- */
+
+.panel-DataVault .dv-backup > summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  font-weight: 600;
+  list-style: none;
+  cursor: pointer;
+}
+
+.panel-DataVault .dv-backup > summary::-webkit-details-marker {
+  display: none;
+}
+
+.panel-DataVault .dv-backup > summary svg {
+  color: var(--dv-green);
+}
+
+.panel-DataVault .dv-backup > summary small {
+  color: var(--dv-muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.panel-DataVault .dv-backup > summary::after {
+  margin-left: auto;
+  color: var(--dv-green-deep);
+  font-size: 12px;
+  font-weight: 500;
+  content: '展开';
+}
+
+.panel-DataVault .dv-backup[open] > summary::after {
+  content: '收起';
+}
+
+.panel-DataVault .dv-sub {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px dashed var(--dv-line);
+  border-radius: 12px;
+  background: var(--dv-warm);
+}
+
+.panel-DataVault .dv-sub h4 {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 13px;
+}
+
+.panel-DataVault .dv-sub h4 svg {
+  color: var(--dv-green);
+}
+
+.panel-DataVault .dv-sub textarea,
+.panel-DataVault .dv-sub .dv-output textarea {
+  background: #fff;
+}
+
+/* ---------- responsive ---------- */
+
+@media (max-width: 380px) {
+  .panel-DataVault .panel {
+    padding: 10px;
+  }
+
+  .panel-DataVault .dv-stat b {
+    font-size: 14px;
+  }
+
+  .panel-DataVault .dv-head-actions .btn.ghost {
+    padding: 0 6px;
+  }
+}
+
+@media (min-width: 560px) {
+  .panel-DataVault .dv-gallery {
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    gap: 10px;
+  }
+
+  .panel-DataVault .dv-db-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 760px) {
+  .panel-DataVault .dv-photo-top {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .panel-DataVault .dv-search {
+    flex: 0 1 300px;
+  }
+
+  .panel-DataVault .dv-auto {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 16px;
+  }
+
+  .panel-DataVault .dv-retry .btn {
+    flex: none;
+  }
+}
+
+@media (min-width: 860px) {
+  .panel-DataVault .dv-io {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+  }
+}
+
+@media (min-width: 960px) {
+  .panel-DataVault .dv-photo-layout {
+    grid-template-columns: minmax(0, 1fr) 340px;
+    align-items: start;
+  }
+
+  .panel-DataVault .dv-detail {
+    position: sticky;
+    top: 12px;
+    max-height: calc(100vh - 24px);
+    overflow: auto;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .panel-DataVault *,
+  .panel-DataVault *::before,
+  .panel-DataVault *::after {
+    transition: none !important;
+    animation-duration: 0.01ms !important;
+  }
+}

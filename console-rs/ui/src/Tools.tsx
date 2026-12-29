@@ -57,21 +57,12 @@ const permissions = new Map([
 ])
 const editors = [
   { id: 'persona', name: '人格设置', icon: UserRound, text: '调整身份、语气和表达边界' },
-  { id: 'talk', name: '接话策略', icon: MessageCircleMore, text: '调整经典接话评分与延迟' },
+  { id: 'talk', name: '接话策略', icon: MessageCircleMore, text: '调整默认评分、延时和成员排除' },
   { id: 'test', name: '话术测试', icon: BookOpen, text: '试运行模型，查看回答效果' },
   { id: 'memory', name: '群记忆', icon: Brain, text: '查看人物、事实与关系图谱' },
   { id: 'database', name: '记忆数据库', icon: Database, text: '按群导入、备份和管理数据' },
   { id: 'photos', name: '照片库', icon: Images, text: '查看图片解析和失败任务' },
 ]
-const classic = [
-  ['overview', '总览'],
-  ['chat', '聊天记录'],
-  ['services', '服务状态'],
-  ['models', '模型'],
-  ['logs', '系统日志'],
-  ['settings', '设置'],
-]
-
 function entry(skill: Skill): Metadata {
   return (
     (skill.source === 'builtin' && builtins.get(skill.skill_id)) || {
@@ -212,7 +203,7 @@ export function Tools() {
             >
               <RefreshCw size={15} />
             </button>
-            <a className="btn" href="/classic#skills">
+            <a className="btn" href="#skills">
               配置与导入
               <ArrowUpRight size={15} />
             </a>
@@ -316,16 +307,16 @@ export function Tools() {
           开关控制技能是否可用。自动触发条件、发送权限和模型参数在「配置与导入」中管理。
         </p>
       </section>
-      <section className="panel tools-panel" aria-label="经典管理工具">
+      <section className="panel tools-panel" aria-label="管理工具">
         <div className="tools-section">
           <div>
             <h3>管理工具</h3>
-            <span>在经典控制台中打开</span>
+            <span>接话、记忆与媒体</span>
           </div>
         </div>
         <div className="tools-links">
           {editors.map(({ id, name, text, icon: Icon }) => (
-            <a key={id} href={'/classic#' + id}>
+            <a key={id} href={'#' + id}>
               <Icon size={19} />
               <div>
                 <strong>{name}</strong>
@@ -336,14 +327,6 @@ export function Tools() {
             </a>
           ))}
         </div>
-        <nav className="tools-classic" aria-label="经典控制台其他页面">
-          {classic.map(([id, name]) => (
-            <a key={id} href={'/classic#' + id}>
-              {name}
-              <ArrowUpRight size={13} />
-            </a>
-          ))}
-        </nav>
       </section>
     </div>
   )

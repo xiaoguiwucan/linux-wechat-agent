@@ -4,7 +4,13 @@ export async function api<T = any>(url: string, body?: unknown): Promise<T> {
     headers: { 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
     cache: 'no-store',
-    signal: AbortSignal.timeout(url === '/v1/generate' ? 180000 : 35000),
+    signal: AbortSignal.timeout(
+      /(generate|simulate|test-|preview-reply|reply\/(draft|send)|rebuild|reports|extract-memory|skills\/(test|run)|photos\/retry)/.test(
+        url,
+      )
+        ? 180000
+        : 35000,
+    ),
   })
   const data = await res.json().catch(() => ({ ok: false, error: '服务暂时不可用，请稍后刷新' }))
   if (!res.ok || (data.ok === false && !url.startsWith('/api/suite-status')))

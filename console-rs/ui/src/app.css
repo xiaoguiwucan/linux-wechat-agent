@@ -113,7 +113,6 @@ small {
 .quick,
 .toast,
 .palette-nav,
-.classic,
 .instance,
 .errorbar {
   display: flex;
@@ -262,8 +261,7 @@ select:focus-visible {
   font-size: 14px;
   line-height: 18px;
 }
-.navlink:hover,
-.classic:hover {
+.navlink:hover {
   background: var(--bg);
 }
 .navlink.active {
@@ -288,13 +286,6 @@ select:focus-visible {
 }
 .sidebar-foot {
   margin-top: auto;
-}
-.classic {
-  padding: 12px 13px;
-  font-size: 13px;
-  color: var(--muted);
-  gap: 12px;
-  border-radius: 10px;
 }
 .instance {
   margin: 12px 2px 0;
@@ -790,10 +781,10 @@ kbd {
     --nav: 76px;
   }
   .compact
-    :is(.brand div, .nav-label, .navlink span, .navlink b, .instance div, .instance .dot, .classic span) {
+    :is(.brand div, .nav-label, .navlink span, .navlink b, .instance div, .instance .dot) {
     display: none;
   }
-  .compact :is(.brand, .instance, .classic, .navlink) {
+  .compact :is(.brand, .instance, .navlink) {
     justify-content: center;
   }
   .compact .navgroup {

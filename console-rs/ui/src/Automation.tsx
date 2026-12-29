@@ -11,15 +11,18 @@ import {
   FileText,
   LoaderCircle,
   OctagonPause,
+  Play,
   Power,
   RefreshCw,
   ShieldCheck,
   SlidersHorizontal,
+  Trash2,
   UsersRound,
   Zap,
 } from 'lucide-react'
 import { api, timeLabel } from './api'
 import type { Live, Notify } from './api'
+import { activity, GroupPolicy, overrideError, overrides, type Overrides } from './AutomationPolicy'
 import './automation.css'
 
 type Rule = {
@@ -27,6 +30,7 @@ type Rule = {
   mode: 'off' | 'draft' | 'auto'
   chat: string
   self_name?: string
+  policy?: Overrides
   trigger: string
   instruction: string
   cooldown: number
@@ -53,6 +57,11 @@ type Policy = {
   configured: boolean
   enabled?: boolean
   use_global?: boolean
+  semantic?: boolean
+  semantic_low?: number
+  semantic_high?: number
+  followup_seconds?: number
+  instruction?: string
 }
 type Decision = Pick<Policy, 'threshold' | 'mode_label'> & {
   chat: string
@@ -61,7 +70,12 @@ type Decision = Pick<Policy, 'threshold' | 'mode_label'> & {
   reason: string
   decision: string
   hits: { name: string; score: number }[]
+  source?: string
+  confidence?: number
+  followup?: boolean
 }
+type Monitor = { status?: string; checked?: string; last_decision?: Decision }
+type RuleList = { rules: Rule[]; monitors: Record<string, Monitor> }
 type Draft = { id: number; kind: string; chat: string; text: string; time: string }
 type Props = { live: Live | null; overview: any; onChange: () => void; notify: Notify }
 
@@ -86,6 +100,7 @@ const initial: Rule = {
   mode: 'off',
   chat: '',
   self_name: '',
+  policy: {},
   trigger: '小助手',
   instruction: '',
   cooldown: 120,
@@ -98,11 +113,17 @@ function selfNameError(name = '') {
   if (Array.from(name).length > 64) return '群昵称最多 64 个字。'
   if (/[@＠\p{Cc}\p{Zl}\p{Zp}]/u.test(name) || name.trim() !== name)
     return '群昵称不能包含 @、换行或首尾空格。'
-  if (name === '所有人' || name === '全体成员')
+  if (name === '所有人' || name === '全体成员' || name === '全体')
     return '请输入自己的群昵称，不能使用「所有人」或「全体成员」。'
   return ''
 }
-const same = (a: Rule, b: Rule) => (Object.keys(initial) as (keyof Rule)[]).every((k) => a[k] === b[k])
+const normalize = (input: Rule): Rule => ({ ...initial, ...input, policy: overrides(input.policy) })
+const same = (a: Rule, b: Rule) =>
+  (Object.keys(initial) as (keyof Rule)[]).every((k) =>
+    k === 'policy'
+      ? JSON.stringify(overrides(a.policy)) === JSON.stringify(overrides(b.policy))
+      : a[k] === b[k],
+  )
 const err = (e: unknown) => (e instanceof Error ? e.message : '请求失败，请重新核对状态')
 
 function checkGroup(live: Live | null) {
@@ -141,7 +162,7 @@ function usePolicy(chat: string, overview: unknown) {
 }
 
 function policyBlock(policy: Policy) {
-  if (policy.sender_enabled) return '请先在「接话策略」中关闭经典自动发送器。'
+  if (policy.sender_enabled) return '请先在「接话策略」中关闭其他自动发送器。'
   if (!policy.agent_enabled) return 'Agent 分析已关闭，请在「人格设置」中开启。'
   if (policy.paused !== false) return '接话已暂停，请先在「接话策略」中核对维修暂停状态。'
   if (!policy.allowed) return '此群不在允许范围内或缺少群标识，请在「接话策略」中核对目标群。'
@@ -151,17 +172,22 @@ const acceptsOrdinary = (policy: Policy) => policy.auto_reply_enabled && policy.
 
 function PolicyDetails({
   policy,
+  customized,
   chat,
   error,
   refresh,
 }: {
   policy?: Policy
+  customized: boolean
   chat: string
   error?: string
   refresh: () => void
 }) {
   return (
     <section className="au-policy" aria-label="目标群策略">
+      <div className="au-head">
+        <h3>当前生效策略</h3>
+      </div>
       {!chat ? (
         <p className="au-mode-hint">选择目标群后，查看这个群使用的人格、评分门槛和回复频率。</p>
       ) : error ? (
@@ -183,9 +209,12 @@ function PolicyDetails({
                 <Bot size={18} />
                 {policy.agent_name || '群聊助手'}
               </h3>
-              <small>{policy.configured && !policy.use_global ? '单群评分策略' : '沿用全局评分'}</small>
+              <small>
+                {customized || (policy.configured && !policy.use_global) ? '单群评分策略' : '沿用全局评分'}
+              </small>
             </div>
             <p>{policy.personality || '未填写人格提示词'}</p>
+            {policy.instruction && <p>本群补充 · {policy.instruction}</p>}
             <small>别名 · {policy.aliases?.join('、') || '未设置'}</small>
             <small>性格改写 · {policy.style_enabled ? '已开启' : '已关闭'}</small>
           </div>
@@ -203,6 +232,18 @@ function PolicyDetails({
             <div>
               <dt>轮询间隔</dt>
               <dd>{policy.poll_interval_seconds} 秒</dd>
+            </div>
+            <div>
+              <dt>语义判断</dt>
+              <dd>
+                {policy.semantic
+                  ? (policy.semantic_low ?? 20) + '–' + (policy.semantic_high ?? 64) + ' 分'
+                  : '关闭'}
+              </dd>
+            </div>
+            <div>
+              <dt>连续对话</dt>
+              <dd>{policy.followup_seconds ? policy.followup_seconds + ' 秒' : '关闭'}</dd>
             </div>
             <div>
               <dt>自动发送延时</dt>
@@ -241,16 +282,16 @@ function PolicyDetails({
         </>
       )}
       <div className="au-policy-links">
-        <a href="/classic#persona" target="_blank" rel="noopener">
+        <a href="#persona">
           人格设置
           <ArrowUpRight size={14} />
         </a>
-        <a href="/classic#talk" target="_blank" rel="noopener">
+        <a href="#talk">
           接话策略
           <ArrowUpRight size={14} />
         </a>
       </div>
-      <small>在经典控制台修改设置后，工作台会重新读取。请保持经典自动发送器关闭。</small>
+      <small>这里只显示已保存的策略。未保存的修改可在「接话模拟」中试用。</small>
     </section>
   )
 }
@@ -266,17 +307,42 @@ const reasons: Record<string, string> = {
   hourly_limit: '已达到每小时上限',
   streak_limit: '已达到连续回复上限',
 }
-function LastDecision({ decision, chat }: { decision?: Decision; chat: string }) {
-  const relevant = decision?.chat === chat && !!chat
+const sources: Record<string, string> = {
+  direct: '@ 本人',
+  ignore: '跳过处理',
+  mention: '明确点名',
+  self_mention: '@ 本人',
+  semantic: '语义判断',
+  model: '模型判断',
+  score: '规则评分',
+  scoring: '规则评分',
+  rules: '规则评分',
+  rule: '规则评分',
+  followup: '连续对话',
+  limit: '频率限制',
+  frequency: '频率限制',
+  safety: '安全检查',
+}
+function LastDecision({
+  decision,
+  chat,
+  simulation = false,
+}: {
+  decision?: Decision
+  chat: string
+  simulation?: boolean
+}) {
+  const relevant = !!decision && (simulation || (decision.chat === chat && !!chat))
   const reply = decision?.decision === 'reply'
+  const confidence = decision?.confidence
   return (
-    <section className="panel au-card au-decision">
+    <section className={simulation ? 'au-decision au-result' : 'panel au-card au-decision'}>
       <div className="au-head">
         <h3>
           <Activity size={17} />
-          上次判定
+          {simulation ? '模拟结果' : '上次判定'}
         </h3>
-        {relevant && <small>{timeLabel(decision.time)}</small>}
+        {relevant && !simulation && <small>{timeLabel(decision.time)}</small>}
       </div>
       {relevant ? (
         <>
@@ -288,6 +354,13 @@ function LastDecision({ decision, chat }: { decision?: Decision; chat: string })
             </span>
           </div>
           <p>{reasons[decision.reason] || decision.reason || (reply ? '满足接话条件' : '未满足接话条件')}</p>
+          <div className="au-tags">
+            {decision.source && <span>{sources[decision.source] || decision.source}</span>}
+            {typeof confidence === 'number' && (confidence > 0 || decision.source === 'semantic') && (
+              <span>置信度 {Math.round(confidence <= 1 ? confidence * 100 : confidence)}%</span>
+            )}
+            {decision.followup && decision.source !== 'followup' && <span>连续对话</span>}
+          </div>
           {!!decision.hits?.length && (
             <ul>
               {decision.hits.map(({ name, score }, i) => (
@@ -305,6 +378,92 @@ function LastDecision({ decision, chat }: { decision?: Decision; chat: string })
       ) : (
         <p>{chat ? '这个群暂无判定记录' : '选择目标群后查看判定结果'}</p>
       )}
+    </section>
+  )
+}
+
+function Simulator({ rule, blocked }: { rule: Rule; blocked: boolean }) {
+  const [sender, setSender] = useState('群成员')
+  const [text, setText] = useState('')
+  const [semantic, setSemantic] = useState(false)
+  const [recent, setRecent] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [result, setResult] = useState<{ key: string; decision?: Decision; error?: string }>()
+  const input = {
+    chat: rule.chat,
+    sender: sender.trim(),
+    text: text.trim(),
+    policy: overrides(rule.policy),
+    self_name: rule.self_name || '',
+    semantic,
+    ...(recent ? { use_recent: true } : {}),
+  }
+  const key = JSON.stringify(input)
+  const invalid =
+    !input.chat ||
+    !input.sender ||
+    !input.text ||
+    /[\r\n]/.test(input.text) ||
+    Array.from(input.text).length > 2000 ||
+    Array.from(input.sender).length > 128
+  async function run() {
+    if (invalid || busy || blocked) return
+    setBusy(true)
+    setResult(undefined)
+    try {
+      const data = await api<Decision>('/v1/simulate', input)
+      setResult({ key, decision: data })
+    } catch (e) {
+      setResult({ key, error: err(e) })
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <section className="panel au-card au-sim">
+      <div className="au-head">
+        <h3>
+          <Play size={16} />
+          接话模拟
+        </h3>
+        <small>不会发到微信</small>
+      </div>
+      <p>用正在编辑的群策略判断一条消息，模拟不会保存设置。</p>
+      <label>
+        模拟发言人
+        <input className="input" value={sender} onChange={(e) => setSender(e.target.value)} />
+      </label>
+      <label>
+        模拟消息
+        <textarea
+          className="input"
+          rows={3}
+          placeholder="例如，今天谁负责交接？"
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+        />
+      </label>
+      <label className="au-check">
+        <input type="checkbox" checked={recent} onChange={(e) => setRecent(e.target.checked)} />
+        带入本群最近对话，模拟连续追问
+      </label>
+      <label className="au-check">
+        <input type="checkbox" checked={semantic} onChange={(e) => setSemantic(e.target.checked)} />
+        允许本次调用模型做语义判断
+      </label>
+      {semantic && <small>本群开启语义判断后，模拟消息和选用的上下文可能交给当前模型。</small>}
+      {input.text && invalid && input.chat && <small>输入不超过 128 字的发言人和 2000 字的单行消息。</small>}
+      <button type="button" className="btn" disabled={busy || blocked || invalid} onClick={run}>
+        {busy ? '判定中…' : '模拟判定'}
+      </button>
+      {result?.key === key &&
+        (result.error ? (
+          <p className="au-warning" role="alert">
+            {result.error}
+          </p>
+        ) : (
+          <LastDecision decision={result.decision} chat={rule.chat} simulation />
+        ))}
     </section>
   )
 }
@@ -388,8 +547,23 @@ function Drafts({ chat, checked, notify }: { chat: string; checked: string; noti
 }
 
 export function Automation({ live, overview, onChange, notify }: Props) {
-  const known = modes.some((m) => m.id === overview?.rule?.mode)
-  const remote: Rule = known ? { ...initial, ...overview.rule } : initial
+  const [index, setIndex] = useState<RuleList>()
+  const [indexError, setIndexError] = useState('')
+  const [selected, setSelected] = useState('')
+  const sequence = useRef(0)
+  const removed = useRef('')
+  const rules = index?.rules ?? []
+  const first =
+    rules.find((r) => r.chat === overview?.rule?.chat) ||
+    rules[0] ||
+    (overview?.rule && (!removed.current || removed.current !== overview.rule.chat)
+      ? normalize(overview.rule)
+      : { ...initial, strategy: 'persona' as const })
+  const remote = selected
+    ? rules.find((r) => r.chat === selected) || { ...initial, chat: selected, strategy: 'persona' as const }
+    : first
+  const known = !!index && modes.some((m) => m.id === remote.mode)
+  const activeCount = rules.filter((r) => r.mode !== 'off').length
   const [saved, setSaved] = useState<Rule>(remote)
   const [edit, setEdit] = useState<Rule>(saved)
   // A blank input is invalid. Only this explicit switch or a persisted empty
@@ -397,21 +571,30 @@ export function Automation({ live, overview, onChange, notify }: Props) {
   const [withoutTrigger, setWithoutTrigger] = useState(saved.trigger === '')
   const previousTrigger = useRef(saved.trigger || initial.trigger)
   const [conflict, setConflict] = useState(false)
-  const [pending, setPending] = useState<'save' | 'stop' | ''>('')
+  const [pending, setPending] = useState<'save' | 'stop' | 'all' | 'remove' | ''>('')
   const [confirmation, setConfirmation] = useState('')
   const [error, setError] = useState('')
   const last = useRef(saved)
   const dialog = useRef<HTMLDialogElement>(null)
   const persona = edit.strategy === 'persona'
+  const isNew = !!edit.chat && !rules.some((r) => r.chat === edit.chat)
   // Don't persist a partially edited trigger as an opt-in to every message.
   const candidate: Rule = persona
-    ? { ...saved, strategy: 'persona', mode: edit.mode, chat: edit.chat, self_name: edit.self_name || '' }
-    : { ...edit, self_name: edit.chat === saved.chat ? saved.self_name : '' }
-  const dirty = !same(candidate, saved) || (!persona && withoutTrigger !== (saved.trigger === ''))
+    ? {
+        ...saved,
+        strategy: 'persona',
+        mode: edit.mode,
+        chat: edit.chat,
+        self_name: edit.self_name || '',
+        policy: overrides(edit.policy),
+      }
+    : { ...edit, self_name: edit.chat === saved.chat ? saved.self_name : '', policy: overrides(saved.policy) }
+  const dirty = isNew || !same(candidate, saved) || (!persona && withoutTrigger !== (saved.trigger === ''))
   const { policy, error: policyError } = usePolicy(persona ? edit.chat : '', overview)
   const policyVersion = JSON.stringify(policy)
   const policyUnavailable = persona && edit.mode !== 'off' && (!policy || !!policyBlock(policy))
-  const monitor = overview?.monitor
+  const monitor =
+    index?.monitors?.[edit.chat] ?? (edit.chat === overview?.rule?.chat ? overview?.monitor : undefined)
   const groupError = checkGroup(live)
   const targetReady = !groupError && live?.active === edit.chat
   const models = overview?.models
@@ -420,26 +603,56 @@ export function Automation({ live, overview, onChange, notify }: Props) {
   const mode = modes.find((m) => m.id === edit.mode) ?? modes[0]
   const nameError = persona ? selfNameError(edit.self_name) : ''
   const fieldsError = persona
-    ? nameError
+    ? nameError || overrideError(candidate.policy)
     : !withoutTrigger && !validTrigger(edit.trigger)
       ? '触发词需为 2 到 32 个字，首尾不能包含空格。'
       : !Number.isInteger(edit.cooldown) || edit.cooldown < 30 || edit.cooldown > 3600
         ? '请输入 30 到 3600 之间的整数秒数。'
         : ''
-  const blocking = conflict
-    ? '规则已在其他窗口更新。请取消编辑，再核对最新设置。'
-    : fieldsError ||
-      (edit.mode !== 'off' &&
-        (groupError ||
-          (!targetReady && '请选择已核对的当前群') ||
-          (checkModel && '请先在模型管理中配置当前模型'))) ||
-      ''
+  const blocking =
+    indexError ||
+    (conflict
+      ? '规则已在其他窗口更新。请取消编辑，再核对最新设置。'
+      : fieldsError ||
+        (!edit.chat && '请在微信中打开目标群，然后选择「使用当前群」。') ||
+        (edit.mode !== 'off' &&
+          (groupError ||
+            (!targetReady && '请选择已核对的当前群') ||
+            (checkModel && '请先在模型管理中配置当前模型'))) ||
+        '')
+
+  useEffect(() => {
+    if (!overview || pending) return
+    const id = ++sequence.current
+    api<RuleList>('/v1/rules')
+      .then((data) => {
+        if (sequence.current !== id) return
+        const list = data.rules.filter((r) => r.chat).map(normalize)
+        if (!list.length && overview.rule?.chat && removed.current !== overview.rule.chat)
+          list.push(normalize(overview.rule))
+        if (list.length)
+          setSelected(
+            (current) =>
+              current ||
+              (list.some((r) => r.chat === overview.rule?.chat) ? overview.rule.chat : list[0].chat),
+          )
+        setIndex({ rules: list, monitors: data.monitors || {} })
+        setIndexError('')
+      })
+      .catch((e) => {
+        if (sequence.current === id) setIndexError('群规则同步失败，请刷新核对。' + err(e))
+      })
+    return () => {
+      sequence.current++
+    }
+  }, [overview, pending])
 
   // A refresh may update the activity indicator, but must not silently replace
   // an unsaved rule or retarget the editor when someone switches chats.
   useEffect(() => {
     if (!known || pending || same(last.current, remote)) return
     last.current = remote
+    setSelected(remote.chat)
     setSaved(remote)
     if (dirty && !same(candidate, remote)) setConflict(true)
     else {
@@ -463,7 +676,31 @@ export function Automation({ live, overview, onChange, notify }: Props) {
     setError('')
     setConfirmation('')
   }
+  function selectRule(rule: Rule, force = false) {
+    if (!force && dirty && !window.confirm('切换群聊会放弃当前未保存的修改，继续吗？')) return
+    dialog.current?.close()
+    setSelected(rule.chat)
+    last.current = rule
+    setSaved(rule)
+    setEdit(rule)
+    setWithoutTrigger(rule.trigger === '')
+    previousTrigger.current = rule.trigger || initial.trigger
+    setConflict(false)
+    setError('')
+    setConfirmation('')
+  }
+  function useCurrent() {
+    if (!live || groupError) return
+    const existing = rules.find((r) => r.chat === live.active)
+    if (existing) selectRule(existing)
+    else if (!edit.chat) patch({ chat: live.active, self_name: '' })
+    else selectRule({ ...initial, chat: live.active, strategy: 'persona' })
+  }
   function reset() {
+    if (isNew) {
+      selectRule(first, true)
+      return
+    }
     setConflict(false)
     setWithoutTrigger(saved.trigger === '')
     patch(saved)
@@ -484,16 +721,57 @@ export function Automation({ live, overview, onChange, notify }: Props) {
     try {
       const body = { rule: next, confirm_chat: next.mode === 'auto' ? confirmation : undefined }
       const data = await api<{ rule: Rule }>('/v1/rule', body)
-      const confirmed = { self_name: '', ...data.rule }
-      if (!data.rule || !same(confirmed, next)) throw new Error('服务返回的规则与提交内容不同，请刷新核对。')
-      setSaved(confirmed)
-      setEdit(confirmed)
-      setWithoutTrigger(confirmed.trigger === '')
-      setConflict(false)
+      if (!data.rule || !same(normalize(data.rule), next))
+        throw new Error('服务返回的规则与提交内容不同，请刷新核对。')
+      const confirmed = normalize(data.rule)
+      if (removed.current === confirmed.chat) removed.current = ''
+      setIndex({
+        rules: rules.some((r) => r.chat === confirmed.chat)
+          ? rules.map((r) => (r.chat === confirmed.chat ? confirmed : r))
+          : [...rules, confirmed],
+        monitors: index?.monitors || {},
+      })
+      selectRule(confirmed, true)
       notify(next.mode === 'off' ? '接话已关闭' : next.mode === 'draft' ? '已启用草稿模式' : '已启用自动发送')
     } catch (e) {
       setError(err(e))
       notify(stop ? '未确认已关闭，请立即核对接话状态' : err(e), true)
+    } finally {
+      setPending('')
+      onChange()
+    }
+  }
+  async function manage(action: 'all' | 'remove') {
+    if (pending) return
+    const remove = action === 'remove'
+    if (
+      remove &&
+      (isNew ||
+        saved.mode !== 'off' ||
+        !saved.chat ||
+        !window.confirm('删除「' + saved.chat + '」的接话规则和本群独立设置？'))
+    )
+      return
+    setPending(action)
+    try {
+      const result = await api<{ rules?: Rule[] }>(
+        remove ? '/v1/remove-rule' : '/v1/stop-all',
+        remove ? { chat: saved.chat } : {},
+      )
+      if (remove) removed.current = saved.chat
+      const updated =
+        result.rules?.map(normalize) ??
+        (remove
+          ? rules.filter((r) => r.chat !== saved.chat)
+          : rules.map((r) => ({ ...r, mode: 'off' as const })))
+      setIndex({ rules: updated, monitors: {} })
+      selectRule(
+        updated.find((r) => r.chat === saved.chat) || updated[0] || { ...initial, strategy: 'persona' },
+        true,
+      )
+      notify(remove ? '已删除本群规则' : '所有群接话已停止')
+    } catch (e) {
+      notify((remove ? '删除失败，' : '未确认全部停止，') + err(e), true)
     } finally {
       setPending('')
       onChange()
@@ -509,6 +787,62 @@ export function Automation({ live, overview, onChange, notify }: Props) {
   const status = running ? (same(saved, remote) && monitor?.status) || '等待核对当前群' : '接话已关闭'
   return (
     <div className="au-root">
+      <section className="panel au-card au-list" aria-label="群接话列表">
+        <div className="au-head">
+          <h3>
+            <UsersRound size={18} />
+            管理群聊{' '}
+            <small>
+              {activeCount} / {rules.length} 已启用
+            </small>
+          </h3>
+          <button
+            className="btn au-stop"
+            type="button"
+            disabled={!!pending || (!activeCount && !indexError)}
+            onClick={() => manage('all')}
+          >
+            <OctagonPause size={15} />
+            {pending === 'all' ? '正在停止…' : '全部停止'}
+          </button>
+        </div>
+        <p>
+          请让受管群留在微信会话列表中。其他群出现新消息时，工作台会切换到该群核对，遇到手动操作、草稿或弹窗时暂停。
+        </p>
+        {!!rules.length && (
+          <div className="au-roster">
+            {rules.map((r) => (
+              <button
+                key={r.chat}
+                type="button"
+                aria-pressed={r.chat === edit.chat}
+                aria-label={'管理 ' + r.chat}
+                disabled={!!pending}
+                onClick={() => {
+                  if (r.chat !== edit.chat) selectRule(r)
+                }}
+              >
+                <strong>{r.chat}</strong>
+                <small data-mode={r.mode}>
+                  {modes.find((m) => m.id === r.mode)?.label} ·{' '}
+                  {r.strategy === 'persona' ? '人格与评分' : '简单规则'}
+                </small>
+                {r.mode !== 'off' && index?.monitors[r.chat]?.status && (
+                  <small>{index.monitors[r.chat].status}</small>
+                )}
+              </button>
+            ))}
+          </div>
+        )}
+        {indexError && (
+          <p role="alert" className="au-warning">
+            {indexError}
+            <button type="button" onClick={onChange}>
+              刷新
+            </button>
+          </p>
+        )}
+      </section>
       <section className="panel au-status" aria-label="接话状态">
         <div className={'au-pulse' + (running ? ' is-live' : '')}>
           <Activity size={21} />
@@ -519,16 +853,11 @@ export function Automation({ live, overview, onChange, notify }: Props) {
             {running && (
               <>
                 {saved.mode === 'auto' ? '自动发送' : '仅生成草稿'} · {saved.chat} ·{' '}
-                {saved.strategy === 'persona'
-                  ? '人格与评分 · '
-                  : saved.trigger === ''
-                    ? '无需触发词 · '
-                    : '触发词 · '}
+                {saved.strategy === 'persona' ? '人格与评分' : saved.trigger === '' ? '无需触发词' : '触发词'}
+                {monitor?.checked && ' · 上次检查 ' + timeLabel(monitor.checked)}
               </>
             )}
-            {running && monitor?.checked
-              ? '上次检查 ' + timeLabel(monitor.checked)
-              : '只监听当前打开的目标群'}
+            {!running && (edit.chat || '在微信中打开要管理的群聊')}
           </span>
         </div>
         <button
@@ -545,12 +874,17 @@ export function Automation({ live, overview, onChange, notify }: Props) {
       <div className="au-grid">
         <section className="panel au-card au-editor">
           <div className="au-head">
-            <h3>接话规则</h3>
-            {!persona && (
-              <a href="/classic#talk">
-                经典规则
-                <ArrowUpRight size={14} />
-              </a>
+            <h3>{isNew ? '新群规则' : '接话规则'}</h3>
+            {saved.chat && !isNew && !running && (
+              <button
+                type="button"
+                className="au-remove"
+                disabled={!!pending || dirty || !!indexError}
+                onClick={() => manage('remove')}
+              >
+                <Trash2 size={14} />
+                删除规则
+              </button>
             )}
           </div>
           <fieldset disabled={!!pending || !known}>
@@ -587,19 +921,7 @@ export function Automation({ live, overview, onChange, notify }: Props) {
                     已核对
                   </span>
                 ) : (
-                  <button
-                    type="button"
-                    className="btn"
-                    disabled={!!groupError || !live}
-                    onClick={() =>
-                      live &&
-                      !groupError &&
-                      patch({
-                        chat: live.active,
-                        self_name: live.active === saved.chat ? saved.self_name : '',
-                      })
-                    }
-                  >
+                  <button type="button" className="btn" disabled={!!groupError || !live} onClick={useCurrent}>
                     使用当前群
                   </button>
                 )}
@@ -647,7 +969,7 @@ export function Automation({ live, overview, onChange, notify }: Props) {
                     本人的消息，单独提到昵称不算点名。群名片变更后请在这里更新。留空也可启用，普通提问按本群评分策略处理。
                   </small>
                 </div>
-                <PolicyDetails policy={policy} chat={edit.chat} error={policyError} refresh={onChange} />
+                <GroupPolicy value={edit.policy} onChange={(policy) => patch({ policy })} />
               </>
             ) : (
               <>
@@ -710,7 +1032,7 @@ export function Automation({ live, overview, onChange, notify }: Props) {
               </>
             )}
           </fieldset>
-          {(error || (blocking && blocking !== nameError)) && (
+          {(error || (blocking && blocking !== nameError && !indexError)) && (
             <p className="au-warning" role="alert">
               <CircleAlert size={15} />
               {error || blocking}
@@ -746,6 +1068,24 @@ export function Automation({ live, overview, onChange, notify }: Props) {
           </div>
         </section>
         <div className="au-side">
+          {persona && (
+            <>
+              <div className="panel au-card">
+                <PolicyDetails
+                  policy={policy}
+                  chat={edit.chat}
+                  error={policyError}
+                  refresh={onChange}
+                  customized={!!saved.policy?.mode || saved.policy?.threshold != null}
+                />
+              </div>
+              <Simulator
+                key={edit.chat}
+                rule={candidate}
+                blocked={!!fieldsError || !!pending || !known || !!indexError}
+              />
+            </>
+          )}
           {persona && <LastDecision decision={monitor?.last_decision} chat={edit.chat} />}
           <section className="panel au-card au-guide">
             <div className="au-head">
@@ -760,7 +1100,7 @@ export function Automation({ live, overview, onChange, notify }: Props) {
               <strong>{activeModel?.name || activeModel?.model || '未配置'}</strong>
             </p>
             <ul>
-              <li>请保持目标群打开、输入框为空。工作台不会自动切换群聊或补回积压消息。</li>
+              <li>启用时请先在微信中打开目标群，确保群名唯一、输入框为空。已关闭的规则可以直接删除。</li>
               <li>
                 只处理最新一条能识别发件人的单行文字。
                 {persona
@@ -772,7 +1112,7 @@ export function Automation({ live, overview, onChange, notify }: Props) {
               <li>
                 {persona
                   ? '符合条件的消息交给当前模型，按已设人格生成回复。工作台不额外设置冷却时间。'
-                  : '匹配的内容会交给当前模型。冷却期结束后只处理新消息。'}
+                  : '匹配的内容会交给当前模型。冷却期结束后只处理新消息。要让 @ 本人优先回复，请选「人格与评分」。'}
               </li>
             </ul>
           </section>
@@ -802,7 +1142,12 @@ export function Automation({ live, overview, onChange, notify }: Props) {
           {persona && policy ? (
             <span>
               <Bot size={14} />
-              {policy.agent_name} · {policy.mode_label} · 门槛 {policy.threshold} 分
+              {policy.agent_name} · {edit.policy?.mode ? activity[edit.policy.mode] : policy.mode_label} ·
+              {edit.policy?.threshold != null
+                ? '门槛 ' + edit.policy.threshold + ' 分'
+                : edit.policy?.mode !== saved.policy?.mode || saved.policy?.threshold != null
+                  ? '继承评分门槛'
+                  : '门槛 ' + policy.threshold + ' 分'}
             </span>
           ) : (
             <span>

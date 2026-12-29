@@ -8,6 +8,8 @@ use axum::{
 };
 use std::sync::Mutex;
 
+mod multichat;
+
 fn desktop() -> Value {
     json!({"wm":true, "windows":[{
         "id":4,"app_id":"wechat","title":"微信","type":"normal",
@@ -368,6 +370,7 @@ fn existing_matching_body_is_not_a_confirmation() {
 struct Fake {
     tree: Value,
     actions: Vec<Value>,
+    on_select: Option<Value>,
     change_recipient: bool,
     append_incoming: bool,
     ambiguous: bool,
@@ -396,8 +399,14 @@ async fn action(State(shared): State<Shared>, Json(action): Json<Value>) -> Json
             let msg = state.tree["tree"]["children"][1]["text"].take();
             state.tree["tree"]["children"][2]["states"]["enabled"] = json!(false);
             let body = msg.as_str().unwrap();
-            state.tree["tree"]["children"][3]["children"][0]["name"] =
-                json!(format!("演练甲群\n我：{body}\n09:20"));
+            let selected = state.tree["tree"]["children"][3]["children"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|row| row["states"]["selected"] == true)
+                .unwrap();
+            let chat = selected["name"].as_str().unwrap().lines().next().unwrap();
+            selected["name"] = json!(format!("{chat}\n我：{body}\n09:20"));
             let rows = state.tree["tree"]["children"][4]["children"]
                 .as_array_mut()
                 .unwrap();
@@ -406,6 +415,10 @@ async fn action(State(shared): State<Shared>, Json(action): Json<Value>) -> Json
             rows.push(item(body, y as i32, 80));
         }
         Some("click") => {
+            if let Some(next) = state.on_select.take() {
+                state.tree = next;
+                return Json(json!({"failed":false,"text":"ok"}));
+            }
             let children = &mut state.tree["tree"]["children"];
             children[0]["name"] = json!("演练乙群(8)");
             children[0]["children"][0]["name"] = json!("演练乙群");
@@ -538,13 +551,17 @@ struct MonitorFixture {
 async fn persona_plan(State(plans): State<Requests>, Json(input): Json<Value>) -> Json<Value> {
     let Some(body) = input["text"].as_str() else {
         // The monitor may recheck the current strategy before each delivery.
-        return Json(json!({
+        let mut cfg = json!({
             "ok":true,"mode":"normal","mode_label":"正常","threshold":38,
             "agent_name":"模拟","personality":"谨慎","aliases":["小风"],
             "auto_reply_enabled":true,"agent_enabled":true,"paused":false,
             "style_enabled":false,"send_delay_min_seconds":0,"send_delay_max_seconds":0,
             "poll_interval_seconds":5,"allowed":true,"configured":false
-        }));
+        });
+        if input.get("check_sender").is_some() {
+            cfg["sender_allowed"] = json!(input["check_sender"] != "排除对象");
+        }
+        return Json(cfg);
     };
     let explicit = body == "@演练助手\u{2005}在吗" && input["self_mention"] == "演练助手";
     let reply = body == "小风" || explicit;

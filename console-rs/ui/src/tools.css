@@ -33,8 +33,6 @@
 }
 .tools-section,
 .tools-section > div,
-.tools-classic,
-.tools-classic a,
 .tools-options,
 .tools-options > span,
 .tools-rights,
@@ -255,17 +253,6 @@
   background: var(--tools-tint);
   border-color: color-mix(in srgb, var(--green) 36%, var(--line));
 }
-.tools-classic {
-  margin-top: 17px;
-  gap: 10px 20px;
-  flex-wrap: wrap;
-}
-.tools-classic a {
-  gap: 4px;
-  color: var(--muted);
-  font-size: 13px;
-}
-.tools-classic a:hover,
 .tools-panel a.btn:hover {
   color: var(--green);
 }

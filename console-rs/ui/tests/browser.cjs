@@ -36,7 +36,11 @@ async function browserTest() {
     const sends = [],
       generations = [],
       rules = [],
+      managed = new Map(),
+      simulations = [],
+      removed = [],
       errors = []
+    let stopped = 0
     let chat = primary,
       revision = 'r1',
       uncertain = false,
@@ -110,6 +114,64 @@ async function browserTest() {
       errors.push(reason)
       return route.abort('blockedbyclient')
     }
+    const groups = [
+      { username: 'a@chatroom', display_name: '离线演练甲群', is_group: true, message_count: 12 },
+      { username: 'b@chatroom', display_name: '离线演练乙群', is_group: true, message_count: 32 },
+    ]
+    const member = {
+      chat_username: 'a@chatroom',
+      group_nickname: '小甲',
+      member_username: 'local-test',
+      alias: 'localtest',
+    }
+    const calls = []
+    let useChats = true
+    const settingsUpdates = []
+    const guardChecks = []
+    const purges = []
+    let probes = 0
+    let desktopPolicy = {
+      auto_login: true,
+      nightly_restart: true,
+      delay_seconds: 3,
+      start_time: '00:03',
+      stop_time: '23:58',
+    }
+    let guard = {
+      enabled: false,
+      auto_click_relogin: true,
+      check_interval_seconds: 60,
+      stale_sync_minutes: 5,
+      notify_enabled: false,
+      notify_repeat_minutes: 10,
+      recovery_notify_enabled: true,
+      notify_token: 'fixture-only',
+    }
+    const updates = []
+    const defaults = { min_interval_seconds: 0, hourly_limit: 0, streak_limit: 0 }
+    const talk = {
+      agent: { enabled: true, auto_reply_enabled: true, reply_mode: 'normal', personality: '保留人格' },
+      talk_modes: Object.fromEntries(
+        ['quiet', 'normal', 'active', 'wild'].map((mode, i) => [
+          mode,
+          { ...defaults, threshold: [65, 38, 24, 12][i] },
+        ]),
+      ),
+      reply_sender: {
+        ...defaults,
+        enabled: false,
+        mode: 'draft_only',
+        maintenance_paused: false,
+        allowed_chats: ['含，逗号的群'],
+        excluded_members_by_chat: {},
+        poll_interval_seconds: 5,
+        send_delay_min_seconds: 1.25,
+        send_delay_max_seconds: 5,
+      },
+      chat_reply_settings: {},
+      llm_profiles: [{ id: 'mock', api_key: 'fixture-only' }],
+    }
+
     // Closed allowlist, including redirects and popup requests. Never continue a route.
     await ctx.route('**/*', async (route) => {
       const req = route.request(),
@@ -117,16 +179,157 @@ async function browserTest() {
         key = req.method() + ' ' + url.pathname
       if (url.origin !== origin) return fail(route, 'Blocked non-test origin')
       const json = (value) => route.fulfill({ json: value })
+      const name = url.pathname
+      if (key === 'GET /api/chats') return json({ chats: useChats ? groups : [] })
+      if (key === 'POST /api/login-guard/run-once') {
+        guardChecks.push(req.postDataJSON())
+        return json({ ok: true, state: { phase: 'waiting_mobile_confirm' } })
+      }
+      if (key === 'POST /api/maintenance/cleanup') {
+        purges.push(req.postDataJSON())
+        return json({
+          ok: true,
+          dry_run: false,
+          deleted: {
+            ingest_runs: 1,
+            ai_index_runs: 2,
+            ai_memory_extract_runs: 3,
+            agent_skill_runs: 4,
+            reply_outbox: 6,
+          },
+        })
+      }
+      if (key === 'GET /api/controller/status') {
+        probes++
+        return json({
+          ok: true,
+          backend: 'pelorus',
+          controller: { available: true, login_window: probes === 1 },
+        })
+      }
+      if (key === 'GET /api/suite-status') return json({ services: [] })
+      if (key === 'GET /api/desktop-settings' || key === 'POST /api/desktop-settings') {
+        if (req.method() === 'POST') {
+          desktopPolicy = req.postDataJSON()
+          settingsUpdates.push(desktopPolicy)
+        }
+        return json({
+          settings: desktopPolicy,
+          running: desktopPolicy.nightly_restart,
+          timezone: 'Asia/Shanghai',
+        })
+      }
+      if (key === 'POST /api/config') {
+        const update = req.postDataJSON()
+        if (update._save_source === 'talk') {
+          updates.push(update)
+          Object.assign(talk.agent, update.agent)
+          for (const k of ['talk_modes', 'reply_sender', 'chat_reply_settings']) talk[k] = update[k]
+          return json({ config: talk })
+        }
+        if (update._save_source !== 'login_guard') return fail(route, 'Unexpected settings update')
+        settingsUpdates.push(update)
+        guard = update.login_guard
+        return json({ config: { login_guard: guard } })
+      }
+      if (key === 'GET /api/status-lite') return json({ config: { ...talk, login_guard: guard } })
+      if (req.method() === 'GET' && name === '/api/reply/outbox')
+        return json({
+          outbox: [
+            {
+              outbox_id: '0123456789abcdef',
+              created_at: '2026-05-01T10:00:00Z',
+              chat_display_name: groups[0].display_name,
+              status: 'failed',
+              error: '模拟旧发送失败',
+              mode: 'manual_send',
+              reply_text: '模拟回复',
+            },
+          ],
+        })
+      if (req.method() === 'GET' && name === '/api/chat-members') return json({ members: [member] })
+      if (req.method() === 'POST' && (name === '/api/preview-reply' || name === '/api/debug-talk'))
+        return json({
+          ok: true,
+          chat: groups[0].username,
+          text: '怎么交接？',
+          reply: name.includes('preview') ? '明早九点交接。' : undefined,
+          scoring: {
+            score: 42,
+            threshold: 38,
+            decision: 'reply',
+            mode_label: '正常',
+            hits: [{ name: '群里提问', score: 30 }],
+          },
+        })
+      if (
+        req.method() === 'POST' &&
+        ['/api/reply/draft', '/api/reply/send', '/api/reports/group-daily'].includes(name)
+      ) {
+        const payload = req.postDataJSON()
+        calls.push({ name, payload })
+        return json({ ok: true, sent: name === '/api/reply/send' || !!payload.send })
+      }
+
       if (key === 'GET /v1/live') return json(snapshot())
       if (key === 'GET /v1/overview') return json(overview)
+      if (key === 'GET /v1/rules')
+        return json({
+          rules: [...managed.values()],
+          monitors: Object.fromEntries(
+            [...managed.keys()].map((group) => [
+              group,
+              group === overview.rule.chat ? overview.monitor : { status: '等待新消息' },
+            ]),
+          ),
+        })
       if (key === 'GET /v1/policy') {
         if (![primary, other].includes(url.searchParams.get('chat')))
           return fail(route, 'Unexpected policy target')
-        return json(policy)
+        return json({ ...policy, ...managed.get(url.searchParams.get('chat'))?.policy })
+      }
+      if (key === 'POST /v1/simulate') {
+        const input = req.postDataJSON()
+        simulations.push(input)
+        return json({
+          ok: true,
+          chat: input.chat,
+          decision: 'reply',
+          score: 42,
+          threshold: input.policy.threshold,
+          mode_label: '活跃',
+          source: 'semantic',
+          confidence: 0.91,
+          followup: true,
+          reason: '接续同一位群成员的追问',
+          hits: [],
+        })
+      }
+      if (key === 'POST /v1/stop-all') {
+        stopped++
+        for (const [name, r] of managed) managed.set(name, { ...r, mode: 'off' })
+        overview.rule = managed.get(overview.rule.chat)
+        return json({ ok: true })
+      }
+      if (key === 'POST /v1/remove-rule') {
+        const group = req.postDataJSON().chat
+        if (managed.get(group)?.mode !== 'off') return fail(route, 'Removing enabled group')
+        removed.push(group)
+        managed.delete(group)
+        overview.rule = [...managed.values()][0] || {
+          mode: 'off',
+          strategy: 'persona',
+          chat: '',
+          trigger: '小助手',
+          instruction: '',
+          cooldown: 120,
+        }
+        return json({ ok: true })
       }
       if (key === 'POST /v1/rule') {
         const input = req.postDataJSON()
         rules.push(input)
+        managed.set(input.rule.chat, input.rule)
         overview.rule = input.rule
         overview.monitor.status = input.rule.mode === 'off' ? '已关闭' : '正在监听'
         return json({ ok: true, rule: input.rule })
@@ -346,6 +549,7 @@ async function browserTest() {
     // A partial simple-rule edit must neither block a persona rule nor widen
     // the scope of the original simple rule if the user switches back later.
     overview.rule = { ...overview.rule, trigger: '交接助手' }
+    managed.set(primary, overview.rule)
     overview.monitor.last_decision = {
       chat: primary,
       time: '2026-06-15T01:01:00Z',
@@ -376,7 +580,7 @@ async function browserTest() {
     assert.equal(await trigger.count(), 0)
     assert.equal(await skip.count(), 0)
     assert.equal(await page.getByLabel('冷却时间（秒）').count(), 0)
-    assert.equal(await page.locator('.au-instruction').count(), 0)
+    assert.equal(await page.getByLabel('回复要求').count(), 0)
     const detailsText = await details.innerText()
     for (const item of [
       '交接小助理',
@@ -392,8 +596,9 @@ async function browserTest() {
       assert.ok(detailsText.includes(item), 'Missing policy detail ' + item)
     }
     assert.ok(!detailsText.includes('最小回复间隔'))
-    assert.equal(await details.getByText('人格设置').getAttribute('href'), '/classic#persona')
-    assert.equal(await details.getByText('接话策略').getAttribute('href'), '/classic#talk')
+    assert.equal(await details.getByText('人格设置').getAttribute('href'), '#persona')
+    assert.equal(await details.getByText('接话策略').getAttribute('href'), '#talk')
+    assert.equal(await page.locator('.au-root a[href*="classic"]').count(), 0)
     assert.match(await decision.innerText(), /得分 22 \/ 门槛 38[\s\S]*评分未达门槛[\s\S]*\+30[\s\S]*-8/)
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
     await save.click()
@@ -511,16 +716,337 @@ async function browserTest() {
     assert.equal(await selfName.inputValue(), nickname)
     await button('简单规则').click()
     assert.equal(await selfName.count(), 0)
+    page.once('dialog', (d) => d.accept())
     await button('使用当前群').click()
     await button('人格与评分').click()
     await details.getByText(policy.personality).waitFor()
     assert.equal(await selfName.inputValue(), '')
+    await button('仅生成草稿').click()
     await save.click()
     await state.getByText(new RegExp(other)).waitFor()
-    assert.deepEqual(rules[7], { rule: { ...rules[3].rule, chat: other, self_name: '' } })
+    assert.deepEqual(rules[7], { rule: { ...rules[3].rule, chat: other, self_name: '', trigger: '小助手' } })
+    console.log('PASS  群昵称选填、校验、保存和跨群隔离')
+
+    const field = (name) => page.getByLabel(name, { exact: true })
+    await page.locator('.au-list').getByText('2 / 2 已启用').waitFor()
+    assert.equal(await page.locator('.au-roster button').count(), 2)
+    assert.equal(await button('删除规则').count(), 0)
+    await field('活跃度').selectOption('active')
+    await field('评分门槛').fill('101')
+    assert.ok(await save.isDisabled())
+    await field('评分门槛').fill('31')
+    await field('本群人格补充').fill('先给结论')
+    await field('语义判断').selectOption('true')
+    await field('语义判断下限').fill('25')
+    await field('语义判断上限').fill('15')
+    assert.ok(await save.isDisabled())
+    await field('语义判断上限').fill('65')
+    await field('连续对话').check()
+    assert.equal(await field('连续对话时长（秒）').inputValue(), '120')
+    await field('连续对话时长（秒）').fill('3601')
+    assert.ok(await save.isDisabled())
+    await field('连续对话时长（秒）').fill('180')
+    await page.getByText('回复频率与发送延时').click()
+    await field('最小回复间隔（秒）').fill('0')
+    await field('每小时回复上限').fill('20')
+    await field('连续回复上限').fill('4')
+    await field('最短发送延时（秒）').fill('1.1')
+    await field('最长发送延时（秒）').fill('0.8')
+    assert.ok(await save.isDisabled())
+    await field('最长发送延时（秒）').fill('4.6')
+    assert.ok(await save.isEnabled())
+    const personal = {
+      mode: 'active',
+      threshold: 31,
+      instruction: '先给结论',
+      semantic: true,
+      semantic_low: 25,
+      semantic_high: 65,
+      followup_seconds: 180,
+      min_interval_seconds: 0,
+      hourly_limit: 20,
+      streak_limit: 4,
+      send_delay_min_seconds: 1.1,
+      send_delay_max_seconds: 4.6,
+    }
+    await field('模拟发言人').fill('小风')
+    await field('模拟消息').fill('接下来呢？')
+    await field('允许本次调用模型做语义判断').check()
+    await field('带入本群最近对话，模拟连续追问').check()
+    await button('模拟判定').click()
+    await page.locator('.au-result').getByText('置信度 91%').waitFor()
+    await page.locator('.au-result').getByText('连续对话').waitFor()
+    assert.deepEqual(simulations, [
+      {
+        chat: other,
+        sender: '小风',
+        text: '接下来呢？',
+        self_name: '',
+        policy: personal,
+        semantic: true,
+        use_recent: true,
+      },
+    ])
+    assert.equal(rules.length, 8)
+    assert.equal(sends.length, 2)
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+    await save.click()
+    await details.getByText('本群补充 · 先给结论').waitFor()
+    assert.deepEqual(rules[8], { rule: { ...rules[7].rule, policy: personal } })
+    await page.reload()
+    await details.getByText('本群补充 · 先给结论').waitFor()
+    assert.equal(await field('活跃度').inputValue(), 'active')
+    assert.equal(await field('连续对话时长（秒）').inputValue(), '180')
+    await button('恢复继承').click()
+    assert.equal(await field('活跃度').inputValue(), '')
+    assert.equal(await field('语义判断').inputValue(), 'inherit')
+    assert.ok(!(await field('连续对话').isChecked()))
+    await button('取消编辑').click()
+    await field('连续对话').uncheck()
+    await field('语义判断').selectOption('false')
+    await save.click()
+    await details.getByText('180 秒').waitFor({ state: 'hidden' })
+    assert.deepEqual(rules[9].rule.policy, { ...personal, followup_seconds: 0, semantic: false })
+    await button('管理 ' + primary).click()
+    await state.getByText(new RegExp(primary)).waitFor()
+    assert.equal(await field('活跃度').inputValue(), '')
+    assert.equal(await selfName.inputValue(), nickname)
+    await field('评分门槛').fill('25')
+    assert.ok(await save.isDisabled())
+    await button('取消编辑').click()
+    await button('立即停止').click()
+    await page.locator('.au-list').getByText('1 / 2 已启用').waitFor()
+    assert.equal(managed.get(primary).mode, 'off')
+    assert.equal(managed.get(other).mode, 'draft')
+    await button('全部停止').click()
+    await page.locator('.au-list').getByText('0 / 2 已启用').waitFor()
+    assert.equal(stopped, 1)
+    assert.ok(await button('全部停止').isDisabled())
+    page.once('dialog', (d) => d.accept())
+    await button('删除规则').click()
+    await page.locator('.au-list').getByText('0 / 1 已启用').waitFor()
+    assert.deepEqual(removed, [primary])
+    assert.equal(await field('评分门槛').inputValue(), '31')
+    page.once('dialog', (d) => d.accept())
+    await button('删除规则').click()
+    await page.locator('.au-list').getByText('0 / 0 已启用').waitFor()
+    await refresh()
+    await button('使用当前群').waitFor()
+    assert.equal(await selfName.inputValue(), '')
+    assert.equal(await field('评分门槛').inputValue(), '')
+    assert.deepEqual(removed, [primary, other])
     assert.equal(sends.length, 2)
     assert.deepEqual(errors, [])
-    console.log('PASS  群昵称选填、校验、保存和跨群隔离。所有请求均由本地模拟接口处理。')
+    console.log('PASS  多群独立策略、语义判断、连续追问、接话模拟、单群及全部停止和删除。')
+    await page.goto(origin + '/#test')
+    const fits = async () =>
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+    await field('选择群聊').selectOption(groups[0].username)
+    await field('待判断的消息').fill('怎么交接？')
+    await button('评分调试').click()
+    await page.getByText('建议接话').waitFor()
+    await button('生成回复预览').click()
+    await field('回复正文').waitFor()
+    await field('原生蓝色 @').check()
+    await field('要提及的成员').selectOption(member.member_username)
+    await fits()
+    await button('发送到微信').click()
+    await page
+      .locator('dialog')
+      .getByText(/原生 @小甲/)
+      .waitFor()
+    assert.ok(await button('确认发送到微信').isDisabled())
+    await field('输入完整目标群名确认').fill(groups[1].display_name)
+    assert.ok(await button('确认发送到微信').isDisabled())
+    await button('返回修改').click()
+    assert.equal(calls.length, 0)
+    await button('粘贴到微信（不发送）').click()
+    await button('确认粘贴草稿').click()
+    await button('已核对微信，重新操作').click()
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].name, '/api/reply/draft')
+    assert.equal(calls[0].payload.details.mention_required, true)
+    assert.equal(calls[0].payload.mention.member_username, member.member_username)
+    await button('发送到微信').click()
+    await field('输入完整目标群名确认').fill(groups[0].display_name)
+    await button('确认发送到微信').click()
+    await page
+      .locator('.lab-ok')
+      .filter({ hasText: /已提交，请在微信核对/ })
+      .waitFor()
+    assert.equal(calls[1].name, '/api/reply/send')
+    await button('群聊日报').click()
+    await field('接收群').selectOption(groups[1].username)
+    await fits()
+    await button('粘贴日报到微信（不发送）').click()
+    await page
+      .locator('dialog')
+      .getByText(/分享范围/)
+      .waitFor()
+    await button('返回修改').click()
+    assert.equal(calls.length, 2)
+    await button('粘贴日报到微信（不发送）').click()
+    await button('确认粘贴草稿').click()
+    await button('已核对微信，重新操作').click()
+    assert.equal(calls[2].payload.send, false)
+    await button('发送日报').click()
+    await field('输入完整目标群名确认').fill(groups[1].display_name)
+    await button('确认发送到微信').click()
+    await button('已核对微信，重新操作').waitFor()
+    assert.equal(calls[3].payload.send, true)
+    assert.equal(calls[3].payload.source_chat_username, groups[0].username)
+    assert.equal(calls[3].payload.target_chat_username, groups[1].username)
+    assert.ok(calls.every((c) => c.payload.confirm_action === true))
+    await button('发件记录').click()
+    await field('仅看失败').check()
+    await page.locator('.lab-outbox summary').first().click()
+    await page.getByText(/失败原因.*模拟旧发送失败/).waitFor()
+    await fits()
+    useChats = false
+    await page.goto(origin + '/#inbox')
+    await page.goto(origin + '/#test')
+    await page.getByText(/没有可用的同步群聊/).waitFor()
+
+    assert.deepEqual(errors, [])
+    console.log('PASS  回复调试、原生 @ 复核、取消、确认、跨群日报、失败记录和未同步提示。')
+    await page.goto(origin + '/#settings')
+    await page.locator('.ws-schedule').getByText('5 分钟').waitFor()
+    const startup = field('启动时自动登录'),
+      nightly = field('夜间自动重启微信'),
+      watch = field('持续检查登录状态')
+    assert.equal(probes, 0)
+    const checkOnce = button('检查一次')
+    assert.ok(await checkOnce.isDisabled())
+    assert.ok((await startup.isChecked()) && (await nightly.isChecked()))
+    assert.ok(await watch.isDisabled())
+    await field('启动时间').fill('23:59')
+    assert.ok(await button('保存桌面设置').isDisabled())
+    await field('启动时间').fill('00:03')
+    await startup.uncheck()
+    await nightly.uncheck()
+    assert.ok(await watch.isDisabled())
+    await button('保存桌面设置').click()
+    await page.getByText('夜间计划已关闭').waitFor()
+    await watch.check()
+    await button('保存守护设置').click()
+    await page.locator('.ws-badge').filter({ hasText: '已启用' }).first().waitFor()
+    assert.ok((await startup.isDisabled()) && (await nightly.isDisabled()))
+    assert.equal(settingsUpdates.length, 2)
+    assert.equal(settingsUpdates[0].auto_login, false)
+    assert.equal(settingsUpdates[0].nightly_restart, false)
+    assert.equal(settingsUpdates[1].login_guard.enabled, true)
+    assert.ok(!JSON.stringify(settingsUpdates).includes('fixture-only'))
+    const previousViewport = page.viewportSize()
+    await page.setViewportSize({ width: 360, height: 830 })
+    assert.ok(await checkOnce.isEnabled())
+    page.once('dialog', (d) => d.dismiss())
+    await checkOnce.click()
+    assert.equal(guardChecks.length, 0)
+    // Another administrator has enabled the desktop policy since the form loaded.
+    desktopPolicy = { ...desktopPolicy, auto_login: true }
+    page.once('dialog', (d) => d.accept())
+    await checkOnce.click()
+    await page.getByText(/已取消检查/).waitFor()
+    assert.equal(guardChecks.length, 0)
+    desktopPolicy = { ...desktopPolicy, auto_login: false }
+    let guardNotice = ''
+    page.once('dialog', (d) => {
+      guardNotice = d.message()
+      return d.accept()
+    })
+    await checkOnce.click()
+    await page.getByText(/已点击登录，等待手机确认/).waitFor()
+    assert.match(guardNotice, /点击登录/)
+    assert.deepEqual(guardChecks, [{ force_action: false, force_notify: false, confirm_action: true }])
+    await field('检查间隔').fill('123')
+    assert.ok(await checkOnce.isDisabled())
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= 360))
+    await page.goto(origin + '/#services')
+    await page.locator('.ws-badge').filter({ hasText: '等待登录' }).waitFor()
+    await button('重新检测').click()
+    await page.locator('.ws-badge').filter({ hasText: '已识别窗口' }).waitFor()
+    assert.equal(probes, 2)
+    assert.equal(purges.length, 0)
+    page.once('dialog', (d) => d.dismiss())
+    await button('清理旧记录').click()
+    assert.equal(purges.length, 0)
+    let cleanupNotice = ''
+    page.once('dialog', (d) => {
+      cleanupNotice = d.message()
+      return d.accept()
+    })
+    await button('清理旧记录').click()
+    await page.getByText('共清理 16 条记录').waitFor()
+    await page.getByText('已清理 6 条', { exact: true }).waitFor()
+    assert.match(cleanupNotice, /回复发件箱/)
+    assert.match(cleanupNotice, /无法撤销/)
+    assert.deepEqual(purges, [
+      {
+        confirm_action: true,
+        limits: {
+          ingest_runs: 1000,
+          ai_index_runs: 1000,
+          ai_memory_extract_runs: 300,
+          agent_skill_runs: 500,
+          reply_outbox: 300,
+        },
+      },
+    ])
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= 360))
+    await page.setViewportSize(previousViewport)
+    console.log('PASS  守护检查禁用、取消、配置变化拦截与执行，清理确认、保留数量和 360px 布局。')
+    assert.equal(settingsUpdates.length, 2)
+    assert.deepEqual(errors, [])
+    console.log('PASS  跨午夜计划、守护互斥、凭据隔离和只读服务探测。')
+
+    useChats = true
+    await page.goto(origin + '/#talk')
+    const saveTalk = button('保存策略')
+    await field('评分门槛').waitFor()
+    assert.equal(await field('评分门槛').inputValue(), '38')
+    assert.ok(await saveTalk.isDisabled())
+    await field('评分门槛').fill('101')
+    await page.locator('.talk-modes button').filter({ hasText: '活跃' }).click()
+    assert.ok(await saveTalk.isDisabled())
+    await page.locator('.talk-modes button').filter({ hasText: '正常' }).click()
+    await field('评分门槛').fill('0')
+    await field('轮询间隔（秒）').fill('')
+    await button('群与成员').click()
+    assert.ok(await saveTalk.isDisabled())
+    await button('运行与频率').click()
+    await field('轮询间隔（秒）').fill('1.75')
+    await button('群与成员').click()
+    await field('继承默认评分').uncheck()
+    await field('分群门槛').fill('55')
+    await field('分群门槛').fill('')
+    await field('排除成员名或 ID').fill('不可跨群')
+    await field('管理目标群').selectOption(groups[1].username)
+    assert.equal(await field('排除成员名或 ID').inputValue(), '')
+    await field('管理目标群').selectOption(groups[0].username)
+    await field('排除成员名或 ID').fill('值班用户')
+    await field('排除成员名或 ID').press('Enter')
+    assert.equal(updates.length, 0)
+    await fits()
+    await saveTalk.click()
+    await page.getByText('全局接话设置已保存').waitFor()
+    assert.equal(updates.length, 1)
+    assert.deepEqual(updates[0].reply_sender.allowed_chats, ['含，逗号的群'])
+    assert.deepEqual(updates[0].reply_sender.excluded_members_by_chat, { [groups[0].username]: ['值班用户'] })
+    assert.equal(updates[0].reply_sender.poll_interval_seconds, 1.75)
+    assert.equal(updates[0].talk_modes.normal.threshold, 0)
+    assert.equal(updates[0].chat_reply_settings[groups[0].username].threshold_override, null)
+    assert.equal(updates[0].agent.personality, undefined)
+    assert.equal(updates[0].login_guard, undefined)
+    assert.equal(updates[0].llm_profiles, undefined)
+    await field('评分门槛').fill('40')
+    talk.agent.reply_mode = 'active'
+    await saveTalk.click()
+    await page.getByText(/配置已在别处更改/).waitFor()
+    assert.equal(updates.length, 1)
+    assert.deepEqual(errors, [])
+    console.log(
+      'PASS  全局策略、跨页签数值校验、分群继承、排除名单、配置冲突和无关字段隔离。所有请求均由本地模拟接口处理。',
+    )
   } finally {
     await browser.close()
   }

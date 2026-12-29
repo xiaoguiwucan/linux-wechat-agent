@@ -234,6 +234,54 @@
 .mc-key .input {
   padding-left: 35px;
 }
+.mc-remote,
+.mc-probe {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 9px 12px;
+  min-width: 0;
+}
+.mc-remote small,
+.mc-probe small {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+.mc-remote small {
+  flex: 1 1 145px;
+}
+.mc-remote small.mc-error {
+  color: #ae412d;
+}
+.mc-remote select {
+  flex-basis: 100%;
+  max-width: 100%;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.mc-probe {
+  margin: -5px 0 17px;
+  padding: 0 0 16px;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+}
+.mc-probe > div {
+  display: grid;
+  gap: 4px;
+  flex: 1 1 145px;
+}
+.mc-probe strong {
+  font-weight: 550;
+}
+.mc-probe > span {
+  flex-basis: 100%;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.mc-probe > span:not(.mc-error) {
+  color: var(--green);
+}
 .mc-advanced {
   margin-top: 18px;
   padding: 14px 0;

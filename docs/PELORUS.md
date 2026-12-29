@@ -1,4 +1,6 @@
-# v0.5.0 的 Pelorus 微信控制器
+# Pelorus 微信控制器
+
+v0.7.0 的 Rust 工作台直接通过 Pelorus 读取可见会话、按需切群、检查草稿、投递群聊纯文本并核对回显。单群与多群的监听条件见[工作台指南](WORKSPACE.md#多群监听)。下文说明 Python 内部控制器自 v0.5.0 起的操作能力、回退机制及测试。X11 回退、蓝色 @ 和图片操作不属于 Rust 工作台的自动投递路径。
 
 桌面版本固定为 [wechat-selkies 1.0.6-minimal](https://github.com/nickrunning/wechat-selkies/releases/tag/v1.0.6)，接口依据[上游微信操作说明](https://github.com/nickrunning/wechat-selkies/blob/v1.0.6/skills/wechat-selkies/SKILL.md)。Pelorus 控制可见桌面，仍需要登录微信。它不能代替账号授权、历史消息数据源、模型或消息送达回执。
 
@@ -29,11 +31,13 @@ Pelorus 路径不需要截图。它仍会通过 API 执行真实键鼠操作。�
 - `WECHAT_CONTROL_BACKEND=pelorus` 要求 API 可用，无自动降级。图片仍依赖二进制剪贴板。
 - `WECHAT_CONTROL_BACKEND=x11` 强制使用旧控制器，依赖 Docker 连接、X11 和挂载的控制器目录。此模式保留相对坐标操作，无法提供同等的控件树语义检查。
 
-在控制台打开“服务状态”，点击“检测控制器”。只读接口为 `GET /api/controller/status`。检查 `backend`、`latency_ms`、`controller.login_window` 与 `controller.accessibility`。登录页识别不到搜索框或聊天输入框属于正常情况。此接口不返回完整控件树、聊天内容和认证凭据。
+在工作台打开“服务状态”，点击“重新检测”。只读接口为 `GET /api/controller/status`。检查 `backend`、`latency_ms`、`controller.login_window` 与 `controller.accessibility`。登录页识别不到搜索框或聊天输入框属于正常情况。此接口不返回完整控件树、聊天内容和认证凭据。
 
 Pelorus 使用 Compose 内网 HTTP Basic 认证。使用网关时保护整个桌面地址和 API，并保留 WebSocket 升级头。上游 1.0.6 通过 `/api/websockets` 建立连接。不要将控制台或 Docker 套接字暴露在公网。修改控制后端或认证环境变量后须重建对应容器。
 
 ## 测试边界与效率
+
+以下数据来自 v0.5.0 的 Python 控制器及当时的页面测试。v0.7.0 的 Rust 工作台会在空闲时读取可见会话，只在需要核对新消息时切群。评估实际接话延迟时，还需考虑轮询间隔、模型响应、群内发送延迟和提交后的回显时间。
 
 - 在同一台 x86_64 NAS、同一个 1.0.6 微信登录窗口上，分别调用两个后端的 status 各 12 次。Pelorus 耗时中位数为 17.42 ms，X11 为 125.35 ms。计时包含控制器调度及窗口查询，未包含外部网络、模型推理或微信发送。登录后的大控件树可能更慢。
 - 在已登录的微信中从当前群切换到文件传输助手，使用搜索返回原群。分别回读普通草稿、原生提及对象与正文，确认已有草稿不会被覆盖，最后清空测试草稿。未实际发送消息，未验证送达。图片只在独立窗口使用测试像素做过剪贴板往返。仓库中的自动化测试使用模拟数据。

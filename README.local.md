@@ -7,9 +7,10 @@ This workspace runs browser-based WeChat plus a read-only local memory pipeline.
 - `wechat-selkies`: browser WeChat, exposed on `https://localhost:3001`.
 - `wechat-memory-sync`: read-only decrypt/sync worker, writes `runtime/memory/wechat_memory.sqlite`.
 - `wechat-ai-memory`: AI memory API and incremental indexer, exposed on `http://127.0.0.1:8090`.
-- `wechat-agent-console`: unified console for chat viewer, service status, LLM/persona/memory layers, exposed on `http://127.0.0.1:8078`.
+- `wechat-agent-console` runs the internal Python planner, configuration, data and desktop helpers. Keep this service on the Compose network.
+- `wechat-workspace` serves the Rust API and React dashboard at `http://127.0.0.1:8078`. This port maps to container port 8079. Use an authenticated gateway or SSH tunnel for remote access.
 
-`wechat-memory-sync`, `wechat-ai-memory`, and `wechat-agent-console` use the same project image. Compose builds `linux-wechat-agent:0.5.0` once from this checkout. Set a nonempty `PASSWORD` in `.env` before running it. See [Pelorus](docs/PELORUS.md) for the read-only controller probe, fallback rules and integration tests.
+Compose builds `linux-wechat-agent:0.7.0` for the three Python services and `linux-wechat-workspace:0.7.0` for the dashboard. Set a nonempty `PASSWORD` in `.env` for the desktop. The dashboard has no built-in login. Read the [deployment guide](docs/DEPLOY_NAS.md) before upgrading. See the [workspace guide](docs/WORKSPACE.md) for per-group rules and visible-session limits.
 
 ## Data Boundaries
 
@@ -21,7 +22,8 @@ This workspace runs browser-based WeChat plus a read-only local memory pipeline.
 ## Deploy
 
 ```bash
-docker compose up -d
+docker compose config --quiet
+docker compose up -d --build
 ```
 
 Rebuild after code changes:
@@ -34,7 +36,7 @@ Rebuild after code changes:
 
 ```bash
 docker compose ps
-curl -sS http://127.0.0.1:8078/api/chats/summary | jq
+curl -sS http://127.0.0.1:8078/v1/health | jq
 curl -sS http://127.0.0.1:8090/api/status | jq
 curl -sS http://127.0.0.1:8078/api/suite-status | jq
 ```

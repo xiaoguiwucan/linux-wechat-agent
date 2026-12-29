@@ -33,6 +33,8 @@ pub struct Rule {
     pub chat: String,
     #[serde(default)]
     pub self_name: String,
+    #[serde(default)]
+    pub policy: Value,
     // Empty explicitly opts into all eligible texts. An omitted field must
     // never widen a rule submitted by an older or incomplete client.
     pub trigger: String,
@@ -43,8 +45,46 @@ pub struct Rule {
 fn simple_strategy() -> String {
     "simple".into()
 }
+pub fn validate_policy(value: &Value) -> R<()> {
+    if value.is_null() {
+        return Ok(());
+    }
+    let data = value.as_object().ok_or("群策略必须为对象")?;
+    for (key, v) in data {
+        let valid = match key.as_str() {
+            "mode" => matches!(v.as_str(), Some("quiet" | "normal" | "active" | "wild")),
+            "semantic" => v.is_boolean(),
+            "threshold" | "semantic_low" | "semantic_high" => v.as_u64().is_some_and(|n| n <= 100),
+            "min_interval_seconds" => v.as_u64().is_some_and(|n| n <= 86400),
+            "hourly_limit" | "streak_limit" => v.as_u64().is_some_and(|n| n <= 1000),
+            "send_delay_min_seconds" | "send_delay_max_seconds" => {
+                v.as_f64().is_some_and(|n| (0.0..=120.0).contains(&n))
+            }
+            "instruction" => v.as_str().is_some_and(|t| t.chars().count() <= 1200),
+            "followup_seconds" => v.as_u64().is_some_and(|n| n <= 3600),
+            _ => false,
+        };
+        if !valid {
+            return Err("群策略字段或取值无效".into());
+        }
+    }
+    if value["semantic_low"].as_u64().unwrap_or(20) > value["semantic_high"].as_u64().unwrap_or(64)
+    {
+        return Err("语义判断分数范围不正确".into());
+    }
+    if let (Some(a), Some(b)) = (
+        value["send_delay_min_seconds"].as_f64(),
+        value["send_delay_max_seconds"].as_f64(),
+    ) {
+        if a > b {
+            return Err("最短延时不能超过最长延时".into());
+        }
+    }
+    Ok(())
+}
 impl Rule {
     pub fn validate(&self) -> R<()> {
+        validate_policy(&self.policy)?;
         if !matches!(self.strategy.as_str(), "simple" | "persona") {
             return Err("请选择接话策略".into());
         }
@@ -79,6 +119,15 @@ impl Rule {
         Ok(())
     }
 }
+fn default_rule() -> Rule {
+    Rule {
+        mode: "off".into(),
+        strategy: "persona".into(),
+        trigger: "小助手".into(),
+        cooldown: 120,
+        ..Default::default()
+    }
+}
 impl Store {
     pub fn init(dir: PathBuf) -> R<Self> {
         std::fs::create_dir_all(&dir).map_err(|_| "无法创建工作台目录")?;
@@ -91,6 +140,7 @@ impl Store {
  CREATE INDEX IF NOT EXISTS records_history ON records(chat,seq);
  CREATE INDEX IF NOT EXISTS records_at ON records(at);
  CREATE INDEX IF NOT EXISTS delivery_time ON deliveries(at);
+ CREATE TABLE IF NOT EXISTS simple_cooldown(chat TEXT PRIMARY KEY,at INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS config(k TEXT PRIMARY KEY,v TEXT NOT NULL);
  UPDATE deliveries SET state='uncertain' WHERE state='pending';").map_err(db_err)?;
         if !conn
@@ -125,30 +175,76 @@ impl Store {
         .await
         .map_err(|_| "工作台存储任务中断")?
     }
-    pub async fn rule(&self) -> R<Rule> {
-        let raw: Option<String> = self
+    // config.rule is kept as the v0.6 fallback. All writes go through the
+    // workspace write lock and replace both keys atomically for rollbacks.
+    pub async fn rules(&self) -> R<Vec<Rule>> {
+        let raw: Option<(String, String)> = self
             .run(|c| {
-                c.query_row("SELECT v FROM config WHERE k='rule'", [], |r| r.get(0))
-                    .optional()
+                c.query_row(
+                    "SELECT k,v FROM config WHERE k IN ('rules','rule') ORDER BY k DESC LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
             })
             .await?;
-        match raw {
-            Some(t) => serde_json::from_str(&t).map_err(|_| "接话规则格式错误".into()),
-            None => Ok(Rule {
-                mode: "off".into(),
-                strategy: "persona".into(),
-                trigger: "小助手".into(),
-                cooldown: 120,
-                ..Default::default()
-            }),
+        let rules: Vec<Rule> = match raw {
+            Some((k, v)) if k == "rules" => {
+                serde_json::from_str(&v).map_err(|_| "群规则格式错误")?
+            }
+            Some((_, v)) => vec![serde_json::from_str(&v).map_err(|_| "接话规则格式错误")?],
+            None => vec![],
+        };
+        let mut names = std::collections::HashSet::new();
+        for rule in &rules {
+            rule.validate()?;
+            if !names.insert(&rule.chat) {
+                return Err("发现重复的群规则，请检查配置".into());
+            }
         }
+        Ok(rules)
+    }
+    pub async fn rule(&self) -> R<Rule> {
+        Ok(self
+            .rules()
+            .await?
+            .into_iter()
+            .next()
+            .unwrap_or_else(default_rule))
+    }
+    pub async fn for_chat(&self, chat: &str) -> R<Option<Rule>> {
+        Ok(self.rules().await?.into_iter().find(|r| r.chat == chat))
     }
     pub async fn save(&self, rule: &Rule) -> R<()> {
         rule.validate()?;
-        let text = json!(rule).to_string();
-        self.run(move |c| c.execute("INSERT OR REPLACE INTO config VALUES ('rule',?1)", [text]))
-            .await
-            .map(|_| ())
+        let mut rules = self.rules().await?;
+        if rule.chat.is_empty() && rules.iter().any(|r| !r.chat.is_empty()) {
+            return Err("请选择要修改的群".into());
+        }
+        rules.retain(|r| !r.chat.is_empty() && r.chat != rule.chat);
+        rules.insert(0, rule.clone());
+        self.save_rules(&rules).await
+    }
+    pub async fn save_rules(&self, rules: &[Rule]) -> R<()> {
+        for r in rules {
+            r.validate()?;
+        }
+        let text = json!(rules).to_string();
+        let mut legacy = rules.first().cloned().unwrap_or_else(default_rule);
+        if rules.len() > 1 {
+            legacy.mode = "off".into();
+        }
+        let mut old = json!(legacy);
+        old.as_object_mut().unwrap().remove("policy");
+        let previous = old.to_string();
+        self.run(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO config(k,v) VALUES ('rule',?1),('rules',?2)",
+                params![previous, text],
+            )
+        })
+        .await
+        .map(|_| ())
     }
     // Reserve before the first desktop write. A crashed or timed-out send is never replayed.
     pub async fn reserve(&self, id: String, chat: String, body: &str, mode: &'static str) -> R<()> {
@@ -217,6 +313,18 @@ impl Store {
         self.run(|c| c.execute("DELETE FROM records WHERE at<?1", [now() - 30 * 86400]))
             .await
     }
+    pub async fn claim_simple(&self, chat: String, seconds: u64) -> R<bool> {
+        self.run(move |c| {
+            let ts = now();
+            c.execute(
+                "INSERT INTO simple_cooldown(chat,at) VALUES (?1,?2)
+             ON CONFLICT(chat) DO UPDATE SET at=excluded.at WHERE simple_cooldown.at<=?3",
+                params![chat, ts, ts - seconds as i64],
+            )
+            .map(|n| n == 1)
+        })
+        .await
+    }
     pub async fn auto_frequency(&self, chat: String) -> R<(i64, i64, i64)> {
         self.run(move |c| {
             let ts = now();
@@ -226,11 +334,16 @@ impl Store {
                 params![chat,ts],|r| Ok((r.get(0)?,r.get(1)?)))?;
             // An inbound message left unanswered ends the streak. Called before
             // recording the current inbound row. Drafts and snapshots don't count.
-            let mut stmt = c.prepare("SELECT kind FROM records WHERE chat=?1 AND kind IN ('received','sent') ORDER BY seq DESC LIMIT 2001")?;
+            // A new conversation after five minutes of silence starts a fresh streak.
+            let mut stmt = c.prepare("SELECT kind,at FROM records WHERE chat=?1 AND kind IN ('received','sent') ORDER BY seq DESC LIMIT 2001")?;
             let mut streak = 0;
             let mut unanswered = false;
-            for kind in stmt.query_map([chat], |row| row.get::<_,String>(0))? {
-                if kind?=="received" {
+            let mut previous=ts;
+            for entry in stmt.query_map([chat], |row| Ok((row.get::<_,String>(0)?,row.get::<_,i64>(1)?)))? {
+                let (kind,at)=entry?;
+                if previous-at>300 {break;}
+                previous=at;
+                if kind=="received" {
                     if unanswered || streak==0 { break; }
                     unanswered=true;
                 } else {
@@ -327,9 +440,32 @@ mod tests {
             s.recent(chat.into(), "a".into(), 10).await.unwrap()["items"][0]["sender"],
             "成员"
         );
+        s.open()
+            .unwrap()
+            .execute("UPDATE records SET at=at-301", [])
+            .unwrap();
+        assert_eq!(s.auto_frequency(chat.into()).await.unwrap().2, 0);
+        s.open()
+            .unwrap()
+            .execute("UPDATE records SET at=at+301", [])
+            .unwrap();
         s.note(chat.into(), "received", "d".into()).await.unwrap();
         assert_eq!(s.auto_frequency(chat.into()).await.unwrap().2, 0);
         assert_eq!(s.auto_frequency("别群".into()).await.unwrap().1, 0);
+    }
+    #[tokio::test]
+    async fn simple_cooldown_is_local_and_durable() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::init(d.path().into()).unwrap();
+        assert!(s.claim_simple("甲".into(), 120).await.unwrap());
+        let s = Store::init(d.path().into()).unwrap();
+        assert!(!s.claim_simple("甲".into(), 120).await.unwrap());
+        assert!(s.claim_simple("乙".into(), 120).await.unwrap());
+        s.open()
+            .unwrap()
+            .execute("UPDATE simple_cooldown SET at=at-121", [])
+            .unwrap();
+        assert!(s.claim_simple("甲".into(), 120).await.unwrap());
     }
     #[tokio::test]
     async fn reserve_once_and_recover() {
@@ -369,6 +505,37 @@ mod tests {
             s.recent("".into(), "".into(), 20).await.unwrap()["items"],
             json!([])
         );
+    }
+    #[tokio::test]
+    async fn migrate_old_rule_preserve_overrides_and_reopen() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::init(d.path().into()).unwrap();
+        let old = json!({"mode":"auto","strategy":"persona","chat":"甲","trigger":"","self_name":"昵称","cooldown":120});
+        s.open()
+            .unwrap()
+            .execute(
+                "INSERT INTO config(k,v) VALUES('rule',?1)",
+                [old.to_string()],
+            )
+            .unwrap();
+        let mut r = s.rule().await.unwrap();
+        assert_eq!(r.self_name, "昵称");
+        r.chat = "乙".into();
+        r.policy = json!({"semantic":true,"followup_seconds":120,"threshold":60});
+        s.save(&r).await.unwrap();
+        let s = Store::init(d.path().into()).unwrap();
+        assert_eq!(s.rules().await.unwrap().len(), 2);
+        assert_eq!(s.for_chat("乙").await.unwrap().unwrap().policy, r.policy);
+        assert!(s.for_chat("甲").await.unwrap().unwrap().policy.is_null());
+        r.policy = json!({"semantic_low":56,"semantic_high":30});
+        assert!(s.save(&r).await.is_err());
+        assert_eq!(
+            s.for_chat("乙").await.unwrap().unwrap().policy["threshold"],
+            60
+        );
+        s.save_rules(&[]).await.unwrap();
+        assert!(s.rules().await.unwrap().is_empty());
+        assert_eq!(s.rule().await.unwrap().mode, "off");
     }
     #[tokio::test]
     async fn history_and_rules() {

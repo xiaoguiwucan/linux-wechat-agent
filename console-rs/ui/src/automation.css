@@ -138,6 +138,143 @@
   min-width: 0;
   padding: 21px 22px;
 }
+.au-list {
+  margin-bottom: 14px;
+}
+.au-list > .au-head,
+.au-list h3 {
+  flex-wrap: wrap;
+}
+.au-list > p,
+.au-sim > p,
+.au-advanced small,
+.au-custom > small {
+  font-size: 12px;
+  color: var(--muted);
+  display: block;
+  line-height: 1.65;
+  margin-top: 7px;
+}
+.au-roster {
+  margin-top: 15px;
+  display: grid;
+  gap: 9px;
+  grid-template-columns: repeat(auto-fill, minmax(min(190px, 100%), 1fr));
+  max-height: 235px;
+  overflow-y: auto;
+  padding: 1px;
+}
+.au-root .au-roster button {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-start;
+  padding: 11px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+  min-width: 0;
+  gap: 3px;
+}
+.au-roster strong {
+  font-weight: 600;
+}
+.au-root .au-roster button:focus-visible {
+  outline-offset: -2px;
+}
+.au-root .au-roster button[aria-pressed='true'] {
+  border-color: var(--green);
+  background: var(--au-tint);
+}
+.au-root .au-roster button:hover {
+  border-color: var(--green);
+}
+.au-root .au-roster small[data-mode='auto'] {
+  color: #a95d13;
+}
+.au-root .au-roster small[data-mode='draft'] {
+  color: var(--green);
+}
+.au-root .au-remove,
+.au-root .au-custom button {
+  font-size: 12px;
+  color: var(--green);
+}
+.au-root .au-remove {
+  color: var(--au-action);
+}
+.au-policy > .au-head {
+  margin-bottom: 14px;
+}
+.au-custom,
+.au-advanced,
+.au-result {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+.au-custom .au-fields,
+.au-custom .au-instruction,
+.au-sim > label {
+  margin-top: 13px;
+}
+.au-advanced .au-head label,
+.au-root .au-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.au-root .au-check {
+  cursor: pointer;
+  min-height: 28px;
+}
+.au-check input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  flex: none;
+  accent-color: var(--green);
+}
+.au-advanced .au-head .input {
+  width: auto;
+}
+.au-advanced summary {
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.au-advanced summary svg {
+  vertical-align: middle;
+  margin-right: 7px;
+}
+.au-advanced summary::marker,
+.au-advanced svg {
+  color: var(--green);
+}
+.au-root .au-sim textarea {
+  line-height: 1.6;
+  resize: vertical;
+}
+.au-sim > .btn {
+  margin-top: 12px;
+  width: 100%;
+}
+.au-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.au-tags span {
+  padding: 2px 7px;
+  background: var(--bg);
+  color: var(--muted);
+  font-size: 12px;
+  margin-top: 9px;
+  border-radius: 6px;
+}
 .au-head,
 .au-instruction > span,
 .au-drafts li > div,

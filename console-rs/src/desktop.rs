@@ -11,6 +11,7 @@ use reqwest::{redirect::Policy, Client, Url};
 use serde_json::{json, Value};
 use tokio::{sync::RwLock, time::sleep};
 
+pub(crate) use tree::{session_hint, Hint};
 use tree::{Frame, Window};
 
 const MAX_RESPONSE: usize = 8 * 1024 * 1024;
@@ -188,6 +189,53 @@ impl Desktop {
             }
         }
         Err("切换后无法确认目标会话，已停止操作".into())
+    }
+
+    /// Background monitoring may only click a still-visible, unchanged row.
+    /// Unlike manual open, this has no search fallback and protects both editors.
+    pub(crate) async fn inspect_session(
+        &self,
+        observed: &Value,
+        name: &str,
+    ) -> Result<Value, String> {
+        validate_name(name)?;
+        let source = observed["active"].as_str().ok_or("当前群不可用")?;
+        let row = observed["sessions"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["name"] == name))
+            .ok_or(NOT_VISIBLE)?;
+        let _write = self.lock.write().await;
+        let client = self.endpoint()?;
+        let initial = client.frame(None).await?;
+        initial.require_group(source)?;
+        initial.require_empty()?;
+        let target = initial.session(name)?;
+        if target.selected
+            || json!(target) != *row
+            || crate::workspace::revision(&initial.summary())
+                != crate::workspace::revision(observed)
+        {
+            return Err("当前群或目标预览已改变，取消切换".into());
+        }
+        let point = target.point.ok_or("目标会话不可点击")?;
+        let pin = &initial.window;
+        client.tool(pin, "click", json!({"at":point})).await?;
+        for ms in [70, 140, 250, 400, 600] {
+            sleep(Duration::from_millis(ms)).await;
+            let current = client.frame(Some(pin)).await?;
+            current.ready()?;
+            if current.matches(name) {
+                current.require_group(name)?;
+                current.require_empty()?;
+                return Ok(current.summary());
+            }
+            if current.matches(source) {
+                current.require_empty()?;
+            } else if current.summary()["verified"] == true {
+                return Err("切换时打开了其他会话，已停止监听本轮".into());
+            }
+        }
+        Err("未能确认目标群，已停止本轮切换".into())
     }
 
     #[cfg(test)]

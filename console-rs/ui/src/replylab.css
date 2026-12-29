@@ -1,0 +1,327 @@
+.lab-root {
+  container: lab / inline-size;
+  --lab-tint: color-mix(in srgb, var(--green) 8%, var(--card));
+  font-size: 14px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  color: var(--ink);
+}
+.lab-root fieldset {
+  padding: 0;
+  border: none;
+  margin: 0;
+  min-width: 0;
+}
+.lab-root
+  :is(
+    button,
+    a,
+    h3,
+    .lab-head,
+    .lab-date,
+    .lab-filter,
+    .lab-actions,
+    .lab-row,
+    .lab-score,
+    .lab-check,
+    .lab-warning,
+    .lab-ok
+  ) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.lab-root :is(button, a) {
+  justify-content: center;
+  font-weight: 550;
+  white-space: nowrap;
+  font-size: 13px;
+}
+.lab-root :is(button:disabled, input:disabled, textarea:disabled, select:disabled) {
+  opacity: 0.53;
+  cursor: not-allowed;
+}
+.lab-root svg {
+  flex: none;
+  stroke-width: 1.8;
+}
+.lab-root h3 {
+  font-size: 16px;
+  font-weight: 650;
+}
+.lab-root :is(h3 svg, .lab-head button, a, .lab-ok) {
+  color: var(--green);
+}
+.lab-root :is(p, small) {
+  display: block;
+  color: var(--muted);
+  font-size: 13px;
+  margin: 9px 0 0;
+}
+.lab-root small {
+  font-size: 12px;
+  margin-top: 5px;
+}
+.lab-root a {
+  display: inline-flex;
+  padding: 0 2px;
+}
+.lab-root a:hover {
+  text-decoration: underline;
+}
+.lab-side a {
+  margin-top: 12px;
+}
+.lab-root .lab-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  padding: 5px;
+  margin-bottom: 16px;
+  gap: 3px;
+  width: min(460px, 100%);
+}
+.lab-tabs button {
+  min-height: 39px;
+  border-radius: 9px;
+  color: var(--muted);
+}
+.lab-tabs button[aria-pressed='true'] {
+  background: var(--lab-tint);
+  color: var(--green);
+  font-weight: 650;
+}
+.lab-grid,
+.lab-main,
+.lab-side {
+  display: grid;
+  gap: 16px;
+  align-items: start;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+.lab-grid {
+  grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr);
+}
+.lab-root .lab-card {
+  min-width: 0;
+  padding: 20px 22px;
+}
+.lab-root :is(.lab-head, .lab-filter, .lab-row) {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.lab-root .lab-head button {
+  padding: 3px 0;
+  font-size: 12px;
+}
+.lab-root .lab-head small {
+  margin: 0;
+}
+.lab-root label {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 550;
+  margin-top: 13px;
+}
+.lab-root .lab-head label {
+  margin: 0;
+}
+.lab-root fieldset > .lab-head,
+.lab-root .lab-date,
+.lab-root .lab-filter {
+  margin-top: 16px;
+}
+.lab-root :is(.lab-date, .lab-actions, .lab-filter) {
+  flex-wrap: wrap;
+}
+.lab-root .lab-date {
+  align-items: end;
+}
+.lab-root .lab-date label,
+.lab-root .lab-filter .input {
+  flex: 1 1 150px;
+  margin: 0;
+}
+.lab-root :is(.lab-check, .lab-filter label) {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+}
+.lab-filter label {
+  margin: 0;
+}
+.lab-root input[type='checkbox'] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--green);
+  margin: 0;
+}
+.lab-root .input {
+  width: 100%;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 400;
+  min-height: 40px;
+}
+.lab-root select {
+  text-overflow: ellipsis;
+}
+.lab-root .lab-head + .input,
+.lab-root fieldset > .input {
+  margin-top: 8px;
+}
+.lab-root textarea {
+  line-height: 1.6;
+  resize: vertical;
+}
+.lab-root .lab-actions {
+  justify-content: flex-end;
+  margin-top: 16px;
+}
+.lab-root .btn.lab-send {
+  background: var(--card);
+  color: #ac4535;
+  border-color: #ebc4ba;
+}
+.lab-root .btn.lab-send:hover:enabled {
+  background: #fff6ef;
+}
+.lab-root .lab-score {
+  gap: 19px;
+  margin: 14px 0;
+  padding: 14px 16px;
+  background: var(--lab-tint);
+  border-radius: 10px;
+}
+.lab-score strong {
+  font-size: 28px;
+  color: var(--green);
+  font-variant-numeric: tabular-nums;
+}
+.lab-root .lab-score strong small {
+  display: inline;
+  font-size: 16px;
+  font-weight: 500;
+}
+.lab-score div small {
+  margin-top: 0;
+}
+.lab-row {
+  border-top: 1px solid var(--line);
+  padding: 8px 0;
+  font-size: 13px;
+}
+.lab-row b {
+  font-variant-numeric: tabular-nums;
+}
+.lab-outbox details {
+  padding: 13px 0 0;
+  margin: 13px 0 0;
+  border-top: 1px solid var(--line);
+}
+.lab-outbox summary {
+  list-style: none;
+  cursor: pointer;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto 15px;
+  align-items: center;
+  column-gap: 6px;
+  font-size: 13px;
+}
+.lab-outbox summary::-webkit-details-marker {
+  display: none;
+}
+.lab-outbox summary small {
+  grid-column: 1/-1;
+}
+.lab-outbox summary span {
+  font-size: 12px;
+  color: var(--green);
+}
+.lab-outbox summary b {
+  font-weight: 600;
+}
+.lab-outbox details[open] summary svg {
+  transform: rotate(90deg);
+}
+.lab-root .lab-copy {
+  border-radius: 10px;
+  padding: 13px 15px;
+  margin: 12px 0;
+  white-space: pre-wrap;
+  background: var(--bg);
+  max-height: 42vh;
+  overflow: auto;
+}
+.lab-root :is(.lab-warning, .lab-issue, [data-failed='true']) {
+  color: #ad4431;
+}
+.lab-root .lab-at {
+  color: #2862b7;
+  font-weight: 570;
+}
+.lab-root .lab-ok {
+  margin-bottom: 10px;
+}
+.lab-root .lab-review {
+  margin: auto;
+  background: var(--card);
+  color: var(--ink);
+  width: min(485px, calc(100vw - 30px));
+  max-height: 90dvh;
+  padding: 23px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  box-shadow: 0 18px 75px #17362428;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.lab-review::backdrop {
+  background: #112d2566;
+}
+.lab-pending {
+  position: fixed;
+  z-index: 80;
+  inset: auto 16px 20px;
+  margin: auto;
+  width: fit-content;
+  max-width: calc(100vw - 32px);
+  padding: 12px 16px;
+  color: #fff;
+  background: #214b41;
+  border-radius: 10px;
+}
+@container lab (max-width:800px) {
+  .lab-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .lab-root .lab-card {
+    padding: 17px;
+  }
+  .lab-grid,
+  .lab-main,
+  .lab-side {
+    gap: 13px;
+  }
+}
+@container lab (max-width:470px) {
+  .lab-root .lab-tabs button {
+    flex-direction: column;
+    gap: 3px;
+    min-height: 55px;
+    font-size: 12px;
+  }
+  .lab-root .lab-actions button {
+    flex: 1 1 auto;
+    min-height: 40px;
+  }
+  .lab-root .lab-head h3 {
+    font-size: 15px;
+  }
+  .lab-root .lab-review {
+    padding: 18px;
+  }
+}

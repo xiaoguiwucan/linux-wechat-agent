@@ -364,6 +364,65 @@ fn native_mention_name(text: &str) -> Option<&str> {
     Some(name)
 }
 
+fn valid_sender(name: &str) -> bool {
+    !name.is_empty() && !name.contains([':', '：']) && !name.starts_with('[')
+}
+
+// A sidebar hint may justify one inspection, never a reply. Always compare it
+// with the independently projected sender and transcript after selecting a row.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Hint {
+    pub sender: String,
+    pub body: String,
+}
+
+pub(crate) fn session_hint(raw: &str, self_name: &str) -> Option<(Hint, bool, bool)> {
+    let paired = MENTION_BADGES.find(raw);
+    let badge = paired.or_else(|| PREVIEW_BADGE.find(raw));
+    let line = badge.map_or(raw, |m| &raw[m.end()..]);
+    let (sender, body) = line.split_once([':', '：'])?;
+    let sender = sender.trim();
+    let body = body.trim_start_matches([' ', '\t', '　']);
+    if !single_line(line)
+        || !valid_sender(sender)
+        || sender.chars().count() > 128
+        || sender.chars().any(char::is_control)
+        || body.trim().is_empty()
+        || body.chars().count() > 2000
+        || matches!(
+            body,
+            "[图片]"
+                | "[Image]"
+                | "[视频]"
+                | "[Video]"
+                | "[语音]"
+                | "[Voice]"
+                | "[动画表情]"
+                | "[表情]"
+                | "[Sticker]"
+                | "[文件]"
+                | "[File]"
+        )
+    {
+        return None;
+    }
+    let priority = native_mention_name(body).is_some_and(|name| {
+        if self_name.is_empty() {
+            paired.is_some() && UNREAD.captures(raw).is_some_and(|m| &m[1] == "1")
+        } else {
+            name == self_name
+        }
+    });
+    Some((
+        Hint {
+            sender: sender.to_owned(),
+            body: body.to_owned(),
+        },
+        badge.is_some(),
+        priority,
+    ))
+}
+
 fn sessions(window: &Window, root: Rect, list: &Value) -> Vec<Session> {
     let mut rows = Vec::new();
     let mut counts = HashMap::new();
@@ -457,11 +516,9 @@ fn messages(
         if single_line(&last.text) && single_line(preview) {
             let prefix = preview.strip_suffix(&last.text).unwrap_or("").trim_end();
             if let Some(sender) = prefix.strip_suffix([':', '：']).map(str::trim) {
-                if !sender.is_empty() && !sender.contains([':', '：']) && !sender.starts_with('[')
-                {
+                if at_bottom && valid_sender(sender) {
                     last.sender = sender.to_owned();
                     if group
-                        && at_bottom
                         && paired.is_some()
                         && session.unread == 1
                         && !matches!(sender, "我" | "自己" | "Me" | "You")

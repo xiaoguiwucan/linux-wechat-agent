@@ -1,0 +1,419 @@
+.panel-MemoryHub {
+  display: grid;
+  gap: 16px;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.panel-MemoryHub * {
+  min-width: 0;
+}
+.panel-MemoryHub .panel {
+  padding: 20px;
+}
+.panel-MemoryHub :is(input:not([type='checkbox']), textarea, select) {
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: white;
+  font: inherit;
+  padding: 10px;
+  width: 100%;
+  color: inherit;
+}
+.panel-MemoryHub :is(textarea, select) {
+  max-width: 100%;
+}
+.panel-MemoryHub :is(input[type='checkbox']) {
+  accent-color: var(--green);
+  width: 16px;
+  height: 16px;
+}
+.panel-MemoryHub button:not(.btn) {
+  color: inherit;
+  font: inherit;
+  border: 1px solid transparent;
+  background: transparent;
+  padding: 8px;
+  border-radius: 9px;
+  cursor: pointer;
+}
+.panel-MemoryHub button:not(.btn):hover {
+  background: #f3f8f6;
+}
+.panel-MemoryHub button.active,
+.panel-MemoryHub button[aria-pressed='true'] {
+  color: var(--green);
+  border-color: #b3dfcc;
+  background: #e9f6ef;
+}
+.mh-toolbar,
+.mh-toolbar-btns,
+.mh-settings-head,
+.mh-config-btns,
+.mh-actions,
+.mh-switch,
+.mh-select,
+.mh-chips,
+.mh-hero,
+.mh-fact-meta,
+.mh-graph-head,
+.mh-search,
+.mh-tabs,
+.mh-tab,
+.mh-layer,
+.mh-stat,
+.mh-inline,
+.mh-person-top,
+.mh-person-foot,
+.mh-filter-chips,
+.mh-story-head,
+.mh-seg,
+.mh-focus-item,
+.mh-editor-head,
+.mh-config header,
+.mh-auto-status,
+.mh-block-title,
+.mh-settings-head strong {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+}
+.mh-toolbar,
+.mh-settings-head,
+.mh-story-head,
+.mh-graph-head,
+.mh-config header,
+.mh-editor-head {
+  justify-content: space-between;
+}
+.mh-select,
+.mh-search,
+.mh-stat,
+.mh-layer,
+.mh-tab,
+.mh-focus-item {
+  flex-wrap: nowrap;
+}
+.mh-select {
+  width: min(300px, 100%);
+}
+.mh-search {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 0 10px;
+}
+.panel-MemoryHub .mh-search input:not([type='checkbox']) {
+  border: none;
+  padding-left: 0;
+}
+.mh-stats,
+.mh-layer-flow,
+.mh-config-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(185px, 100%), 1fr));
+  gap: 12px;
+}
+.mh-stat {
+  border: 1px solid var(--line);
+  border-radius: 15px;
+  background: white;
+  padding: 16px;
+  gap: 13px;
+}
+.mh-stat-icon,
+.mh-layer-icon,
+.mh-avatar {
+  color: var(--green);
+  background: #ebf7f1;
+  border-radius: 12px;
+  width: 38px;
+  height: 38px;
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+.mh-stat:nth-child(2) .mh-stat-icon,
+.mh-avatar.t1 {
+  background: #eff3ff;
+  color: #536bb0;
+}
+.mh-stat:nth-child(3) .mh-stat-icon,
+.mh-avatar.t2 {
+  background: #fff5e6;
+  color: #946122;
+}
+.mh-stat:nth-child(4) .mh-stat-icon,
+.mh-avatar.t3 {
+  background: #f3efff;
+  color: #7352ac;
+}
+.mh-stat strong {
+  display: block;
+  font-size: 24px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+.mh-stat small,
+.mh-muted,
+.mh-settings-head span,
+.mh-person-foot,
+.mh-note,
+.mh-quote-meta,
+.mh-fact-meta,
+.mh-story-time,
+.mh-layer-text span,
+.mh-auto-status,
+.mh-person-name span,
+.mh-focus-item span {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.7;
+}
+.mh-person-foot,
+.mh-fact-meta,
+.mh-auto-status {
+  display: flex;
+}
+.mh-tabs {
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 9px;
+}
+.panel-MemoryHub .mh-tab {
+  font-weight: 600;
+  padding: 9px 13px;
+}
+.mh-tab small,
+.mh-pill,
+.mh-badge,
+.mh-chip {
+  font-size: 12px;
+  border-radius: 8px;
+  color: var(--green);
+  padding: 3px 8px;
+  background: #ecf7f1;
+}
+.mh-split,
+.mh-graph-wrap {
+  display: grid;
+  grid-template-columns: minmax(275px, 34%) minmax(0, 1fr);
+  align-items: start;
+  gap: 15px;
+}
+.mh-person-list,
+.mh-lanes,
+.mh-focus {
+  max-height: 680px;
+  overflow: auto;
+}
+.mh-person,
+.mh-fact-card,
+.mh-focus-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  margin-top: 6px;
+}
+.mh-focus-item {
+  display: flex;
+}
+.mh-person.off,
+.mh-fact-card.off {
+  opacity: 0.65;
+}
+.mh-focus-item .mh-avatar,
+.mh-person .mh-avatar {
+  border-radius: 50%;
+}
+.mh-grow {
+  margin-left: auto;
+}
+.mh-clamp {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.mh-hero-text h3,
+.mh-layer h4,
+.mh-story h4,
+.mh-block-title {
+  margin: 0;
+}
+.mh-block,
+.mh-actions,
+.mh-editor,
+.mh-config-grid,
+.mh-story-body,
+.mh-lane {
+  margin-top: 16px;
+  border-top: 1px solid var(--line);
+  padding-top: 16px;
+}
+.mh-block-body,
+.mh-field,
+.mh-cfield,
+.mh-facts,
+.mh-fact-bar,
+.mh-layers,
+.mh-editor,
+.mh-kv {
+  display: grid;
+  gap: 12px;
+}
+.mh-block-body {
+  margin-top: 10px;
+  line-height: 1.7;
+}
+.mh-field,
+.mh-cfield {
+  font-size: 13px;
+  gap: 6px;
+}
+.mh-kv {
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+}
+.mh-kv dd {
+  margin: 0;
+}
+.mh-kv dt {
+  color: var(--muted);
+}
+.mh-obj,
+.mh-uids,
+.mh-mono {
+  white-space: pre-wrap;
+  overflow: auto;
+}
+.mh-empty,
+.mh-loading {
+  display: grid;
+  justify-items: center;
+  text-align: center;
+  padding: 48px 12px;
+  color: var(--muted);
+  gap: 10px;
+}
+.mh-story-list,
+.mh-edge-list,
+.mh-quotes {
+  list-style: none;
+  padding: 0;
+}
+.mh-story {
+  display: grid;
+  grid-template-columns: 120px 1fr;
+  gap: 16px;
+}
+.mh-story-time {
+  padding-top: 30px;
+}
+.mh-story-body {
+  line-height: 1.75;
+}
+.mh-graph-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 540px;
+}
+.mh-node {
+  cursor: pointer;
+  fill: #deeee8;
+  stroke: #acd8c7;
+}
+.mh-node.center {
+  fill: #bcead1;
+}
+.mh-edge {
+  stroke: #d2ded9;
+}
+.mh-node-label,
+.mh-node-init,
+.mh-edge-label {
+  stroke: none;
+  fill: #24493d;
+  text-anchor: middle;
+  font-size: 9px;
+}
+.mh-edge-label {
+  font-size: 7px;
+  fill: #647874;
+}
+.mh-edge-list li {
+  padding: 6px 0;
+  border-top: 1px solid var(--line);
+}
+.mh-spin {
+  animation: mhspin 0.9s linear infinite;
+}
+@keyframes mhspin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+@media (max-width: 960px) {
+  .mh-split,
+  .mh-graph-wrap {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .mh-person-list,
+  .mh-lanes,
+  .mh-focus {
+    max-height: 340px;
+  }
+}
+@media (max-width: 600px) {
+  .mh-stats,
+  .mh-layer-flow {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .mh-stat,
+  .panel-MemoryHub .mh-layer {
+    align-items: start;
+    flex-direction: column;
+    padding: 12px;
+    gap: 6px;
+  }
+  .mh-stat-icon {
+    width: 30px;
+    height: 30px;
+  }
+  .mh-tabs {
+    gap: 2px;
+  }
+  .panel-MemoryHub .mh-tab {
+    padding: 7px;
+    font-size: 13px;
+  }
+  .mh-story {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+  .panel-MemoryHub .panel {
+    padding: 14px;
+  }
+}
+
+.panel-MemoryHub .mh-stat,
+.panel-MemoryHub .mh-layer {
+  color: inherit;
+  background: white;
+}
+.mh-layer-text {
+  flex: 1;
+}
+.mh-layer-text p {
+  font-size: 12px;
+  line-height: 1.55;
+  margin: 4px 0 0;
+  color: var(--muted);
+}
+.mh-layer b {
+  color: var(--green);
+}
+.panel-MemoryHub .mh-tab.active {
+  background: #e6f5ed;
+  color: var(--green);
+}

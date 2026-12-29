@@ -351,7 +351,8 @@ async fn compatibility_headers_are_isolated_in_both_directions() {
         .call(get_request("/api/redirect"), StatusCode::TEMPORARY_REDIRECT)
         .await;
     assert!(!h.contains_key(header::LOCATION));
-    let (_, html) = f.call(get_request("/classic"), StatusCode::OK).await;
-    assert!(html.contains("返回工作台"));
+    for path in ["/classic", "/classic/", "/styles.css", "/app.js"] {
+        f.call(get_request(path), StatusCode::NOT_FOUND).await;
+    }
     server.abort();
 }
