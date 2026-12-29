@@ -1,0 +1,286 @@
+//! Direct Pelorus control. Treat the UI as untrusted, changing input. No
+//! desktop write is replayed, even if the HTTP outcome is unknown.
+
+#[cfg(test)]
+mod tests;
+mod tree;
+
+use std::{env, fs, sync::Arc, time::Duration};
+
+use reqwest::{redirect::Policy, Client, Url};
+use serde_json::{json, Value};
+use tokio::{sync::RwLock, time::sleep};
+
+use tree::{Frame, Window};
+
+const MAX_RESPONSE: usize = 8 * 1024 * 1024;
+/// This error is returned only before any UI action, so an exact-name search
+/// may be attempted by an independent controller.
+pub const NOT_VISIBLE: &str = "未在可见会话中找到该名称";
+const UNCERTAIN: &str = "微信提交结果不明，请到原群核对，勿重复发送";
+
+struct Endpoint {
+    http: Client,
+    base: String,
+    user: String,
+    password: String,
+}
+
+impl Endpoint {
+    fn from_env() -> Result<Self, String> {
+        let base =
+            env::var("PELORUS_BASE_URL").unwrap_or_else(|_| "http://wechat-selkies:3000".into());
+        let user = env::var("PELORUS_USER").unwrap_or_default();
+        let password = match env::var("PELORUS_PASSWORD_FILE") {
+            Ok(file) if !file.is_empty() => fs::read_to_string(file)
+                .map_err(|_| "无法读取 Pelorus 密码文件")?
+                .trim_end_matches(['\r', '\n'])
+                .to_owned(),
+            _ => env::var("PELORUS_PASSWORD").unwrap_or_default(),
+        };
+        let timeout = env::var("PELORUS_TIMEOUT").unwrap_or_else(|_| "5".into());
+        let timeout: f64 = timeout.parse().map_err(|_| "Pelorus 超时时间无效")?;
+        if !timeout.is_finite() || !(0.05..=60.0).contains(&timeout) {
+            return Err("Pelorus 超时时间无效".into());
+        }
+        Self::new(
+            &base,
+            if user.is_empty() { "abc".into() } else { user },
+            password,
+            Duration::from_secs_f64(timeout),
+        )
+    }
+
+    fn new(base: &str, user: String, password: String, timeout: Duration) -> Result<Self, String> {
+        let url = Url::parse(base).map_err(|_| "Pelorus 地址无效")?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.has_host()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err("Pelorus 地址无效".into());
+        }
+        if user.is_empty() || user.contains(':') || password.is_empty() {
+            return Err("请先配置 Pelorus 登录信息".into());
+        }
+        let base = url.as_str().trim_end_matches('/');
+        let base = base.strip_suffix("/api/pelorus").unwrap_or(base);
+        let http = Client::builder()
+            .no_proxy()
+            .redirect(Policy::none())
+            .retry(reqwest::retry::never())
+            .timeout(timeout)
+            .build()
+            .map_err(|_| "无法初始化 Pelorus 客户端")?;
+        Ok(Self {
+            http,
+            base: format!("{base}/api/pelorus"),
+            user,
+            password,
+        })
+    }
+
+    async fn request(&self, path: &str, payload: Option<Value>) -> Result<Value, String> {
+        let url = format!("{}{path}", self.base);
+        let req = match payload {
+            Some(body) => self.http.post(url).json(&body),
+            None => self.http.get(url),
+        };
+        let mut response = req
+            .basic_auth(&self.user, Some(&self.password))
+            .send()
+            .await
+            .map_err(|_| "Pelorus 连接失败或超时")?;
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(format!("Pelorus HTTP {}", response.status().as_u16()));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| "Pelorus 响应中断")? {
+            if bytes.len() + chunk.len() > MAX_RESPONSE {
+                return Err("Pelorus 响应超过大小限制".into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&bytes).map_err(|_| "Pelorus 响应格式无效".into())
+    }
+
+    async fn window(&self) -> Result<Window, String> {
+        Window::parse(&self.request("/desktop", None).await?)
+    }
+
+    async fn frame(&self, pin: Option<&Window>) -> Result<Frame, String> {
+        let window = self.window().await?;
+        if let Some(initial) = pin {
+            window.require_same(initial)?;
+        }
+        let path = format!("/window/{}/tree", window.id);
+        Frame::parse(window, &self.request(&path, None).await?)
+    }
+
+    async fn tool(&self, window: &Window, name: &str, arguments: Value) -> Result<(), String> {
+        // Window geometry and focus can change while AT-SPI enumerates rows.
+        self.window().await?.require_same(window)?;
+        let body = json!({"name":name,"arguments":arguments});
+        let reply = self.request("/tool", Some(body)).await?;
+        if reply["failed"] != false || !reply["text"].is_string() {
+            return Err("微信桌面操作未确认".into());
+        }
+        Ok(())
+    }
+}
+
+/// Clones share the HTTP pool and the desktop lock. Polls never see a
+/// half-composed message during an open/send operation in this service.
+#[derive(Clone)]
+pub struct Desktop {
+    endpoint: Arc<Result<Endpoint, String>>,
+    lock: Arc<RwLock<()>>,
+}
+
+impl Desktop {
+    // HTTP route tests must never load actual credentials or dispatch input.
+    #[cfg(test)]
+    pub(crate) fn offline() -> Self {
+        Self {
+            endpoint: Arc::new(Err("模拟桌面未启用".into())),
+            lock: Arc::new(RwLock::new(())),
+        }
+    }
+
+    pub fn from_env() -> Self {
+        Self {
+            endpoint: Arc::new(Endpoint::from_env()),
+            lock: Arc::new(RwLock::new(())),
+        }
+    }
+
+    fn endpoint(&self) -> Result<&Endpoint, String> {
+        self.endpoint.as_ref().as_ref().map_err(Clone::clone)
+    }
+
+    pub async fn snapshot(&self) -> Result<Value, String> {
+        let _read = self.lock.read().await;
+        Ok(self.endpoint()?.frame(None).await?.summary())
+    }
+
+    pub async fn open(&self, name: &str) -> Result<Value, String> {
+        validate_name(name)?;
+        let _write = self.lock.write().await;
+        let client = self.endpoint()?;
+        let initial = client.frame(None).await?;
+        initial.ready()?;
+        let target = initial.session(name)?;
+        if target.selected && initial.matches(name) {
+            return Ok(initial.opened("current_chat"));
+        }
+        let point = target.point.ok_or("会话控件不在可点击区域")?;
+        client
+            .tool(&initial.window, "click", json!({"at":point}))
+            .await?;
+        for ms in [70, 140, 250, 400, 600] {
+            sleep(Duration::from_millis(ms)).await;
+            let current = client.frame(Some(&initial.window)).await?;
+            current.ready()?;
+            if current.matches(name) {
+                return Ok(current.opened("session_list"));
+            }
+        }
+        Err("切换后无法确认目标会话，已停止操作".into())
+    }
+
+    #[cfg(test)]
+    async fn send(&self, name: &str, body: &str) -> Result<Value, String> {
+        let revision = crate::workspace::revision(&self.snapshot().await?);
+        self.send_checked(name, body, &revision).await
+    }
+
+    /// The recipient must already be the selected, uniquely verified group.
+    /// Err means Return was never attempted. After Return, even a transport
+    /// error is reported as uncertain and must not trigger a retry.
+    pub async fn send_checked(
+        &self,
+        name: &str,
+        body: &str,
+        expected_revision: &str,
+    ) -> Result<Value, String> {
+        validate_name(name)?;
+        if body.trim().is_empty()
+            || body.chars().count() > 4000
+            || body
+                .chars()
+                .any(|c| c == '\u{fffc}' || c.is_control() && c != '\n')
+        {
+            return Err("请输入 1 到 4000 字的纯文本消息".into());
+        }
+        let _write = self.lock.write().await;
+        let client = self.endpoint()?;
+        let check_chat = |f: &Frame| -> Result<(), String> {
+            f.require_group(name)?;
+            if crate::workspace::revision(&f.summary()) != expected_revision {
+                return Err("群成员或消息已变化，未提交消息，请核对会话和草稿".into());
+            }
+            Ok(())
+        };
+        let mut frame = client.frame(None).await?;
+        check_chat(&frame)?;
+        frame.require_empty()?;
+        let pin = frame.window.clone();
+        if !frame.editor_focused() {
+            let point = frame.editor_point()?;
+            client.tool(&pin, "click", json!({"at":point})).await?;
+            frame = client.frame(Some(&pin)).await?;
+            check_chat(&frame)?;
+            frame.require_empty()?;
+        }
+        if !frame.editor_focused() {
+            return Err("消息输入框没有获得焦点，未输入消息".into());
+        }
+        client
+            .tool(&pin, "type", json!({"text":body,"replace":false}))
+            .await
+            .map_err(|_| "输入结果未确认，未提交消息，请检查草稿")?;
+        let before = client.frame(Some(&pin)).await?;
+        check_chat(&before)?;
+        before.require_draft(body)?;
+        let unknown = || {
+            json!({
+                "ok":false, "confirmed":false, "uncertain":true, "error":UNCERTAIN
+            })
+        };
+        if client
+            .tool(&pin, "key", json!({"keys":"Return"}))
+            .await
+            .is_err()
+        {
+            return Ok(unknown());
+        }
+        // Only poll read-only endpoints from here. A cleared editor by itself
+        // cannot confirm that the intended text appeared in this conversation.
+        for ms in [80, 150, 300, 500, 750] {
+            sleep(Duration::from_millis(ms)).await;
+            let Ok(after) = client.frame(Some(&pin)).await else {
+                return Ok(unknown());
+            };
+            if after.require_group(name).is_err() {
+                return Ok(unknown());
+            }
+            if after.require_empty().is_ok() && after.has_new_echo(&before, body) {
+                return Ok(json!({
+                    "ok":true, "confirmed":true, "uncertain":false, "sent":true,
+                    "confirmed_by":"desktop_echo", "input_cleared":true,
+                    "window_id":pin.id
+                }));
+            }
+        }
+        Ok(unknown())
+    }
+}
+
+fn validate_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.trim() != name || name.chars().any(char::is_control) {
+        return Err("请提供完整的单行会话名称".into());
+    }
+    Ok(())
+}

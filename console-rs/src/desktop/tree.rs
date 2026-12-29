@@ -1,0 +1,568 @@
+//! Projection of one accessibility snapshot. Never select controls from
+//! message bodies, contact previews, embedded documents or hidden panels.
+
+use std::{collections::HashMap, sync::LazyLock};
+
+use regex::Regex;
+use serde::Serialize;
+use serde_json::{json, Value};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Rect {
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+}
+
+impl Rect {
+    fn parse(v: &Value) -> Option<Self> {
+        let [x, y, w, h] = if v.is_array() {
+            [&v[0], &v[1], &v[2], &v[3]]
+        } else {
+            [&v["x"], &v["y"], &v["w"], &v["h"]]
+        };
+        let r = Self {
+            x: x.as_i64()?,
+            y: y.as_i64()?,
+            w: w.as_i64()?,
+            h: h.as_i64()?,
+        };
+        (r.w > 0
+            && r.h > 0
+            && [r.x, r.y, r.w, r.h]
+                .iter()
+                .all(|n| i32::try_from(*n).is_ok()))
+        .then_some(r)
+    }
+
+    fn intersect(self, clip: Self) -> Option<Self> {
+        let x = self.x.max(clip.x);
+        let y = self.y.max(clip.y);
+        let w = (self.x + self.w).min(clip.x + clip.w) - x;
+        let h = (self.y + self.h).min(clip.y + clip.h) - y;
+        (w > 0 && h > 0).then_some(Self { x, y, w, h })
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct Window {
+    pub id: u32,
+    pid: Option<u64>,
+    rect: Rect,
+    scale: f64,
+    focused: bool,
+    popup: bool,
+}
+
+fn is_wechat(w: &Value) -> bool {
+    w["app_id"]
+        .as_str()
+        .is_some_and(|id| id.eq_ignore_ascii_case("wechat"))
+}
+
+fn mapped(w: &Value) -> bool {
+    w["mapped"] == true
+        && ["minimized", "other_desktop", "shaded"]
+            .iter()
+            .all(|k| w[*k] != true)
+}
+
+impl Window {
+    pub fn parse(desktop: &Value) -> Result<Self, String> {
+        let windows = desktop["windows"]
+            .as_array()
+            .filter(|_| desktop["wm"] == true)
+            .ok_or("无法读取微信桌面窗口")?;
+        let mut frames = windows.iter().filter(|w| {
+            mapped(w)
+                && is_wechat(w)
+                && matches!(w["title"].as_str(), Some("微信" | "WeChat"))
+                && w["modal"] != true
+                && w["parent"].as_u64().unwrap_or_default() == 0
+                && !matches!(w["type"].as_str(), Some("utility" | "dialog" | "popup"))
+                && Rect::parse(&w["rect"]).is_some_and(|b| b.w >= 240 && b.h >= 320)
+        });
+        let w = frames.next().ok_or("微信主窗口不可见，请检查桌面")?;
+        if frames.next().is_some() {
+            return Err("微信主窗口不唯一，已停止操作".into());
+        }
+        let id = w["id"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or("窗口编号无效")?;
+        let scale = w["scale"]
+            .as_f64()
+            .filter(|s| *s > 0.0 && *s <= 16.0)
+            .ok_or("窗口缩放比例无效")?;
+        let popup = windows.iter().any(|other| {
+            mapped(other)
+                && other["id"] != w["id"]
+                && (other["parent"] == w["id"]
+                    || (is_wechat(other)
+                        && (other["modal"] == true
+                            || matches!(
+                                other["type"].as_str(),
+                                Some("utility" | "dialog" | "popup" | "menu")
+                            ))))
+        });
+        Ok(Self {
+            id,
+            pid: w["pid"].as_u64(),
+            rect: Rect::parse(&w["rect"]).ok_or("窗口坐标无效")?,
+            scale,
+            focused: w["focused"] == true,
+            popup,
+        })
+    }
+
+    fn ready(&self) -> Result<(), String> {
+        if !self.focused {
+            return Err("微信窗口没有获得焦点，请先打开微信桌面".into());
+        }
+        if self.popup {
+            return Err("微信有弹窗，请处理后重试".into());
+        }
+        Ok(())
+    }
+
+    pub fn require_same(&self, pin: &Self) -> Result<(), String> {
+        self.ready()?;
+        if self != pin {
+            return Err("微信窗口、进程、位置或缩放发生变化，已中止操作".into());
+        }
+        Ok(())
+    }
+
+    /// AT-SPI bounds are relative to the root's logical origin, while Pelorus
+    /// expects screen pixels. Clip using the list viewport as well as the root.
+    fn point(&self, root: Rect, node: &Value, list: Option<&Value>) -> Option<[i64; 2]> {
+        let mut rect = Rect::parse(&node["bounds"])?.intersect(root)?;
+        if let Some(list) = list {
+            if !list["bounds"].is_null() {
+                rect = rect.intersect(Rect::parse(&list["bounds"])?)?;
+            }
+        }
+        let middle = |origin: i64, start: i64, size: i64, limit: i64| {
+            let low = ((start - origin) as f64 * self.scale).ceil() as i64;
+            let high = (((start + size - origin) as f64 * self.scale).ceil() as i64).min(limit);
+            (high > low).then_some((low + high) / 2)
+        };
+        Some([
+            self.rect.x + middle(root.x, rect.x, rect.w, self.rect.w)?,
+            self.rect.y + middle(root.y, rect.y, rect.h, self.rect.h)?,
+        ])
+    }
+}
+
+fn visible(node: &Value) -> bool {
+    node["states"]["showing"] == true && node["states"]["defunct"] != true
+}
+
+fn role(node: &Value) -> &str {
+    node["role"].as_str().unwrap_or_default()
+}
+
+fn name(node: &Value) -> &str {
+    node["name"].as_str().unwrap_or_default().trim()
+}
+
+fn children(node: &Value) -> impl Iterator<Item = &Value> {
+    node["children"].as_array().into_iter().flatten()
+}
+
+fn label(node: &Value) -> bool {
+    matches!(role(node), "label" | "static" | "static text" | "heading")
+}
+
+/// A Qt group title has a compound parent and two independently exposed labels.
+fn group_title(n: &Value) -> Option<(&str, u32)> {
+    let mut labels = children(n).filter(|c| visible(c) && label(c));
+    let title = name(labels.next()?);
+    let count = name(labels.next()?);
+    if title.is_empty()
+        || labels.next().is_some()
+        || name(n).replace(' ', "") != format!("{title}{count}").replace(' ', "")
+    {
+        return None;
+    }
+    let digits = count
+        .strip_prefix('(')
+        .and_then(|v| v.strip_suffix(')'))
+        .or_else(|| count.strip_prefix('（').and_then(|v| v.strip_suffix('）')))?;
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let members = digits.parse().ok()?;
+    (members > 0).then_some((title, members))
+}
+
+#[derive(Default)]
+struct Controls<'a> {
+    sessions: Vec<&'a Value>,
+    transcripts: Vec<&'a Value>,
+    editors: Vec<&'a Value>,
+    send: Vec<&'a Value>,
+    labels: Vec<&'a str>,
+    groups: Vec<(&'a str, u32)>,
+    login: bool,
+    searching: bool,
+}
+
+impl<'a> Controls<'a> {
+    fn visit(&mut self, n: &'a Value) {
+        if !visible(n) {
+            return;
+        }
+        match role(n) {
+            "list" | "list box" | "tree" | "tree table" | "table" => {
+                match name(n) {
+                    "会话" | "会话列表" | "聊天列表" | "Chats" | "Conversations" => {
+                        self.sessions.push(n)
+                    }
+                    "消息" | "消息列表" | "聊天记录" | "聊天消息" | "聊天内容" | "Messages"
+                    | "Chat history" => self.transcripts.push(n),
+                    _ => {}
+                }
+                return;
+            }
+            "list item" | "tree item" | "table row" | "table cell" | "menu" | "popup menu"
+            | "menu item" | "log" | "document web" | "document text" => return,
+            "button" | "push button" | "toggle button" | "image" => {
+                match name(n) {
+                    "二维码" | "登录" | "重新登录" | "进入微信" | "扫码登录" | "Log in"
+                    | "Log In" | "QR Code" => self.login = true,
+                    "发送" | "Send" if role(n) != "image" => self.send.push(n),
+                    _ => {}
+                }
+                return;
+            }
+            "entry" | "text" | "editable text" | "paragraph" | "search box" => {
+                if role(n) == "search box"
+                    || matches!(name(n), "搜索" | "搜索框" | "搜索联系人、群聊" | "Search")
+                {
+                    self.searching |= n["states"]["focused"] == true
+                        || n["text"].as_str().is_some_and(|s| !s.is_empty());
+                } else if n["states"]["editable"] == true && n["states"]["enabled"] == true {
+                    self.editors.push(n);
+                }
+                return;
+            }
+            _ if label(n) => {
+                self.labels.push(name(n));
+                if let Some(group) = group_title(n) {
+                    self.groups.push(group);
+                }
+                if matches!(
+                    name(n),
+                    "请使用手机微信扫码登录" | "请在手机上确认登录" | "请在手机微信上确认登录"
+                ) {
+                    self.login = true;
+                }
+                return;
+            }
+            _ => {}
+        }
+        for child in children(n) {
+            self.visit(child);
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct Session {
+    name: String,
+    pub selected: bool,
+    preview: String,
+    time: String,
+    unread: u32,
+    duplicate: bool,
+    #[serde(skip)]
+    pub point: Option<[i64; 2]>,
+}
+
+#[derive(Serialize)]
+struct Message {
+    sender: String,
+    text: String,
+    kind: &'static str,
+    // Qt exposes each message as a full-width row. Horizontal alignment
+    // and sender direction cannot be inferred from this rectangle.
+    own: Option<bool>,
+    time: String,
+}
+
+static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+    r"^(?:(?:今天|昨天|前天|周[一二三四五六日天]|星期[一二三四五六日天]|(?:[0-9]{4}年)?[0-9]{1,2}月[0-9]{1,2}日|[0-9]{2,4}[-/][0-9]{1,2}[-/][0-9]{1,2})\s*)?(?:上午|下午|晚上|凌晨|中午)?\s*(?:[01]?[0-9]|2[0-3]):[0-5][0-9]$"
+).expect("valid time regex")
+});
+static UNREAD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\[([0-9]{1,6})\+?条(?:未读(?:消息)?)?\]").expect("valid unread regex")
+});
+
+fn sessions(window: &Window, root: Rect, list: &Value) -> Vec<Session> {
+    let mut rows = Vec::new();
+    let mut counts = HashMap::new();
+    for item in children(list).filter(|i| role(i) == "list item") {
+        let mut lines = name(item).lines();
+        let Some(primary) = lines.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        *counts.entry(primary).or_insert(0usize) += 1;
+        if !visible(item) {
+            continue;
+        }
+        let Some(point) = window.point(root, item, Some(list)) else {
+            continue;
+        };
+        let mut rest: Vec<_> = lines.collect();
+        let time = if rest.len() > 1 && rest.last().is_some_and(|s| CLOCK.is_match(s.trim())) {
+            rest.pop().unwrap_or_default().trim().to_owned()
+        } else {
+            String::new()
+        };
+        let preview = rest.join("\n");
+        let unread = UNREAD
+            .captures(&preview)
+            .and_then(|c| c[1].parse().ok())
+            .unwrap_or_default();
+        rows.push(Session {
+            name: primary.to_owned(),
+            selected: item["states"]["selected"] == true,
+            preview,
+            time,
+            unread,
+            duplicate: false,
+            point: (item["states"]["enabled"] == true).then_some(point),
+        });
+    }
+    for row in &mut rows {
+        row.duplicate = counts[row.name.as_str()] > 1;
+    }
+    rows
+}
+
+fn messages(window: &Window, root: Rect, list: &Value, session: &Session) -> Vec<Message> {
+    let mut rows = Vec::new();
+    let mut time = String::new();
+    for item in children(list).filter(|i| role(i) == "list item" && visible(i)) {
+        if window.point(root, item, Some(list)).is_none() {
+            continue;
+        }
+        let Some(text) = item["name"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        // Only short divider rows set the timestamp. A chat message whose
+        // entire body happens to be a clock reading is still a message.
+        if item["bounds"]["h"].as_i64().is_some_and(|h| h <= 50) && CLOCK.is_match(text.trim()) {
+            time = text.trim().into();
+            continue;
+        }
+        let kind = match text {
+            "[图片]" | "[Image]" => "image",
+            "[视频]" | "[Video]" => "video",
+            "[语音]" | "[Voice]" => "voice",
+            "[动画表情]" | "[表情]" | "[Sticker]" => "sticker",
+            _ => "text",
+        };
+        rows.push(Message {
+            sender: String::new(),
+            text: text.replace("\r\n", "\n"),
+            kind,
+            own: None,
+            time: time.clone(),
+        });
+    }
+    if let Some(last) = rows.last_mut() {
+        if !last.text.contains('\n') {
+            let preview = session.preview.as_str();
+            let prefix = preview.strip_suffix(&last.text).unwrap_or("").trim_end();
+            if let Some(sender) = prefix.strip_suffix([':', '：']).map(str::trim) {
+                if !sender.is_empty()
+                    && !sender.contains([':', '：', '\n'])
+                    && !sender.starts_with('[')
+                {
+                    last.sender = sender.to_owned();
+                }
+            }
+            if (preview == last.text || !last.sender.is_empty()) && !session.time.is_empty() {
+                last.time.clone_from(&session.time);
+            }
+        }
+    }
+    rows
+}
+
+pub(super) struct Frame {
+    pub window: Window,
+    logged_in: bool,
+    searching: bool,
+    active: String,
+    members: Option<u32>,
+    sessions: Vec<Session>,
+    messages: Vec<Message>,
+    editor_text: Option<String>,
+    editor_focused: bool,
+    editor_point: Option<[i64; 2]>,
+    send_enabled: Option<bool>,
+    verified: bool,
+}
+
+impl Frame {
+    pub fn parse(window: Window, payload: &Value) -> Result<Self, String> {
+        let tree = &payload["tree"];
+        if payload["id"] != window.id || Rect::parse(&payload["rect"]) != Some(window.rect) {
+            return Err("微信控件树不属于当前窗口或窗口已经移动".into());
+        }
+        let root = Rect::parse(&tree["bounds"]).ok_or("微信控件树缺少有效边界")?;
+        let mut parts = Controls::default();
+        parts.visit(tree);
+        let logged_in = !parts.login
+            && !(window.rect.w <= 420 && window.rect.h <= 520)
+            && parts.sessions.len() == 1;
+        let sessions = if logged_in {
+            sessions(&window, root, parts.sessions[0])
+        } else {
+            Vec::new()
+        };
+        let mut selection = sessions.iter().filter(|s| s.selected);
+        let selected = selection.next().filter(|_| selection.next().is_none());
+        let active = selected.map(|s| s.name.clone()).unwrap_or_default();
+        let members = match parts.groups.as_slice() {
+            [(title, count)] if *title == active => Some(*count),
+            _ => None,
+        };
+        let title_matches = members.is_some()
+            || (parts.groups.is_empty() && parts.labels.contains(&active.as_str()));
+        let editor = match parts.editors.as_slice() {
+            [editor] if name(editor) == active && !active.is_empty() => Some(*editor),
+            _ => None,
+        };
+        let verified = title_matches && editor.is_some() && selected.is_some_and(|s| !s.duplicate);
+        let messages = match (selected, parts.transcripts.as_slice()) {
+            (Some(row), [list]) if verified => messages(&window, root, list, row),
+            _ => Vec::new(),
+        };
+        let send_enabled = match parts.send.as_slice() {
+            [send] => send["states"]["enabled"].as_bool(),
+            _ => None,
+        };
+        let editor_text = editor.and_then(|node| match &node["text"] {
+            Value::String(text) => Some(text.replace("\r\n", "\n")),
+            Value::Null if send_enabled == Some(false) => Some(String::new()),
+            _ => None,
+        });
+        let editor_point = editor.and_then(|node| window.point(root, node, None));
+        let editor_focused = editor.is_some_and(|n| n["states"]["focused"] == true);
+        Ok(Self {
+            window,
+            logged_in,
+            searching: parts.searching,
+            active,
+            members,
+            sessions,
+            messages,
+            editor_text,
+            editor_focused,
+            editor_point,
+            send_enabled,
+            verified: verified && parts.transcripts.len() == 1,
+        })
+    }
+
+    pub fn summary(&self) -> Value {
+        json!({
+            "ok":true, "logged_in":self.logged_in, "focused":self.window.focused,
+            "window_id":self.window.id, "popup":self.window.popup, "searching":self.searching,
+            "active":self.active, "group":self.members.is_some(), "members":self.members,
+            "verified":self.verified, "editable":self.require_group(&self.active).is_ok()
+                && self.editor_text.is_some() && self.send_enabled.is_some(),
+            "draft":self.editor_text.as_deref().is_some_and(|s| !s.is_empty()) || self.send_enabled == Some(true),
+            "sessions":self.sessions, "messages":self.messages
+        })
+    }
+
+    pub fn opened(&self, method: &str) -> Value {
+        let mut value = self.summary();
+        value["method"] = Value::from(method);
+        value
+    }
+
+    pub fn session(&self, name: &str) -> Result<&Session, String> {
+        let row = self
+            .sessions
+            .iter()
+            .find(|s| s.name == name)
+            .ok_or(super::NOT_VISIBLE)?;
+        if row.duplicate {
+            return Err("发现同名会话，请在微信中人工核对".into());
+        }
+        Ok(row)
+    }
+
+    pub fn ready(&self) -> Result<(), String> {
+        self.window.ready()?;
+        if !self.logged_in {
+            return Err("微信尚未登录或会话列表不可用".into());
+        }
+        if self.searching {
+            return Err("微信正在搜索，已保留现有内容".into());
+        }
+        Ok(())
+    }
+
+    pub fn matches(&self, target: &str) -> bool {
+        self.verified && self.active == target
+    }
+
+    pub fn require_group(&self, target: &str) -> Result<(), String> {
+        self.ready()?;
+        if !self.matches(target) || self.members.is_none() {
+            return Err("无法同时确认选中群聊、群标题和输入框，已停止操作".into());
+        }
+        Ok(())
+    }
+
+    pub fn editor_focused(&self) -> bool {
+        self.editor_focused
+    }
+
+    pub fn editor_point(&self) -> Result<[i64; 2], String> {
+        self.editor_point
+            .ok_or_else(|| "无法确定微信输入框坐标".into())
+    }
+
+    pub fn require_empty(&self) -> Result<(), String> {
+        if self.editor_text.as_deref() != Some("") || self.send_enabled != Some(false) {
+            return Err("输入框已有草稿或无法确认其为空，已保留原内容".into());
+        }
+        Ok(())
+    }
+
+    pub fn require_draft(&self, text: &str) -> Result<(), String> {
+        if !self.editor_focused
+            || self.editor_text.as_deref() != Some(text)
+            || self.send_enabled != Some(true)
+        {
+            return Err("输入框焦点或草稿内容不符，未提交消息".into());
+        }
+        Ok(())
+    }
+
+    pub fn has_new_echo(&self, before: &Self, body: &str) -> bool {
+        let Some((tail, previous)) = self.messages.split_last() else {
+            return false;
+        };
+        if tail.text != body {
+            return false;
+        }
+        // A matching message that was already visible does not prove anything.
+        // Require either a new occurrence or a changed tail with overlap.
+        let count = |list: &[Message]| list.iter().filter(|m| m.text == body).count();
+        count(&self.messages) > count(&before.messages)
+            || before.messages.last().is_some_and(|old| {
+                old.text != body && previous.last().is_some_and(|prior| prior.text == old.text)
+            })
+    }
+}

@@ -4493,11 +4493,50 @@ def skill_public_row(row: sqlite3.Row | dict, include_body: bool = False, public
     item["enabled"] = bool(item.get("enabled"))
     item["permissions"] = parse_json_value(item.pop("permissions_json", None), [])
     item["config"] = parse_json_value(item.pop("config_json", None), {})
-    if public:
-        item["config"] = mask_skill_public_config(str(item.get("skill_id") or ""), item["config"])
     item["triggers"] = parse_json_value(item.pop("triggers_json", None), [])
     item["metadata"] = parse_json_value(item.pop("metadata_json", None), {})
-    if include_body:
+    if public:
+        # The classic editor round-trips its JSON via a shallow config.update().
+        # Omit a whole credential-bearing branch so saving unrelated options
+        # cannot replace stored secrets with empty strings or placeholders.
+        secret_key = re.compile(
+            r"(?:apikey|accesskey|privatekey|secret|token|password|passwd|passphrase|"
+            r"authorization|cookie|credential|bearer|auth|signature|密钥|密码|令牌)s?$"
+        )
+        secret_value = re.compile(
+            r"(?i)(?:^|\s)(?:bearer\s+|basic\s+|sk-[\w-]+|tvly-[\w-]+)"
+            r"|://[^/\s@]+@|[?&][^&=]*(?:key|token|secret|password|signature)="
+        )
+
+        def contains_secret(key, value):
+            name = re.sub(r"[\W_]+", "", str(key).casefold())
+            if name == "allowemptyapikey" and isinstance(value, bool):
+                return False
+            if name in {"maxtokens", "inputtokens", "outputtokens"} and isinstance(value, int):
+                return False
+            if name in {"key", "pwd"} or secret_key.search(name):
+                return True
+            if isinstance(value, dict):
+                return any(contains_secret(k, v) for k, v in value.items())
+            if isinstance(value, list):
+                return any(contains_secret("", v) for v in value)
+            return isinstance(value, str) and bool(secret_value.search(value))
+
+        raw = item["config"] if isinstance(item["config"], dict) else {}
+        config = {k: v for k, v in raw.items() if not contains_secret(k, v)}
+        if item.get("skill_id") == "image-understanding":
+            key = str(raw.get("api_key") or "")
+            config.update(api_key_configured=bool(key), api_key_tail=key[-6:] if len(key) > 12 else "")
+        elif item.get("skill_id") == "web-search":
+            config["tavily_api_key_configured"] = bool(raw.get("tavily_api_key"))
+        item["config"] = config
+        item.pop("path", None)
+        metadata = item["metadata"] if isinstance(item["metadata"], dict) else {}
+        item["metadata"] = {
+            k: bool(metadata[k]) for k in ("has_references", "has_assets", "has_scripts", "has_openapi")
+            if k in metadata
+        }
+    elif include_body:
         skill_path = Path(item.get("path") or "")
         skill_md = skill_path / "SKILL.md"
         item["skill_md"] = skill_md.read_text(encoding="utf-8", errors="replace") if skill_md.exists() else ""
@@ -4508,7 +4547,7 @@ def upsert_skill_registry(manifest: dict, path: Path, *, enabled: bool | None = 
     init_semantic_memory()
     now = now_iso()
     skill_id = safe_id(manifest.get("skill_id") or manifest.get("name") or path.name)
-    with db_connect(AI_DB) as conn:
+    with closing(db_connect(AI_DB)) as conn, conn:
         existing = conn.execute("SELECT * FROM agent_skills WHERE skill_id=?", (skill_id,)).fetchone()
         preserve_existing_config = bool(existing and source == "builtin")
         existing_config = parse_json_value(existing["config_json"], {}) if existing else {}
@@ -4550,12 +4589,22 @@ def upsert_skill_registry(manifest: dict, path: Path, *, enabled: bool | None = 
                 version=excluded.version,
                 source=excluded.source,
                 path=excluded.path,
-                enabled=excluded.enabled,
+                enabled=CASE WHEN excluded.source='builtin' THEN agent_skills.enabled ELSE excluded.enabled END,
                 permissions_json=excluded.permissions_json,
                 config_json=excluded.config_json,
                 triggers_json=excluded.triggers_json,
                 metadata_json=excluded.metadata_json,
                 updated_at=excluded.updated_at
+            WHERE excluded.source<>'builtin' OR
+                (agent_skills.name, agent_skills.description, agent_skills.skill_type,
+                 agent_skills.version, agent_skills.source, agent_skills.path,
+                 agent_skills.permissions_json, agent_skills.config_json,
+                 agent_skills.triggers_json, agent_skills.metadata_json)
+                IS NOT
+                (excluded.name, excluded.description, excluded.skill_type,
+                 excluded.version, excluded.source, excluded.path,
+                 excluded.permissions_json, excluded.config_json,
+                 excluded.triggers_json, excluded.metadata_json)
             """,
             row,
         )
@@ -5165,7 +5214,7 @@ def export_skill(skill_id: str) -> dict:
                 zf.write(file, file.relative_to(path.parent))
     return {
         "ok": True,
-        "skill": skill,
+        "skill": {"skill_id": skill.get("skill_id"), "name": skill.get("name")},
         "filename": buffer_path.name,
         "zip_base64": base64.b64encode(buffer_path.read_bytes()).decode("ascii"),
     }
@@ -16921,7 +16970,22 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             config = read_config()
-            if parsed.path in {"/api/config", "/api/desktop-settings"}:
+            if parsed.path == "/api/desktop/open":
+                name = payload.get("chat")
+                if (not isinstance(name, str) or not name.strip() or name != name.strip()
+                        or len(name) > 128 or any(not ch.isprintable() for ch in name)):
+                    json_response(self, {"ok": False, "error": "请提供完整的群聊名称"}, 400)
+                    return
+                with WECHAT_SEND_LOCK:
+                    opened = run_wechat_controller(
+                        ["open", "--chat-name-b64", b64_arg(name), "--switch-delay", "0.2"],
+                        backend="pelorus", timeout=15,
+                    )
+                result = {"ok": bool(opened.get("ok"))}
+                if not result["ok"]:
+                    result["error"] = opened.get("error") or "未确认目标群聊"
+                json_response(self, result, 200 if result["ok"] else 422)
+            elif parsed.path in {"/api/config", "/api/desktop-settings"}:
                 try:
                     if parsed.path == "/api/config":
                         result = {"ok": True, "config": save_config(payload)}

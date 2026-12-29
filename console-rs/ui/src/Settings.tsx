@@ -1,0 +1,809 @@
+import { useEffect, useState } from 'react'
+import type { ReactNode } from 'react'
+import {
+  ArrowUpRight,
+  Check,
+  CircleAlert,
+  Clock3,
+  Database,
+  Info,
+  LoaderCircle,
+  Monitor,
+  Moon,
+  RefreshCw,
+  Server,
+  ShieldCheck,
+  Sunrise,
+} from 'lucide-react'
+import { api, desktopLink, timeLabel } from './api'
+import './settings.css'
+
+type Policy = {
+  auto_login: boolean
+  nightly_restart: boolean
+  delay_seconds: number
+  start_time: string
+  stop_time: string
+}
+type DesktopState = { settings: Policy; running: boolean; timezone: string }
+type Guard = {
+  enabled: boolean
+  auto_click_relogin: boolean
+  check_interval_seconds: number
+  stale_sync_minutes: number
+  notify_enabled: boolean
+  recovery_notify_enabled: boolean
+  notify_repeat_minutes: number
+}
+type Config = { config: { login_guard: Guard } }
+type Overview = {
+  version: string
+  archive?: { ready?: boolean; sync_state?: string; messages?: number; chats?: number; sync_time?: string }
+}
+type Controller = {
+  ok: boolean
+  backend: string
+  latency_ms?: number
+  controller?: {
+    available: boolean
+    login_window: boolean
+    window?: { width: number; height: number }
+    accessibility?: { available: boolean; input: boolean; search: boolean }
+    fallback_reason?: string
+  }
+}
+type Service = {
+  id: string
+  name: string
+  port?: number
+  health?: { ok: boolean; stale?: boolean; latency_ms?: number; age_seconds?: number }
+  container?: { available: boolean; ok: boolean; restart_count?: number; status?: string; image?: string }
+}
+type Suite = { services: Service[] }
+type Tone = 'good' | 'warning' | 'quiet'
+const errorText = (e: unknown) => (e instanceof Error ? e.message : '请求未完成，请稍后重试')
+const isOn = (p?: Policy) => !!p && (p.auto_login || p.nightly_restart)
+const int = (n: number, low: number, high: number) => Number.isInteger(n) && n >= low && n <= high
+const minutes = (v: string) =>
+  /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(v) ? Number(v.slice(0, 2)) * 60 + Number(v.slice(3)) : NaN
+const duration = (n: number) =>
+  n < 60 ? n + ' 分钟' : Math.floor(n / 60) + ' 小时' + (n % 60 ? ' ' + (n % 60) + ' 分钟' : '')
+
+// Keep the editing state limited to this form. Other settings, including
+// webhook targets, must never be overwritten from an old status snapshot.
+function guardFields({ config }: Config): Guard {
+  const g = config?.login_guard
+  if (typeof g?.enabled !== 'boolean') throw new Error('未能读取登录守护设置')
+  return {
+    enabled: g.enabled,
+    auto_click_relogin: g.auto_click_relogin,
+    check_interval_seconds: g.check_interval_seconds,
+    stale_sync_minutes: g.stale_sync_minutes,
+    notify_enabled: g.notify_enabled,
+    notify_repeat_minutes: g.notify_repeat_minutes,
+    recovery_notify_enabled: g.recovery_notify_enabled,
+  }
+}
+
+function verifiedPolicy(data: DesktopState): DesktopState {
+  if (
+    typeof data.settings?.auto_login !== 'boolean' ||
+    typeof data.settings?.nightly_restart !== 'boolean' ||
+    typeof data.running !== 'boolean'
+  )
+    throw new Error('未能核对微信桌面计划')
+  return data
+}
+
+function Badge({ tone, children }: { tone: Tone; children: ReactNode }) {
+  return <span className={'ws-badge ws-' + tone}>{children}</span>
+}
+
+function Toggle({
+  label,
+  detail,
+  on,
+  disabled,
+  change,
+}: {
+  label: string
+  detail?: ReactNode
+  on: boolean
+  disabled?: boolean
+  change: (on: boolean) => void
+}) {
+  return (
+    <label className="ws-row">
+      <span>
+        <strong>{label}</strong>
+        {detail && <small>{detail}</small>}
+      </span>
+      <input
+        type="checkbox"
+        role="switch"
+        className="ws-toggle"
+        aria-label={label}
+        checked={on}
+        disabled={disabled}
+        onChange={(e) => change(e.target.checked)}
+      />
+    </label>
+  )
+}
+
+function Amount({
+  label,
+  unit,
+  value,
+  min,
+  max,
+  disabled,
+  change,
+}: {
+  label: string
+  unit: string
+  value: number
+  min: number
+  max: number
+  disabled?: boolean
+  change: (n: number) => void
+}) {
+  return (
+    <label className="ws-amount">
+      <span>{label}</span>
+      <span className="ws-box">
+        <input
+          type="number"
+          min={min}
+          max={max}
+          step={1}
+          required
+          aria-label={label}
+          value={Number.isFinite(value) ? value : ''}
+          disabled={disabled}
+          onChange={(e) => change(e.target.valueAsNumber)}
+        />
+        <span>{unit}</span>
+      </span>
+    </label>
+  )
+}
+
+function Footer({
+  label,
+  dirty,
+  repair,
+  hint,
+  error,
+  saved,
+  busy,
+  waiting,
+  reset,
+  save,
+}: {
+  label: string
+  dirty: boolean
+  hint: string
+  error: string
+  saved: boolean
+  busy: boolean
+  repair?: boolean
+  waiting: boolean
+  reset: () => void
+  save: () => void
+}) {
+  return (
+    <div className="ws-footer">
+      <span role="status" className={error || hint ? 'ws-alert' : saved && !dirty ? 'ws-saved' : ''}>
+        {error ||
+          hint ||
+          (dirty ? (
+            '有未保存的修改'
+          ) : repair ? (
+            '夜间计划与配置不一致，请重新应用计划'
+          ) : saved ? (
+            <>
+              <Check size={15} /> 设置已保存
+            </>
+          ) : (
+            ''
+          ))}
+      </span>
+      <div className="ws-actions">
+        {dirty && (
+          <button type="button" className="btn" disabled={busy} onClick={reset}>
+            撤销修改
+          </button>
+        )}
+        <button
+          type="button"
+          className="btn primary"
+          onClick={save}
+          disabled={busy || !!hint || (!dirty && !repair)}
+        >
+          {waiting && <LoaderCircle className="ws-spin" size={15} />}{' '}
+          {waiting ? '正在保存' : repair && !dirty ? '重新应用计划' : label}
+        </button>
+      </div>
+    </div>
+  )
+}
+
+function Preferences() {
+  const [stored, setStored] = useState<DesktopState>()
+  const [draft, setDraft] = useState<Policy>()
+  const [savedGuard, setSavedGuard] = useState<Guard>()
+  const [guard, setGuard] = useState<Guard>()
+  const [busy, setBusy] = useState<'load' | 'guard' | 'desktop' | ''>('load')
+  const [desktopError, setDesktopError] = useState('')
+  const [guardError, setGuardError] = useState('')
+  const [saved, setSaved] = useState('')
+  const [reload, setReload] = useState(0)
+  useEffect(() => {
+    let active = true
+    setBusy('load')
+    setSaved('')
+    Promise.allSettled([
+      api<DesktopState>('/api/desktop-settings').then(verifiedPolicy),
+      api<Config>('/api/status-lite').then(guardFields),
+    ]).then(([policy, config]) => {
+      if (!active) return
+      const p = policy.status === 'fulfilled' ? policy.value : undefined
+      const g = config.status === 'fulfilled' ? config.value : undefined
+      setStored(p)
+      setDraft(p?.settings)
+      setSavedGuard(g)
+      setGuard(g)
+      setDesktopError(policy.status === 'rejected' ? errorText(policy.reason) : '')
+      setGuardError(config.status === 'rejected' ? errorText(config.reason) : '')
+      setBusy('')
+    })
+    return () => {
+      active = false
+    }
+  }, [reload])
+
+  const desktopDirty = JSON.stringify(draft) !== JSON.stringify(stored?.settings)
+  const guardDirty = JSON.stringify(guard) !== JSON.stringify(savedGuard)
+  const guardBlocked = !stored || isOn(stored.settings) || stored.running || isOn(draft)
+  const desktopBlocked = savedGuard?.enabled !== false || !!guard?.enabled
+  const from = minutes(draft?.stop_time ?? '')
+  const to = minutes(draft?.start_time ?? '')
+  const gap = (to - from + 1440) % 1440
+  const policyHint = !draft
+    ? ''
+    : !int(draft.delay_seconds, 1, 60)
+      ? '启动后等待时间应为 1 到 60 秒'
+      : !int(gap, 2, 720)
+        ? '请选择有效时间，停止与启动需间隔 2 分钟至 12 小时'
+        : desktopBlocked && isOn(draft)
+          ? '请先关闭并保存旧版守护'
+          : ''
+  const guardHint = !guard
+    ? ''
+    : guardBlocked && guard.enabled
+      ? '请先关闭并保存两项桌面功能'
+      : !int(guard.check_interval_seconds, 15, 3600)
+        ? '检查间隔应为 15 到 3600 秒'
+        : !int(guard.stale_sync_minutes, 1, 1440) || !int(guard.notify_repeat_minutes, 1, 1440)
+          ? '分钟数应在 1 到 1440 之间'
+          : ''
+
+  function changeDesktop(p: Partial<Policy>) {
+    if (!draft || !stored) return
+    const next = { ...draft, ...p }
+    if (!next.auto_login && !int(next.delay_seconds, 1, 60))
+      next.delay_seconds = stored.settings.delay_seconds
+    if (p.nightly_restart === false && !int(gap, 2, 720)) {
+      next.stop_time = stored.settings.stop_time
+      next.start_time = stored.settings.start_time
+    }
+    setDraft(next)
+    setDesktopError('')
+    setSaved('')
+  }
+  function changeGuard(p: Partial<Guard>) {
+    if (!guard || !savedGuard) return
+    const next = { ...guard, ...p }
+    if (!next.enabled) {
+      if (!int(next.check_interval_seconds, 15, 3600))
+        next.check_interval_seconds = savedGuard.check_interval_seconds
+      if (!int(next.stale_sync_minutes, 1, 1440)) next.stale_sync_minutes = savedGuard.stale_sync_minutes
+    }
+    if ((!next.enabled || !next.notify_enabled) && !int(next.notify_repeat_minutes, 1, 1440)) {
+      next.notify_repeat_minutes = savedGuard.notify_repeat_minutes
+    }
+    setGuard(next)
+    setGuardError('')
+    setSaved('')
+  }
+  async function saveDesktop() {
+    if (!draft || busy || policyHint || (!desktopDirty && stored?.running === draft.nightly_restart)) return
+    setBusy('desktop')
+    setDesktopError('')
+    try {
+      const result = verifiedPolicy(await api<DesktopState>('/api/desktop-settings', draft))
+      setStored(result)
+      setDraft(result.settings)
+      setSaved('desktop')
+    } catch (e) {
+      setDesktopError(errorText(e))
+    } finally {
+      setBusy('')
+    }
+  }
+  async function saveGuard() {
+    if (!guard || busy || guardHint || !guardDirty) return
+    setBusy('guard')
+    setGuardError('')
+    try {
+      const data = await api<Config>('/api/config', {
+        _save_source: 'login_guard',
+        login_guard: { ...guard, notify_token_configured: true },
+      })
+      const current = guardFields(data)
+      setGuard(current)
+      setSavedGuard(current)
+      setSaved('guard')
+    } catch (e) {
+      setGuardError(errorText(e))
+    } finally {
+      setBusy('')
+    }
+  }
+
+  if (busy === 'load')
+    return (
+      <div className="panel ws-loading" role="status">
+        <LoaderCircle size={18} className="ws-spin" /> 正在核对桌面计划与登录守护
+      </div>
+    )
+  return (
+    <div className="ws-layout">
+      {(!draft || !guard) && (
+        <div className="panel ws-banner" role="alert">
+          <CircleAlert size={18} />
+          <span>{!draft ? desktopError : guardError}。未确认当前状态前，无法开启另一套登录机制。</span>
+          <button
+            className="btn"
+            disabled={desktopDirty || guardDirty || !!busy}
+            onClick={() => setReload((r) => r + 1)}
+          >
+            重新读取
+          </button>
+        </div>
+      )}
+      {draft && stored && (
+        <section className="panel ws-panel">
+          <div className="ws-title">
+            <span className="ws-icon">
+              <Monitor size={20} />
+            </span>
+            <div>
+              <h3>微信桌面</h3>
+              <small>Selkies · {stored.timezone || '桌面时区'}</small>
+            </div>
+            {stored.running !== stored.settings.nightly_restart ? (
+              <Badge tone="warning">计划状态不一致</Badge>
+            ) : (
+              <Badge tone={stored.running ? 'good' : 'quiet'}>
+                {stored.running ? '夜间计划运行中' : '夜间计划已关闭'}
+              </Badge>
+            )}
+          </div>
+          <fieldset disabled={!!busy}>
+            <div className="ws-option">
+              <Toggle
+                label="启动时自动登录"
+                on={draft.auto_login}
+                disabled={desktopBlocked && !draft.auto_login}
+                detail="下次定时启动微信或容器启动时尝试登录。若微信要求扫码或手机确认，仍需手动完成。"
+                change={(auto_login) => changeDesktop({ auto_login })}
+              />
+              <Amount
+                label="启动后等待"
+                unit="秒"
+                value={draft.delay_seconds}
+                min={1}
+                max={60}
+                disabled={!draft.auto_login}
+                change={(delay_seconds) => changeDesktop({ delay_seconds })}
+              />
+            </div>
+            <div className="ws-option">
+              <Toggle
+                label="夜间自动重启微信"
+                on={draft.nightly_restart}
+                disabled={desktopBlocked && !draft.nightly_restart}
+                detail="按桌面时区每天停止并重新启动微信。期间微信离线，飞牛和容器保持运行。"
+                change={(nightly_restart) => changeDesktop({ nightly_restart })}
+              />
+              <div className="ws-times">
+                <label>
+                  <Moon size={15} />
+                  停止时间
+                  <input
+                    type="time"
+                    className="input"
+                    value={draft.stop_time}
+                    disabled={!draft.nightly_restart}
+                    onChange={(e) => changeDesktop({ stop_time: e.target.value })}
+                  />
+                </label>
+                <label>
+                  <Sunrise size={15} />
+                  启动时间
+                  <input
+                    type="time"
+                    className="input"
+                    value={draft.start_time}
+                    disabled={!draft.nightly_restart}
+                    onChange={(e) => changeDesktop({ start_time: e.target.value })}
+                  />
+                </label>
+              </div>
+              {draft.nightly_restart && int(gap, 2, 720) && (
+                <div className="ws-schedule">
+                  <Clock3 size={16} />
+                  <span>
+                    每天离线 <b>{duration(gap)}</b>，{to < from ? '次日' : ''}
+                    {draft.start_time} 重新启动。
+                    {draft.auto_login ? '保存不会立即重启。' : '自动登录已关闭，启动后可能需要手动登录。'}
+                  </span>
+                </div>
+              )}
+              {desktopBlocked && <small>如需开启桌面功能，请先关闭并保存下方的登录守护。</small>}
+            </div>
+          </fieldset>
+          <Footer
+            label="保存桌面设置"
+            dirty={desktopDirty}
+            repair={stored.running !== stored.settings.nightly_restart}
+            hint={policyHint}
+            error={desktopError}
+            saved={saved === 'desktop'}
+            busy={!!busy}
+            waiting={busy === 'desktop'}
+            reset={() => changeDesktop(stored.settings)}
+            save={saveDesktop}
+          />
+        </section>
+      )}
+      {guard && savedGuard && (
+        <section className="panel ws-panel">
+          <div className="ws-title">
+            <span className="ws-icon ws-neutral">
+              <ShieldCheck size={20} />
+            </span>
+            <div>
+              <h3>Agent 登录守护</h3>
+              <small>旧版 · 依赖消息同步状态</small>
+            </div>
+            <Badge tone={savedGuard.enabled ? 'good' : 'quiet'}>
+              {savedGuard.enabled ? '已启用' : '已关闭'}
+            </Badge>
+          </div>
+          <fieldset disabled={!!busy}>
+            <div className="ws-option">
+              <Toggle
+                label="持续检查登录状态"
+                on={guard.enabled}
+                disabled={guardBlocked && !guard.enabled}
+                detail="消息同步长时间停滞时检查微信窗口，可尝试重新登录并发送手机确认提醒。"
+                change={(enabled) => changeGuard({ enabled })}
+              />
+              {guardBlocked && (
+                <div className="ws-note">
+                  <Info size={16} />
+                  为避免重复点击，启用守护前请关闭并保存上方两项桌面功能。
+                </div>
+              )}
+            </div>
+            {guard.enabled && (
+              <div className="ws-option">
+                <div className="ws-numbers">
+                  <Amount
+                    label="检查间隔"
+                    unit="秒"
+                    min={15}
+                    max={3600}
+                    value={guard.check_interval_seconds}
+                    change={(check_interval_seconds) => changeGuard({ check_interval_seconds })}
+                  />
+                  <Amount
+                    label="同步停滞阈值"
+                    unit="分钟"
+                    min={1}
+                    max={1440}
+                    value={guard.stale_sync_minutes}
+                    change={(stale_sync_minutes) => changeGuard({ stale_sync_minutes })}
+                  />
+                </div>
+                <Toggle
+                  label="掉线后尝试重新登录"
+                  on={guard.auto_click_relogin}
+                  change={(auto_click_relogin) => changeGuard({ auto_click_relogin })}
+                />
+                <Toggle
+                  label="发送掉线通知"
+                  on={guard.notify_enabled}
+                  change={(notify_enabled) => changeGuard({ notify_enabled })}
+                />
+                {guard.notify_enabled && (
+                  <Amount
+                    label="重复提醒间隔"
+                    unit="分钟"
+                    min={1}
+                    max={1440}
+                    value={guard.notify_repeat_minutes}
+                    change={(notify_repeat_minutes) => changeGuard({ notify_repeat_minutes })}
+                  />
+                )}
+                <Toggle
+                  label="恢复在线时通知"
+                  on={guard.recovery_notify_enabled}
+                  change={(recovery_notify_enabled) => changeGuard({ recovery_notify_enabled })}
+                />
+              </div>
+            )}
+          </fieldset>
+          <a className="ws-more" href="/classic#settings">
+            Clawbot 与 Webhook 通知设置 <ArrowUpRight size={14} />
+          </a>
+          <Footer
+            label="保存守护设置"
+            dirty={guardDirty}
+            hint={guardHint}
+            error={guardError}
+            saved={saved === 'guard'}
+            busy={!!busy}
+            waiting={busy === 'guard'}
+            reset={() => changeGuard(savedGuard)}
+            save={saveGuard}
+          />
+        </section>
+      )}
+    </div>
+  )
+}
+
+function health(service: Service, sync?: string): [Tone, string] {
+  if (service.container?.available && !service.container.ok) return ['warning', '容器未就绪']
+  if (service.id === 'wechat-memory-sync' && sync === 'waiting_for_account') return ['warning', '等待数据源']
+  if (service.health?.stale) return ['warning', '状态过期']
+  if (service.health?.ok !== true) return ['warning', '需要检查']
+  return ['good', '运行正常']
+}
+
+function ServiceRow({ service, sync }: { service: Service; sync?: string }) {
+  const [tone, label] = health(service, sync)
+  const { container, health: probe } = service
+  const wait = service.id === 'wechat-memory-sync' && sync === 'waiting_for_account'
+  const containerText = !container?.available
+    ? '状态未知'
+    : container.ok
+      ? '运行中'
+      : container.status || '已停止'
+  const measurement =
+    typeof probe?.latency_ms === 'number'
+      ? Math.round(probe.latency_ms) + ' ms'
+      : typeof probe?.age_seconds === 'number'
+        ? Math.round(probe.age_seconds) + ' 秒前更新'
+        : '暂无数据'
+  return (
+    <details className="ws-service">
+      <summary>
+        <div>
+          <strong>{service.name || service.id}</strong>
+          <small>{service.id}</small>
+        </div>
+        <span className="ws-probe">{measurement}</span>
+        <span className="ws-restarts">{container?.restart_count ?? '—'}</span>
+        <Badge tone={tone}>{label}</Badge>
+      </summary>
+      <div className="ws-details">
+        <span>容器 {containerText}</span>
+        {service.port && <span>内部端口 {service.port}</span>}
+        <span>{measurement}</span>
+        <span>重启 {container?.restart_count ?? '—'} 次</span>
+        {container?.image && <code>{container.image}</code>}
+        {wait && <p>历史同步正在等待账号数据源。桌面已登录时，仍可查看当前微信窗口中的消息。</p>}
+        {!wait && tone === 'warning' && <p>请在飞牛检查此容器的状态和最近日志，然后重新检测。</p>}
+      </div>
+    </details>
+  )
+}
+
+const syncLabels: Record<string, string> = {
+  ok: '同步正常',
+  waiting_for_account: '等待数据源',
+  error: '同步异常',
+  stale: '同步延迟',
+  unknown: '暂无同步状态',
+}
+
+function Diagnostics() {
+  const [reload, setReload] = useState(0)
+  const [loading, setLoading] = useState(true)
+  const [overview, setOverview] = useState<Overview>()
+  const [control, setControl] = useState<Controller>()
+  const [suite, setSuite] = useState<Suite>()
+  const [errors, setErrors] = useState<string[]>([])
+  const [checked, setChecked] = useState('')
+
+  useEffect(() => {
+    let active = true
+    setLoading(true)
+    setErrors([])
+    Promise.allSettled([
+      api<Controller>('/api/controller/status'),
+      api<Suite>('/api/suite-status'),
+      api<Overview>('/v1/overview'),
+    ]).then((results) => {
+      if (!active) return
+      const [c, s, o] = results
+      setControl(c.status === 'fulfilled' ? c.value : undefined)
+      setSuite(s.status === 'fulfilled' ? s.value : undefined)
+      setOverview(o.status === 'fulfilled' ? o.value : undefined)
+      const names = ['微信控制器', '服务列表', '历史同步']
+      setErrors(
+        results.flatMap((r, i) => (r.status === 'rejected' ? [names[i] + ' · ' + errorText(r.reason)] : [])),
+      )
+      setChecked(new Date().toLocaleTimeString('zh-CN', { hour12: false }))
+      setLoading(false)
+    })
+    return () => {
+      active = false
+    }
+  }, [reload])
+
+  const desktop = control?.controller
+  const accessibility = desktop?.accessibility
+  const backend = control?.backend === 'pelorus' ? 'Pelorus' : control?.backend === 'x11' ? 'X11' : '控制器'
+  const ready = control?.ok && desktop?.available && !desktop.login_window
+  const archive = overview?.archive
+  const sync = archive?.sync_state || 'unknown'
+  const services = suite?.services || []
+  const healthy = services.filter((s) => health(s, sync)[0] === 'good').length
+  const desktopText = !desktop?.available ? '窗口不可用' : desktop.login_window ? '等待登录' : '已识别窗口'
+  const details = [
+    desktop?.window?.width && desktop.window.height
+      ? desktop.window.width + ' × ' + desktop.window.height
+      : '',
+    typeof control?.latency_ms === 'number' ? Math.round(control.latency_ms) + ' ms' : '',
+  ]
+    .filter(Boolean)
+    .join(' · ')
+  return (
+    <div className="ws-layout" aria-busy={loading}>
+      <div className="ws-toolbar">
+        <small>
+          {overview?.version && 'Rust v' + overview.version + ' · '}
+          {loading ? '正在检查服务…' : '上次检测 ' + checked}
+        </small>
+        <button className="btn" disabled={loading} onClick={() => setReload((n) => n + 1)}>
+          <RefreshCw size={15} className={loading ? 'ws-spin' : ''} /> {loading ? '检测中' : '重新检测'}
+        </button>
+      </div>
+      {errors.length > 0 && (
+        <div className="panel ws-banner" role="alert">
+          <CircleAlert size={18} />
+          <div>
+            {errors.map((e) => (
+              <div key={e}>{e}</div>
+            ))}
+          </div>
+        </div>
+      )}
+      <div className="ws-columns">
+        <section className="panel ws-panel">
+          <div className="ws-title">
+            <span className="ws-icon">
+              <Monitor size={20} />
+            </span>
+            <div>
+              <h3>微信桌面</h3>
+              <small>{[backend, details].filter(Boolean).join(' · ')}</small>
+            </div>
+            <Badge tone={loading ? 'quiet' : ready ? 'good' : 'warning'}>
+              {loading ? '检测中' : desktopText}
+            </Badge>
+          </div>
+          {ready ? (
+            <div className="ws-checks">
+              {(
+                [
+                  ['控件树', accessibility?.available],
+                  ['搜索框', accessibility?.search],
+                  ['输入框', accessibility?.input],
+                ] as const
+              ).map(([title, ok]) => (
+                <span key={title} className={ok ? 'ws-saved' : ''}>
+                  {ok ? <Check size={15} /> : <CircleAlert size={14} />}
+                  {title}
+                  {!ok && '未识别'}
+                </span>
+              ))}
+            </div>
+          ) : (
+            <p>
+              {loading
+                ? '正在只读检查控制器…'
+                : desktop?.login_window
+                  ? '请在微信桌面完成扫码或手机确认。'
+                  : '请检查微信是否已启动，窗口是否可见。'}
+            </p>
+          )}
+          {desktop?.fallback_reason && <small>{desktop.fallback_reason}</small>}
+          <a className="ws-more" href={desktopLink} target="_blank" rel="noreferrer">
+            打开微信桌面 <ArrowUpRight size={14} />
+          </a>
+        </section>
+        <section className="panel ws-panel">
+          <div className="ws-title">
+            <span className="ws-icon">
+              <Database size={20} />
+            </span>
+            <div>
+              <h3>历史归档</h3>
+              <small>
+                {archive?.sync_time ? '上次同步 ' + timeLabel(archive.sync_time) : '历史消息与记忆索引'}
+              </small>
+            </div>
+            <Badge tone={loading || sync === 'unknown' ? 'quiet' : sync === 'ok' ? 'good' : 'warning'}>
+              {loading ? '检测中' : syncLabels[sync] || '状态未知'}
+            </Badge>
+          </div>
+          <p>
+            {loading
+              ? '正在检查历史同步…'
+              : sync === 'waiting_for_account'
+                ? '请核对同步账号与归档数据源。此状态不影响读取微信桌面上的可见消息。'
+                : archive?.ready
+                  ? '归档中有 ' +
+                    (archive.chats ?? 0).toLocaleString('zh-CN') +
+                    ' 个会话，共 ' +
+                    (archive.messages ?? 0).toLocaleString('zh-CN') +
+                    ' 条消息。'
+                  : '归档暂不可用，请在下方检查聊天同步与记忆库。'}
+          </p>
+        </section>
+      </div>
+      <section className="panel ws-panel">
+        <div className="ws-title">
+          <span className="ws-icon ws-neutral">
+            <Server size={20} />
+          </span>
+          <div>
+            <h3>服务与容器</h3>
+            <small>展开查看端口、重启次数与镜像</small>
+          </div>
+          {!!services.length && (
+            <Badge tone={healthy === services.length ? 'good' : 'warning'}>
+              {healthy} / {services.length} 正常
+            </Badge>
+          )}
+        </div>
+        {services.length ? (
+          <>
+            <div className="ws-heading">
+              <span>服务</span>
+              <span>响应或更新</span>
+              <span>重启次数</span>
+              <span>状态</span>
+            </div>
+            {services.map((s) => (
+              <ServiceRow key={s.id} service={s} sync={sync} />
+            ))}
+          </>
+        ) : (
+          <p>{loading ? '正在获取容器状态…' : '未获取到服务列表，请重新检测。'}</p>
+        )}
+      </section>
+    </div>
+  )
+}
+
+export function Settings({ page }: { page: 'settings' | 'services' }) {
+  return page === 'services' ? <Diagnostics /> : <Preferences />
+}

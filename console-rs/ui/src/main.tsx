@@ -1,0 +1,580 @@
+import { useState, useEffect, useCallback, useRef } from 'react'
+import { createRoot } from 'react-dom/client'
+import {
+  LayoutDashboard,
+  MessagesSquare,
+  History,
+  Sparkles,
+  Boxes,
+  Workflow,
+  Activity,
+  ScrollText,
+  Settings2,
+  ExternalLink,
+  ArrowUpRight,
+  ChevronRight,
+  Search,
+  RefreshCw,
+  PanelLeft,
+  Users,
+  ArrowRight,
+  Send,
+  FileText,
+  Check,
+  CheckCheck,
+  X,
+  AlertCircle,
+  Radio,
+  Monitor,
+  BrainCircuit,
+} from 'lucide-react'
+import { api, desktopLink, type Live, type Session, type Notify, timeLabel } from './api'
+import Landscape from './Landscape'
+import { Models } from './Models'
+import { Settings } from './Settings'
+import { History as Registry } from './History'
+import { Automation } from './Automation'
+import { Tools } from './Tools'
+import { Inbox } from './Inbox'
+import './app.css'
+import './inbox.css'
+
+const items = [
+  { id: 'home', name: '工作概览', icon: LayoutDashboard, area: '工作空间' },
+  { id: 'inbox', name: '消息中心', icon: MessagesSquare, area: '工作空间' },
+  { id: 'history', name: '消息归档', icon: History, area: '工作空间' },
+  { id: 'automation', name: '自动接话', icon: Workflow, area: '智能助手' },
+  { id: 'models', name: '模型管理', icon: BrainCircuit, area: '智能助手' },
+  { id: 'tools', name: '扩展中心', icon: Boxes, area: '智能助手' },
+  { id: 'services', name: '服务状态', icon: Activity, area: '系统管理' },
+  { id: 'logs', name: '运行日志', icon: ScrollText, area: '系统管理' },
+  { id: 'settings', name: '系统设置', icon: Settings2, area: '系统管理' },
+]
+const route = () => items.find((i) => i.id === location.hash.slice(1)) ?? items[0]
+const nav = (id: string) => {
+  location.hash = id
+}
+export function Avatar({ name, size = 40 }: { name: string; size?: number }) {
+  const i = Array.from(name).reduce((a, b) => a + (b.codePointAt(0) || 0), 0) % 6
+  const c = [
+    ['#d9ebf7', '#336587'],
+    ['#fae8d9', '#a25e2f'],
+    ['#e5e2f7', '#6758a3'],
+    ['#e9efca', '#657a2f'],
+    ['#f8dfe2', '#a24e63'],
+    ['#d8efe9', '#26715e'],
+  ][i]
+  return (
+    <span
+      className="avatar"
+      style={{ background: c[0], color: c[1], width: size, height: size, fontSize: Math.round(size * 0.39) }}
+    >
+      {name === '文件传输助手' ? <FileText size={size * 0.47} /> : Array.from(name)[0] || <Users size={18} />}
+    </span>
+  )
+}
+export function SessionRow({
+  row,
+  onClick,
+  active = false,
+  hide = false,
+}: {
+  row: Session
+  onClick: () => void
+  active?: boolean
+  hide?: boolean
+}) {
+  return (
+    <button
+      className={'session-row' + (active ? ' selected' : '')}
+      disabled={row.duplicate}
+      title={row.duplicate ? '同名会话，无法唯一定位' : row.name}
+      onClick={onClick}
+    >
+      <Avatar name={row.name} />
+      <div className="rowinfo">
+        <span>
+          <b>{row.name}</b>
+          {row.selected && <i className="session-dot" />}
+          <small>{row.time || ''}</small>
+        </span>
+        <span>
+          <span className="preview">
+            {row.duplicate ? '同名会话，请在微信核对' : hide ? '••••••••' : row.preview || '暂无预览'}
+          </span>
+          {!!row.unread && <em>{row.unread}</em>}
+        </span>
+      </div>
+    </button>
+  )
+}
+type HomeProps = { live: Live | null; data: any; onOpen: (s: Session) => void; err: string }
+function Home({ live, data, onOpen, err }: HomeProps) {
+  const d = data?.deliveries,
+    rule = data?.rule,
+    profile = data?.models?.profiles?.find((p: any) => p.active),
+    h = live?.verified
+  const [hide, privacy] = useState(localStorage.getItem('private') !== 'off')
+  const statuses = [
+    [
+      '微信桌面',
+      live?.logged_in ? '已登录' : err ? '连接异常' : '等待登录',
+      live?.logged_in,
+      'services',
+      Monitor,
+    ],
+    ['AI 模型', profile?.configured ? profile.model : '未配置', profile?.configured, 'models', Sparkles],
+    [
+      '自动接话',
+      ({ draft: '仅草稿', off: '已关闭', auto: '自动发送' } as any)[rule?.mode] || '待读取',
+      rule?.mode === 'auto',
+      'automation',
+      Workflow,
+    ],
+    [
+      '历史同步',
+      ({ ok: '正常', waiting_for_account: '等待数据源', stale: '同步延迟', error: '同步异常' } as any)[
+        data?.archive?.sync_state
+      ] || '暂无数据',
+      data?.archive?.sync_state === 'ok',
+      'services',
+      History,
+    ],
+  ] as const
+  const recent = d?.items?.slice(0, 4) || []
+  return (
+    <div className="home">
+      <section className="hero">
+        <Landscape />
+        <div className="hero-text">
+          <div className="hero-label">
+            <span className={h ? 'dot' : 'dot quiet'} />
+            {h ? '当前微信会话' : live?.logged_in ? '已连接微信' : '微信桌面'}
+          </div>
+          <h2>
+            {live?.active || (live?.logged_in ? '请选择会话' : '等待微信连接')}
+            {h && live?.group && (
+              <span>
+                <Users size={14} />
+                {live.members} 人
+              </span>
+            )}
+          </h2>
+          <p>{h ? '当前窗口可见 ' + live?.messages.length + ' 条消息' : '登录后可在消息中心查看微信会话'}</p>
+          <button className="btn primary" onClick={() => nav('inbox')}>
+            进入消息中心 <ArrowRight size={16} />
+          </button>
+        </div>
+      </section>
+      <div className="metrics">
+        {[
+          [MessagesSquare, '桌面会话', live?.sessions.length, 'inbox', 'jade'],
+          [Radio, '监听收录', d?.received, 'history', 'blue'],
+          [FileText, '接话草稿', d?.drafts, 'history', 'purple'],
+          [Send, '已发送', d?.sent, 'logs', 'amber'],
+        ].map(([I, title, n, id, tone]: any, i) => (
+          <button className="metric panel" key={id + i} onClick={() => nav(id)}>
+            <span className={'tile ' + tone}>
+              <I size={20} />
+            </span>
+            <span className="metric-data">
+              <span>{title}</span>
+              <b>{n ?? '—'}</b>
+            </span>
+            <small>{i === 0 ? '当前' : '今日'}</small>
+          </button>
+        ))}
+      </div>
+      <div className="columns">
+        <section className="panel recent">
+          <div className="card-heading">
+            <h3>最近会话</h3>
+            <div className="inline">
+              <button
+                className="link subtle"
+                onClick={() => {
+                  localStorage.setItem('private', hide ? 'off' : 'on')
+                  privacy(!hide)
+                }}
+              >
+                {hide ? '显示预览' : '隐藏预览'}
+              </button>
+              <i className="divider" />
+              <button className="link" onClick={() => nav('inbox')}>
+                查看全部 <ChevronRight size={15} />
+              </button>
+            </div>
+          </div>
+          {live?.sessions?.slice(0, 6).map((s, i) => (
+            <SessionRow key={s.name + i} row={s} hide={hide} onClick={() => onOpen(s)} />
+          ))}
+          {!live?.sessions.length && (
+            <div className="empty">
+              <MessagesSquare />
+              {err || '微信桌面没有可见会话'}
+            </div>
+          )}
+        </section>
+        <div className="stack">
+          <section className="panel status-panel">
+            <div className="card-heading">
+              <h3>运行状态</h3>
+              <button className="link" onClick={() => nav('services')}>
+                诊断 <ArrowUpRight size={15} />
+              </button>
+            </div>
+            {statuses.map(([name, status, ok, id, I]) => (
+              <button key={name} className="status-row" onClick={() => nav(id)}>
+                <I size={17} />
+                <span>{name}</span>
+                <b className={ok ? 'ok-text' : ''}>
+                  <i className={ok ? 'dot' : 'dot quiet'} />
+                  {status}
+                </b>
+                <ChevronRight size={14} />
+              </button>
+            ))}
+          </section>
+          <section className="panel dispatch">
+            <div className="card-heading">
+              <h3>最近投递</h3>
+              <button className="link" onClick={() => nav('logs')}>
+                日志 <ArrowUpRight size={15} />
+              </button>
+            </div>
+            {recent.map((r: any) => (
+              <div className="delivery" key={r.id}>
+                <CheckCheck size={16} />
+                <b>{r.chat}</b>
+                <span>
+                  {r.state === 'confirmed'
+                    ? '已回显'
+                    : r.state === 'pending'
+                      ? '处理中'
+                      : r.state === 'failed'
+                        ? '已拦截'
+                        : '待核对'}
+                </span>
+                <small>{timeLabel(r.time).slice(-5)}</small>
+              </div>
+            ))}
+            {!recent.length && <p className="no-activity">暂无工作台投递记录</p>}
+          </section>
+        </div>
+      </div>
+    </div>
+  )
+}
+function App() {
+  const [page, setPage] = useState(route),
+    [compact, setCompact] = useState(false),
+    [drawer, setDrawer] = useState(false),
+    [modal, setModal] = useState(false),
+    [q, setQ] = useState('')
+  const [live, setLive] = useState<Live | null>(null),
+    [data, setData] = useState<any>(null),
+    [err, setErr] = useState(''),
+    [busy, setBusy] = useState(false),
+    [updated, setUpdated] = useState('')
+  const [notice, setNotice] = useState<{ text: string; bad?: boolean } | null>(null)
+  const timer = useRef(0),
+    seq = useRef(0),
+    changing = useRef(false)
+  const notify: Notify = useCallback((text, bad) => {
+    setNotice({ text, bad })
+    window.clearTimeout(timer.current)
+    timer.current = window.setTimeout(() => setNotice(null), bad ? 8000 : 3400)
+  }, [])
+  const read = useCallback(
+    async (full = true) => {
+      if (changing.current || document.hidden) return
+      const token = ++seq.current
+      try {
+        const [l, overview] = await Promise.allSettled([
+          api<Live>('/v1/live'),
+          full ? api('/v1/overview') : Promise.resolve(null),
+        ])
+        if (token !== seq.current) return
+        if (l.status === 'fulfilled') {
+          setLive(l.value)
+          setErr('')
+          setUpdated(new Date().toLocaleTimeString('zh-CN', { hour12: false }))
+        } else {
+          setLive(null)
+          setErr(l.reason.message)
+        }
+        if (overview.status === 'fulfilled' && overview.value) setData(overview.value)
+        else if (overview.status === 'rejected' && !data) notify(overview.reason.message, true)
+      } catch (e: any) {
+        notify(e.message, true)
+      }
+    },
+    [notify],
+  )
+  const refresh = useCallback(async () => {
+    if (changing.current) return
+    setBusy(true)
+    await read()
+    setBusy(false)
+  }, [read])
+  const open = useCallback(
+    async (s: Session | string) => {
+      const name = typeof s === 'string' ? s : s.name
+      if (changing.current || !name) return
+      ++seq.current
+      changing.current = true
+      setBusy(true)
+      try {
+        const l = await api<Live>('/v1/open', { chat: name })
+        setLive(l)
+        setErr('')
+        nav('inbox')
+        setModal(false)
+      } catch (e: any) {
+        notify(e.message, true)
+      } finally {
+        changing.current = false
+        setBusy(false)
+        void read()
+      }
+    },
+    [notify, read],
+  )
+  useEffect(() => {
+    const change = () => {
+      setPage(route())
+      setDrawer(false)
+      setModal(false)
+      window.scrollTo(0, 0)
+    }
+    const key = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setQ('')
+        setModal(true)
+      }
+      if (e.key === 'Escape') {
+        setDrawer(false)
+        setModal(false)
+      }
+    }
+    window.addEventListener('hashchange', change)
+    window.addEventListener('keydown', key)
+    return () => {
+      window.removeEventListener('hashchange', change)
+      window.removeEventListener('keydown', key)
+    }
+  }, [])
+  useEffect(() => {
+    let n = 0
+    void read()
+    const id = window.setInterval(
+      () => {
+        if (!document.hidden) void read(page.id !== 'inbox' || ++n % 5 === 0)
+      },
+      page.id === 'inbox' ? 3000 : 15000,
+    )
+    const check = () => {
+      if (!document.hidden) void read()
+    }
+    document.addEventListener('visibilitychange', check)
+    return () => {
+      window.clearInterval(id)
+      document.removeEventListener('visibilitychange', check)
+    }
+  }, [page, read])
+  const id = page.id
+  const date = new Intl.DateTimeFormat('zh-CN', {
+    month: 'long',
+    day: 'numeric',
+    weekday: 'long',
+    timeZone: 'Asia/Shanghai',
+  }).format(new Date())
+  return (
+    <div className={'shell' + (compact ? ' compact' : '') + (drawer ? ' drawer' : '')}>
+      {drawer && <button className="scrim" aria-label="关闭侧边栏" onClick={() => setDrawer(false)} />}
+      <aside className="sidebar">
+        <a className="brand" href="#home">
+          <img src="/mark.svg" alt="" width="38" />
+          <div>
+            微信工作台<small>WeChat Agent</small>
+          </div>
+        </a>
+        <nav>
+          {['工作空间', '智能助手', '系统管理'].map((group) => (
+            <div key={group} className="navgroup">
+              <div className="nav-label">{group}</div>
+              {items
+                .filter((i) => i.area === group)
+                .map((i) => (
+                  <a
+                    key={i.id}
+                    className={'navlink' + (id === i.id ? ' active' : '')}
+                    aria-current={id === i.id ? 'page' : undefined}
+                    href={'#' + i.id}
+                    onClick={() => setDrawer(false)}
+                    title={i.name}
+                  >
+                    <i.icon size={18} />
+                    <span>{i.name}</span>
+                    {i.id === 'inbox' && !!live?.sessions?.length && <b>{live.sessions.length}</b>}
+                  </a>
+                ))}
+            </div>
+          ))}
+        </nav>
+        <div className="sidebar-foot">
+          <a className="classic" href="/classic" title="经典控制台">
+            <ExternalLink size={16} />
+            <span>经典控制台</span>
+          </a>
+          <div className="instance">
+            <span className="instance-icon">
+              <Monitor size={18} />
+            </span>
+            <div>
+              <strong>本地服务</strong>
+              <small>Rust · v{data?.version || '0.6.0'}</small>
+            </div>
+            <i className={live ? 'dot' : 'dot quiet'} />
+          </div>
+        </div>
+      </aside>
+      <div className="body-col">
+        <header className="top">
+          <div className="inline">
+            <button
+              className="iconbtn"
+              aria-label="切换菜单"
+              onClick={() =>
+                window.matchMedia('(max-width: 900px)').matches ? setDrawer(!drawer) : setCompact(!compact)
+              }
+            >
+              <PanelLeft size={19} />
+            </button>
+            <span className="separator" />
+            <span className="crumb">{page.area}</span>
+            <ChevronRight className="crumb" size={14} />
+            <strong>{page.name}</strong>
+          </div>
+          <div className="inline bar-end">
+            <button
+              className="quick"
+              aria-label="搜索会话和功能"
+              onClick={() => {
+                setQ('')
+                setModal(true)
+              }}
+            >
+              <Search size={16} />
+              <span>搜索会话或功能</span>
+              <kbd>Ctrl K</kbd>
+            </button>
+            <span className="separator" />
+            <span className={'connection' + (live?.logged_in ? '' : ' offline')}>
+              <i className="dot" />
+              {live?.logged_in ? '微信在线' : err ? '连接异常' : '等待登录'}
+            </span>
+            <button
+              className="iconbtn"
+              aria-label="刷新"
+              title={'刷新 · ' + updated}
+              onClick={refresh}
+              disabled={busy}
+            >
+              <RefreshCw size={17} className={busy ? 'spin' : ''} />
+            </button>
+          </div>
+        </header>
+        <main className={'main page-' + id}>
+          {id !== 'inbox' && (
+            <div className="titlebar">
+              <div>
+                <h1>{page.name}</h1>
+                {id === 'home' && <span>{date}</span>}
+              </div>
+              <a className="btn desktop-entry" target="_blank" rel="noopener" href={desktopLink}>
+                <Monitor size={16} />
+                微信桌面
+                <ArrowUpRight size={14} />
+              </a>
+            </div>
+          )}
+          {err && (
+            <div className="errorbar">
+              <AlertCircle size={16} />
+              {err}
+              <button onClick={refresh}>重试</button>
+            </div>
+          )}
+          {id === 'home' && <Home data={data} live={live} onOpen={open} err={err} />}
+          {id === 'inbox' && (
+            <Inbox live={live} overview={data} open={open} busy={busy} refresh={refresh} notify={notify} />
+          )}
+          {id === 'models' && <Models onChange={refresh} />}
+          {(id === 'settings' || id === 'services') && <Settings key={id} page={id} />}
+          {(id === 'history' || id === 'logs') && <Registry key={id} page={id} />}
+          {id === 'automation' && (
+            <Automation live={live} overview={data} onChange={refresh} notify={notify} />
+          )}
+          {id === 'tools' && <Tools />}
+        </main>
+      </div>
+      {modal && (
+        <div
+          className="overlay"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setModal(false)
+          }}
+        >
+          <section className="palette panel" role="dialog" aria-label="快速访问">
+            <div className="inline">
+              <Search size={19} />
+              <input
+                autoFocus
+                placeholder="输入会话名或功能名称"
+                value={q}
+                onChange={(e) => setQ(e.target.value)}
+              />
+              <button className="iconbtn" onClick={() => setModal(false)}>
+                <X size={18} />
+              </button>
+            </div>
+            {live?.sessions
+              .filter((s) => s.name.includes(q.trim()))
+              .map((s, i) => (
+                <SessionRow key={i} row={s} hide onClick={() => open(s)} />
+              ))}
+            {items
+              .filter((i) => i.name.includes(q.trim()))
+              .map((i) => (
+                <a className="palette-nav" href={'#' + i.id} key={i.id} onClick={() => setModal(false)}>
+                  <i.icon size={17} />
+                  {i.name}
+                  <ChevronRight size={14} />
+                </a>
+              ))}
+            {q.trim() && (
+              <button className="palette-nav" onClick={() => open(q.trim())}>
+                <Search size={16} />
+                在微信中查找群聊「{q.trim()}」
+              </button>
+            )}
+          </section>
+        </div>
+      )}
+      {notice && (
+        <button
+          className={'toast' + (notice.bad ? ' bad' : '')}
+          role="status"
+          onClick={() => setNotice(null)}
+        >
+          {notice.bad ? <AlertCircle /> : <Check />}
+          {notice.text}
+          <X size={15} />
+        </button>
+      )}
+    </div>
+  )
+}
+createRoot(document.getElementById('root')!).render(<App />)

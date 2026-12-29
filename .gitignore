@@ -31,4 +31,7 @@ __pycache__/
 *.db-shm
 *.db-wal
 tmp/
+console-rs/target/
+console-rs/ui/node_modules/
+console-rs/ui/build/
 *.tmp

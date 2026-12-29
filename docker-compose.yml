@@ -1,7 +1,7 @@
-# Build a single shared image. The other two services depend on the builder
-# service and reuse its tag without pulling or concurrently rebuilding it.
+# The three Python services share a single image built by wechat-memory-sync.
+# The browser-facing Rust workspace is built separately.
 x-agent-image: &agent-image
-  image: ${WECHAT_AGENT_IMAGE:-linux-wechat-agent:0.5.0}
+  image: ${WECHAT_AGENT_IMAGE:-linux-wechat-agent:0.6.0}
   pull_policy: never
 
 services:
@@ -107,8 +107,9 @@ services:
     restart: unless-stopped
     depends_on:
       - wechat-ai-memory
-    ports:
-      - "${AGENT_CONSOLE_BIND:-127.0.0.1}:${AGENT_CONSOLE_PORT:-8078}:8078"
+    # Internal compatibility API. Only the Rust service publishes a console port.
+    expose:
+      - "8078"
     volumes:
       - ./runtime:/app/runtime
       - /var/run/docker.sock:/var/run/docker.sock:ro
@@ -128,3 +129,51 @@ services:
       - 0.0.0.0
       - --port
       - "8078"
+
+  wechat-workspace:
+    image: ${WECHAT_WORKSPACE_IMAGE:-linux-wechat-workspace:0.6.0}
+    pull_policy: ${WECHAT_WORKSPACE_PULL_POLICY:-build}
+    build:
+      context: .
+      dockerfile: console-rs/Dockerfile
+      args:
+        NODE_IMAGE: ${WORKSPACE_NODE_IMAGE:-node:24-bookworm-slim}
+        RUST_IMAGE: ${WORKSPACE_RUST_IMAGE:-rust:1-bookworm}
+        RUNTIME_IMAGE: ${WORKSPACE_RUNTIME_IMAGE:-debian:bookworm-slim}
+        NPM_REGISTRY: ${WORKSPACE_NPM_REGISTRY:-https://registry.npmjs.org}
+        CARGO_REGISTRY: ${WORKSPACE_CARGO_REGISTRY:-}
+        VITE_WECHAT_URL: ${VITE_WECHAT_URL:-}
+    container_name: wechat-workspace
+    restart: unless-stopped
+    depends_on:
+      - wechat-agent-console
+      - wechat-selkies
+    ports:
+      - "${AGENT_CONSOLE_BIND:-127.0.0.1}:${AGENT_CONSOLE_PORT:-8078}:8079"
+    # The compatibility service writes config.json as root with mode 0600.
+    # This service only needs read access and its own writable SQLite directory.
+    user: "0:0"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=64m
+    volumes:
+      - ./runtime:/runtime:ro
+      - ./runtime/workspace:/data
+    environment:
+      - BIND=0.0.0.0:8079
+      - LEGACY_URL=http://wechat-agent-console:8078
+      - PUBLIC_DIR=/app/public
+      - RUNTIME_DIR=/runtime
+      - WORKSPACE_DATA=/data
+      - CONSOLE_CONFIG=/runtime/agent-console/config.json
+      - MODEL_ALLOWED_ORIGINS=${MODEL_ALLOWED_ORIGINS:-}
+      - PELORUS_BASE_URL=http://wechat-selkies:3000
+      - PELORUS_USER=${CUSTOM_USER:-abc}
+      - PELORUS_PASSWORD=${PASSWORD:?Set a nonempty web password in .env}
+      - TZ=${TZ:-Asia/Shanghai}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

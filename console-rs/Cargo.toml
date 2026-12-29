@@ -1,0 +1,28 @@
+[package]
+name = "wechat-console"
+version = "0.6.0"
+edition = "2021"
+
+[dependencies]
+axum = { version = "0.8", features = ["macros"] }
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+chrono = "0.4"
+uuid = { version = "1", features = ["v4"] }
+regex = "1"
+rusqlite = { version = "0.32", features = ["bundled","hooks"] }
+tower-http = { version = "0.6", features = ["fs","trace","limit"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+futures-util = "0.3"
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+strip = true
+opt-level = 2

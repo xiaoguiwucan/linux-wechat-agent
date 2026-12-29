@@ -9,3 +9,7 @@ services:
 
   wechat-agent-console:
     image: local/wechat-memory-suite:latest
+
+  wechat-workspace:
+    pull_policy: build
+    image: local/wechat-workspace:latest
