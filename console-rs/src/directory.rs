@@ -145,6 +145,25 @@ fn read_snapshots(path: &Path) -> R<Snapshots> {
     Ok(snapshots)
 }
 
+/// Neither a preview nor a desktop notification can distinguish two
+/// different members with the same display name. A partial roster can
+/// prove a collision, but never prove uniqueness.
+pub(crate) fn ambiguous_sender(chat: &str, sender: &str) -> bool {
+    let Some(roster) = read_snapshots(&workspace().join("rosters.json"))
+        .ok()
+        .and_then(|s| s.groups.into_iter().find(|g| g.chat == chat))
+    else {
+        return false;
+    };
+    let name = sender.trim().to_lowercase();
+    roster
+        .members
+        .iter()
+        .filter(|m| m.name().to_lowercase() == name)
+        .nth(1)
+        .is_some()
+}
+
 fn unique(root: &Path, chat: &str) -> R<()> {
     if let Some(db) = archive::open(root, DB)? {
         if has_chats(&db)? {

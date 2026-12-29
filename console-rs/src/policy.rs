@@ -1,5 +1,6 @@
 //! Native group policy and dispatch. No desktop effects occur in this module.
 mod pacing;
+mod threads;
 use crate::{conversation, scope, workspace::text, App};
 use serde_json::{json, Value};
 type R<T> = Result<T, String>;
@@ -45,7 +46,7 @@ pub async fn check_simple(
     available(&cfg)?;
     let mut scoped = cfg.clone();
     scope::enrich(&mut scoped, &c, &rule.chat, sender, &rule.self_name, "")?;
-    let allowed = scoped["sender_allowed"] == true;
+    let allowed = scoped["sender_allowed"] == true && scoped["sender_ambiguous"] != true;
     if !allowed || restricted(&cfg, counts).is_some() {
         return Ok(None);
     }
@@ -86,11 +87,12 @@ fn history_for(chat: &str, recent: &Value) -> Vec<Value> {
     let now = chrono::Utc::now().timestamp();
     let mut history:Vec<_>=recent["items"].as_array().into_iter().flatten()
         .filter(|item|item["chat"]==chat && matches!(text(item,"kind"),"received"|"sent"))
-        .take(40)
+        .take(300)
         .filter_map(|item|{
             let age=now-chrono::DateTime::parse_from_rfc3339(text(item,"time")).ok()?.timestamp();
             if !(0..=86400).contains(&age){return None;}
-            let mut row=json!({"text":text(item,"text").chars().take(1000).collect::<String>(),
+            let mut row=json!({"id":item["id"],"reply_to":item["reply_to"],"text":text(item,"text").chars().take(1000).collect::<String>(),
+                "part_count":item["parts"].as_array().map_or(1,Vec::len),
                 "sender":text(item,"sender"),"is_self_message":item["kind"]=="sent","age_seconds":age});
             inherit_turn(&mut row,item);
             Some(row)
@@ -126,6 +128,9 @@ fn inherit_turn(row: &mut Value, src: &Value) {
         "limited",
         "session_state",
         "help_request",
+        "isolated_sender",
+        "room_limited",
+        "delivery",
     ] {
         if let Some(v) = src
             .get(key)
@@ -258,24 +263,28 @@ pub async fn plan(
     } else {
         text(newest, "self_mention")
     };
-    // A discontinuity invalidates old history, not the ability of a new
-    // addressed request to start its own task with this group's settings.
-    let adjacent = live_policy(rule, recent, transcript);
     let policy = &rule.policy;
-    let mut history = history_for(chat, recent);
-    let interrupted =
-        !history.is_empty() && adjacent["followup_seconds"] != rule.policy["followup_seconds"];
-    if interrupted {
-        history.clear();
-    }
-    let input = json!({"chat":chat,"text":body,"sender":sender,"recent":history,"self_mention":binding,
-        "policy":policy,"interrupted":interrupted,"parts":newest["parts"],"merge_wait_ms":newest["merge_wait_ms"],
+    let history = history_for(chat, recent);
+    let adjacent =
+        live_policy(rule, recent, transcript)["followup_seconds"] == policy["followup_seconds"];
+    let mut input = json!({"chat":chat,"text":body,"sender":sender,"self_mention":binding,
+        "policy":policy,"parts":newest["parts"],"merge_wait_ms":newest["merge_wait_ms"],
         "merge_reason":newest["merge_reason"],"merge_target_ms":newest["merge_target_ms"]});
     let mut scoped = cfg.clone();
     scope::enrich(&mut scoped, &config(s)?, chat, sender, binding, body)?;
+    if scoped["sender_ambiguous"] == true && newest["parts"].as_array().is_some_and(|a| a.len() > 1)
+    {
+        return Err("群成员出现重名，未使用合并后的消息".into());
+    }
     if policy.get("followup_seconds").is_some() {
         scoped["followup_seconds"] = policy["followup_seconds"].clone();
     }
+    threads::prepare(
+        &mut scoped,
+        &mut input,
+        &history,
+        threads::Source::Live { adjacent },
+    );
     let mut output = conversation::classify(&s.models, &scoped, &input).await;
     if recheck && output["self_mention"] != true {
         output["decision"] = json!("silent");
@@ -298,6 +307,7 @@ pub async fn plan(
     // Screen adjacency controls how we read the past, never the lifespan of
     // a newly confirmed answer. Use the saved group limits for the new turn.
     pacing::apply(&cfg, &input, &mut output, lane_counts, traffic);
+    threads::apply(&scoped, &input, &mut output);
     if output["decision"] == "reply" {
         match compose(s, &scoped, &input, &output).await {
             Ok(v) => {
@@ -347,14 +357,16 @@ pub async fn lab(
         sender
     };
     scope::enrich(&mut cfg, &config(s)?, chat, name, &r.self_name, body)?;
-    let rows = s.store.recent(chat.to_owned(), String::new(), 32).await?;
-    let history = recent
-        .as_array()
-        .filter(|a| !a.is_empty())
-        .cloned()
-        .unwrap_or_else(|| history_for(chat, &rows));
-    let input = json!({"chat":chat,"sender":name,"self_mention":r.self_name,"text":body,"recent":history,"evaluate_only":!generate});
+    let (history, source) = if let Some(rows) = recent.as_array().filter(|a| !a.is_empty()) {
+        (simulated_history(chat, rows), threads::Source::Simulated)
+    } else {
+        let rows = s.store.recent(chat.to_owned(), String::new(), 300).await?;
+        (history_for(chat, &rows), threads::Source::Recorded)
+    };
+    let mut input = json!({"chat":chat,"sender":name,"self_mention":r.self_name,"text":body,"evaluate_only":!generate});
+    threads::prepare(&mut cfg, &mut input, &history, source);
     let mut output = conversation::classify(&s.models, &cfg, &input).await;
+    threads::apply(&cfg, &input, &mut output);
     if generate && output["decision"] != "ignore" {
         let mut preview = output.clone();
         preview["decision"] = json!("reply");
@@ -383,17 +395,21 @@ pub async fn simulate(s: &App, v: &Value) -> R<Value> {
         .get("self_name")
         .and_then(Value::as_str)
         .unwrap_or(&saved.self_name);
-    let mut recent = vec![];
-    if v["use_recent"] == true {
-        let rows = s.store.recent(chat.to_string(), String::new(), 32).await?;
-        recent = history_for(chat, &rows);
-    } else if let Some(lines) = v["recent"].as_array() {
-        for line in lines.iter().rev().take(6).rev() {
-            let mut row = json!({"sender":text(line,"sender"),"text":text(line,"text").chars().take(500).collect::<String>(),"age_seconds":line["age_seconds"].as_u64().unwrap_or(0).min(86400),"is_self_message":line["is_self_message"]==true});
-            inherit_turn(&mut row, line);
-            recent.push(row);
-        }
-    }
+    let (recent, source) = if v["use_recent"] == true {
+        let rows = s.store.recent(chat.to_string(), String::new(), 300).await?;
+        (history_for(chat, &rows), threads::Source::Recorded)
+    } else {
+        (
+            simulated_history(
+                chat,
+                v["recent"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default(),
+            ),
+            threads::Source::Simulated,
+        )
+    };
     let mut cfg = merged(s, chat, policy).await?;
     let parts = simulated_parts(&cfg, v, body)?;
     let combined = parts.join(" ");
@@ -415,9 +431,11 @@ pub async fn simulate(s: &App, v: &Value) -> R<Value> {
     let traffic = number("recent_per_minute", parts.len() as i64, 1000)?.max(parts.len() as i64);
     let mut input = json!({"chat":chat,"sender":sender,"text":combined,"parts":parts,"merge_wait_ms":expected_wait,
         "merge_reason":merge_reason,"merge_target_ms":expected_wait,
-        "recent":recent,"self_mention":binding,"evaluate_only":v["semantic"]!=true,"classify_only":!preview});
+        "self_mention":binding,"evaluate_only":v["semantic"]!=true,"classify_only":!preview});
+    threads::prepare(&mut cfg, &mut input, &recent, source);
     let mut judged = conversation::classify(&s.models, &cfg, &input).await;
     pacing::apply(&cfg, &input, &mut judged, (elapsed, 0, 0), traffic);
+    threads::apply(&cfg, &input, &mut judged);
     input["evaluate_only"] = json!(false);
     let mut result = decision(&judged, chat);
     if preview && judged["decision"] == "reply" {
@@ -427,6 +445,19 @@ pub async fn simulate(s: &App, v: &Value) -> R<Value> {
         result["send_delay_seconds"] = reply["send_delay_seconds"].clone();
     }
     Ok(result)
+}
+
+fn simulated_history(chat: &str, lines: &[Value]) -> Vec<Value> {
+    let mut recent = vec![];
+    for line in lines.iter().rev().take(120).rev() {
+        if !text(line, "chat").is_empty() && line["chat"] != chat {
+            continue;
+        }
+        let mut row = json!({"sender":text(line,"sender").chars().take(128).collect::<String>(),"text":text(line,"text").chars().take(500).collect::<String>(),"age_seconds":line["age_seconds"].as_u64().unwrap_or(0).min(86400),"is_self_message":line["is_self_message"]==true});
+        inherit_turn(&mut row, line);
+        recent.push(row);
+    }
+    recent
 }
 
 fn simulated_parts(cfg: &Value, v: &Value, body: &str) -> R<Vec<String>> {
@@ -493,7 +524,14 @@ pub fn decision(v: &Value, chat: &str) -> Value {
         "recent_per_minute",
         "session_expires_at",
         "session_ttl",
-    ] {
+        "require_quote",
+        "isolated_sender",
+        "room_limited",
+        "atmosphere_reason",
+    ]
+    .into_iter()
+    .chain(threads::METRICS.iter().copied())
+    {
         if let Some(value) = v.get(key) {
             out[key] = value.clone();
         }

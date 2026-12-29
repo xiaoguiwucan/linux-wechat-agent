@@ -11,7 +11,14 @@ import {
   Plus,
 } from 'lucide-react'
 import { api } from './api'
-import { SessionEditor, checkSession, sessionSwitches, sessionFields } from './AutomationRhythm'
+import {
+  SessionEditor,
+  checkSession,
+  sessionSwitches,
+  sessionFields,
+  type QuoteMode,
+} from './AutomationRhythm'
+import { GroupConversation, type SourceState } from './GroupConversation'
 
 export const activity = { quiet: '安静', normal: '正常', active: '活跃', wild: '发疯' }
 
@@ -97,6 +104,7 @@ export type Overrides = Partial<Record<NumericKey, number>> &
     persona_text?: string
     reply_length?: keyof typeof lengths
     member_familiarity?: Record<string, number>
+    quote_mode?: QuoteMode
   }
 
 // A missing value inherits the default. Preserve explicit false and zero and
@@ -108,6 +116,7 @@ export function overrides(input?: Overrides): Overrides {
     'persona_id',
     'persona_text',
     'reply_length',
+    'quote_mode',
     ...switches,
     ...Object.keys(fields),
   ] as (keyof Overrides)[]
@@ -180,10 +189,12 @@ export function overrideError(p: Overrides = {}) {
 export function GroupPolicy({
   chat,
   value = {},
+  source,
   onChange,
 }: {
   chat: string
   value?: Overrides
+  source?: SourceState
   onChange: (policy: Overrides) => void
 }) {
   const put = (change: Overrides) => onChange(overrides({ ...value, ...change }))
@@ -233,6 +244,7 @@ export function GroupPolicy({
         </button>
       </div>
       <small>留空沿用默认或全局设置，保存后只对本群生效。</small>
+      <GroupConversation value={value} put={put} source={source} />
       <details id="au-criteria" name="au-intent" className="au-advanced">
         <summary>
           <Sparkles size={16} />

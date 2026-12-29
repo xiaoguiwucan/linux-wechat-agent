@@ -120,6 +120,12 @@ pub fn validate_policy(value: &Value) -> R<()> {
     let data = value.as_object().ok_or("群策略必须为对象")?;
     for (key, v) in data {
         let valid = match key.as_str() {
+            "parallel_limit" => v.as_u64().is_some_and(|n| (1..=12).contains(&n)),
+            "atmosphere_window_seconds" => v.as_u64().is_some_and(|n| (30..=900).contains(&n)),
+            "busy_messages" => v.as_u64().is_some_and(|n| (4..=100).contains(&n)),
+            "participation_pct" => v.as_u64().is_some_and(|n| (5..=100).contains(&n)),
+            "independent_source" | "atmosphere_enabled" => v.is_boolean(),
+            "quote_mode" => matches!(v.as_str(), Some("auto" | "always" | "off")),
             "mode" => matches!(v.as_str(), Some("quiet" | "normal" | "active" | "wild")),
             "session_enabled" | "cross_topic" | "merge_enabled" | "dynamic_cooldown"
             | "natural_voice" | "avoid_service_tone" | "adaptive_merge" | "learn_intervals"
@@ -284,6 +290,7 @@ impl Store {
  CREATE TABLE IF NOT EXISTS decisions(seq INTEGER PRIMARY KEY,chat TEXT NOT NULL,at INTEGER NOT NULL,detail TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS decisions_chat ON decisions(chat,seq);
  CREATE TABLE IF NOT EXISTS decision_links(decision_seq INTEGER PRIMARY KEY,record_seq INTEGER,request_id TEXT);
+ CREATE TABLE IF NOT EXISTS sent_links(sent_seq INTEGER PRIMARY KEY,record_seq INTEGER NOT NULL);
  CREATE INDEX IF NOT EXISTS decision_links_request ON decision_links(request_id);
  CREATE UNIQUE INDEX IF NOT EXISTS decision_links_record ON decision_links(record_seq);
  UPDATE decisions SET detail=json_set(detail,'$.delivery','cancelled')
@@ -304,6 +311,12 @@ impl Store {
             conn.execute_batch("ALTER TABLE records ADD COLUMN sender TEXT NOT NULL DEFAULT ''")
                 .map_err(db_err)?;
         }
+        conn.execute(
+            "DELETE FROM sent_links WHERE sent_seq IN (SELECT seq FROM records WHERE at<?1)
+            OR record_seq IN (SELECT seq FROM records WHERE at<?1)",
+            [now() - 30 * 86400],
+        )
+        .map_err(db_err)?;
         conn.execute("DELETE FROM decision_links WHERE decision_seq IN (SELECT seq FROM decisions WHERE at<?1)
             OR record_seq IN (SELECT seq FROM records WHERE at<?1)",[now()-30*86400]).map_err(db_err)?;
         conn.execute("DELETE FROM decisions WHERE at<?1", [now() - 30 * 86400])
@@ -457,7 +470,17 @@ impl Store {
             Err("重复操作或上次发送结果未确认，请先检查原群".into())
         }
     }
+    #[cfg(test)]
     pub async fn finish(&self, id: String, state: &'static str, body: String) -> R<()> {
+        self.finish_bound(id, state, body, None).await
+    }
+    pub(crate) async fn finish_bound(
+        &self,
+        id: String,
+        state: &'static str,
+        body: String,
+        quoted: Option<crate::desktop::Quote>,
+    ) -> R<()> {
         self.run(move |c| {
             let tx = c.transaction()?;
             let changed = tx.execute(
@@ -474,6 +497,24 @@ impl Store {
                     params![id, body],
                 )?;
                 let seq=tx.last_insert_rowid();
+                // Keep the trigger and confirmed echo linked across restarts,
+                // even if another group member spoke during model generation.
+                // A plain manual send has no trigger. For an explicitly
+                // quoted manual reply, only link an exact, recent inbound
+                // previously captured in this room, never an older match.
+                if let Some(q)=quoted {
+                    tx.execute("INSERT INTO sent_links(sent_seq,record_seq)
+                        SELECT ?1,r.seq FROM deliveries d JOIN records r ON r.chat=d.chat
+                        WHERE d.id=?2 AND d.mode='manual' AND r.kind='received' AND r.sender=?3 AND r.text=?4
+                        AND r.at BETWEEN ?5-86400 AND ?5 AND r.seq=(SELECT MAX(seq) FROM records
+                        WHERE chat=d.chat AND kind IN ('received','sent') AND seq<?1)",
+                        params![seq,id,q.sender,q.text,now()])?;
+                }
+                tx.execute("INSERT INTO sent_links(sent_seq,record_seq)
+                    SELECT ?1,l.record_seq FROM decision_links l
+                    JOIN records r ON r.seq=l.record_seq AND r.kind='received'
+                    JOIN deliveries d ON d.id=l.request_id AND d.chat=r.chat AND d.mode='auto'
+                    WHERE l.request_id=?2",params![seq,id])?;
                 tx.execute("INSERT OR REPLACE INTO record_lane(seq,lane) SELECT ?1,COALESCE(l.lane,d.mode)
                     FROM deliveries d LEFT JOIN response_lane l ON l.id=d.id WHERE d.id=?2",params![seq,id])?;
             }
@@ -502,6 +543,8 @@ impl Store {
     }
     pub async fn prune(&self) -> R<usize> {
         self.run(|c| {
+            c.execute("DELETE FROM sent_links WHERE sent_seq IN (SELECT seq FROM records WHERE at<?1)
+                 OR record_seq IN (SELECT seq FROM records WHERE at<?1)",[now()-30*86400])?;
             c.execute(
                 "DELETE FROM record_lane WHERE seq IN (SELECT seq FROM records WHERE at<?1)",
                 [now() - 30 * 86400],
@@ -569,7 +612,7 @@ impl Store {
     pub async fn decisions(&self, chat: String) -> R<Value> {
         self.run(move |c| {
             let mut stmt = c.prepare(
-                "SELECT h.detail,d.state,d.at FROM decisions h
+                "SELECT h.detail,d.state,d.at,h.seq FROM decisions h
                  LEFT JOIN decision_links l ON l.decision_seq=h.seq
                  LEFT JOIN deliveries d ON d.id=l.request_id AND d.chat=h.chat
                  WHERE h.chat=?1 AND h.at>=?2 ORDER BY h.seq DESC LIMIT 60",
@@ -580,10 +623,12 @@ impl Store {
                     row.get::<_, String>(0)?,
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, i64>(3)?,
                 ))
             })? {
-                let (raw, status, at) = row?;
+                let (raw, status, at, seq) = row?;
                 if let Ok(mut v) = serde_json::from_str::<Value>(&raw) {
+                    v["seq"] = json!(seq);
                     if let Some(status) = status {
                         if status == "confirmed" {
                             if let (Some(at), Some(seconds)) = (at, v["session_ttl"].as_i64()) {
@@ -625,9 +670,11 @@ impl Store {
     pub async fn recent(&self, chat: String, q: String, limit: usize) -> R<Value> {
         self.run(move |c| {
             let mut st = c.prepare(
-                "SELECT r.seq,r.chat,r.at,r.kind,r.text,r.sender,h.detail,l.lane FROM records r
+                "SELECT r.seq,r.chat,r.at,r.kind,r.text,r.sender,h.detail,l.lane,sl.record_seq,d.state FROM records r
                  LEFT JOIN record_lane l ON l.seq=r.seq
+                 LEFT JOIN sent_links sl ON sl.sent_seq=r.seq
                  LEFT JOIN decision_links dl ON dl.record_seq=r.seq
+                 LEFT JOIN deliveries d ON d.id=dl.request_id AND d.chat=r.chat
                  LEFT JOIN decisions h ON h.seq=dl.decision_seq AND h.chat=r.chat
                  WHERE (?1='' OR r.chat=?1) AND (?2='' OR instr(r.text,?2))
                  ORDER BY r.seq DESC LIMIT ?3",
@@ -640,12 +687,14 @@ impl Store {
                 });
                 if let Some(raw)=r.get::<_,Option<String>>(6)?{
                     if let Ok(detail)=serde_json::from_str::<Value>(&raw){
-                        for key in ["lane","decision","addressee","topic","session_state","limited","parts","help_request","task_topic","task_goal","task_constraints"] {
+                        for key in ["lane","decision","addressee","topic","session_state","limited","parts","help_request","task_topic","task_goal","task_constraints","delivery","isolated_sender","room_limited"] {
                             if let Some(value)=detail.get(key){row[key]=value.clone();}
                         }
                     }
                 }
                 if let Some(lane)=r.get::<_,Option<String>>(7)?{row["lane"]=json!(lane);}
+                if let Some(seq)=r.get::<_,Option<i64>>(8)?{row["reply_to"]=json!(seq);}
+                if let Some(state)=r.get::<_,Option<String>>(9)?{row["delivery"]=json!(state);}
                 Ok(row)
             })?.collect::<Result<Vec<_>,_>>()?;
             Ok(json!({"items":items}))
@@ -1027,6 +1076,52 @@ mod trace_tests {
             let mut bad = valid.clone();
             bad[key] = value;
             assert!(validate_policy(&bad).is_err(), "{key}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod manual_quote_tests {
+    use super::*;
+    #[tokio::test]
+    async fn confirmed_manual_link_requires_exact_latest_author_and_text() {
+        for (i, (sender, body, matched)) in [
+            ("甲", "刚才那条", true),
+            ("乙", "刚才那条", false),
+            ("甲", "上条", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let d = tempfile::tempdir().unwrap();
+            let s = Store::init(d.path().into()).unwrap();
+            let chat = "测试群".to_string();
+            for (who, what) in [("乙", "刚才那条"), ("甲", "上条"), ("甲", "刚才那条")]
+            {
+                s.note_from(chat.clone(), "received", what.into(), who.into())
+                    .await
+                    .unwrap();
+            }
+            // A human may return to a verified question after a long pause.
+            s.open()
+                .unwrap()
+                .execute("UPDATE records SET at=at-1285", [])
+                .unwrap();
+            let id = format!("manual-{i}");
+            s.reserve(id.clone(), chat.clone(), "答复", "manual")
+                .await
+                .unwrap();
+            let q = crate::desktop::Quote {
+                sender: sender.into(),
+                text: body.into(),
+            };
+            s.finish_bound(id, "confirmed", "答复".into(), Some(q))
+                .await
+                .unwrap();
+            let items = s.recent(chat, "".into(), 5).await.unwrap();
+            let echo = &items["items"][0];
+            assert_eq!(echo["lane"], "manual");
+            assert_eq!(echo["reply_to"] == items["items"][1]["id"], matched);
         }
     }
 }

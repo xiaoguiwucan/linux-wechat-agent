@@ -383,12 +383,9 @@ impl Batch {
                     || (next.direct && !prev.direct && prev.body.contains(['@', '＠']))
             });
             if boundary {
-                if self.priority() {
-                    self.interrupted = true;
-                } else {
-                    self.evidence.clear();
-                    self.first = self.last;
-                }
+                // A different verified participant gets a separate turn.
+                // Keep the previous evidence until the live row is checked.
+                self.interrupted = true;
             }
         }
         self.evidence.push(item);
@@ -406,13 +403,30 @@ impl Batch {
         rate: usize,
     ) -> Option<Vec<Turn>> {
         let tail = rows.last()?;
-        let latest = Proof::from_row(tail, rule)?;
-        let size = self.evidence.len().min(rows.len());
-        if size == 0 {
+        let latest = Proof::from_row(tail, rule);
+        let named = self.evidence.last()?.as_ref()?;
+        if tail["sender"] != named.sender
+            || tail["text"] != named.body
+            || tail["own"] == true
+            || tail["kind"] != "text"
+        {
             return None;
         }
+        // Muted groups often change their preview without increasing the
+        // unread count. A fresh exact suffix can be longer than that delta.
+        let bound = if rule.policy["independent_source"] != false {
+            rows.iter()
+                .rev()
+                .take(24)
+                .take_while(|r| r["message_source"].is_string())
+                .count()
+        } else {
+            0
+        };
+        let size = self.evidence.len().max(bound).min(rows.len());
         let offset = rows.len() - size;
-        let mut proofs = self.evidence[self.evidence.len() - size..].to_vec();
+        let mut proofs = vec![None; size.saturating_sub(self.evidence.len())];
+        proofs.extend_from_slice(&self.evidence[self.evidence.len().saturating_sub(size)..]);
         let span = &rows[offset..];
         for (proof, row) in proofs.iter_mut().zip(span) {
             if proof.as_ref().is_some_and(|p| !p.verified(row)) {
@@ -420,13 +434,18 @@ impl Batch {
             }
         }
         let last = proofs.last_mut()?;
-        if last.as_ref()?.sender != latest.sender {
-            return None;
-        }
         // A preview with a native @ badge can be cleared by selecting its
         // session. Only a binding proven on the actual row can authorise it.
-        *last = Some(latest);
-        if proofs.iter().any(Option::is_none) && self.options.count > 1 {
+        *last = latest;
+        for (proof, row) in proofs.iter_mut().zip(span) {
+            if proof.is_none() && row["message_source"].is_string() {
+                *proof = Proof::from_row(row, rule)
+            }
+        }
+        if rule.policy["independent_source"] != false
+            && proofs.iter().any(Option::is_none)
+            && self.options.count > 1
+        {
             align_archive(rule, span, &mut proofs);
         }
         // A direct mention stays attached to its own speaker if someone else
@@ -434,20 +453,32 @@ impl Batch {
         let mut turns = vec![];
         let mut lower = 0;
         while lower < size {
-            let direct = proofs[lower..]
-                .iter()
-                .position(|v| v.as_ref().is_some_and(|p| p.direct));
-            let target = match direct {
-                Some(relative) => lower + relative,
-                None if turns.is_empty() => size - 1,
-                None => break,
+            let Some(relative) = proofs[lower..].iter().position(Option::is_some) else {
+                break;
             };
+            let first = lower + relative;
+            let speaker = &proofs[first].as_ref()?.sender;
+            let ambiguous = proofs
+                .get(first + 1)
+                .and_then(Option::as_ref)
+                .is_some_and(|p| &p.sender == speaker)
+                && crate::scope::ambiguous_for_merge(&rule.chat, speaker);
+            let group = proofs[first..]
+                .iter()
+                .take(if ambiguous { 1 } else { self.options.count })
+                .take_while(|p| p.as_ref().is_some_and(|p| &p.sender == speaker));
+            let target = first
+                + group
+                    .enumerate()
+                    .find_map(|(i, p)| p.as_ref()?.direct.then_some(i))
+                    .unwrap_or(0);
             let chosen = proofs[target].as_ref()?;
             let same = |idx: usize| {
-                proofs[idx].as_ref().is_some_and(|p| {
-                    p.sender == chosen.sender
-                        && !(chosen.direct && !p.direct && p.body.contains(['@', '＠']))
-                })
+                !ambiguous
+                    && proofs[idx].as_ref().is_some_and(|p| {
+                        p.sender == chosen.sender
+                            && !(chosen.direct && !p.direct && p.body.contains(['@', '＠']))
+                    })
             };
             let mut start = target;
             let mut end = target + 1;
@@ -496,7 +527,12 @@ impl Batch {
             // consume a second sender's direct address when closing the first.
             lower = end;
         }
-        Some(turns)
+        if turns.len() > 1 {
+            for turn in &mut turns {
+                turn.newest["interleaved_batch"] = json!(true);
+            }
+        }
+        (!turns.is_empty()).then_some(turns)
     }
 }
 
@@ -721,7 +757,9 @@ mod tests {
         feed(&mut b, &r, &rows, 1, next);
         assert!(b.priority() && b.remaining(next).is_zero());
         let turns = b.resolve(&rows, &r, next, 2).unwrap();
-        assert_eq!(turns.len(), 1);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[1].newest["sender"], "乙");
+        assert_eq!(turns[1].newest["parts"], json!(["早上九点半要到公司"]));
         assert_eq!(turns[0].newest["sender"], "甲");
         assert_eq!(turns[0].newest["parts"], json!([goal]));
         assert_eq!(turns[0].transcript.len(), 1);
@@ -877,6 +915,33 @@ mod tests {
             .contains("没看见"));
     }
 
+    #[test]
+    fn muted_room_can_recover_a_verified_suffix_without_backfilling_an_old_row() {
+        let r = rule();
+        let mut rows = vec![
+            msg("", "旧内容"),
+            msg("甲", "@小风 在吗"),
+            msg("乙", "@小风 有人吗"),
+        ];
+        for row in rows.iter_mut().skip(1) {
+            row["message_source"] = json!("atspi")
+        }
+        let t = Instant::now();
+        let mut b = Batch::new(&r, t);
+        feed(&mut b, &r, &rows, 1, t);
+        let turns = b.resolve(&rows, &r, t, 2).unwrap();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].newest["sender"], "甲");
+        assert_eq!(turns[1].newest["sender"], "乙");
+        assert!(turns.iter().all(|t| t.newest["interleaved_batch"] == true));
+        rows[2]["quoted_target"] = json!("丙");
+        rows[2]["text"] = json!("是吗");
+        let mut b = Batch::new(&r, t);
+        feed(&mut b, &r, &rows, 1, t);
+        let turns = b.resolve(&rows, &r, t, 2).unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].newest["sender"], "甲");
+    }
     #[test]
     fn replies_to_other_people_cannot_join_a_task_except_direct_mentions() {
         let mut r = rule();

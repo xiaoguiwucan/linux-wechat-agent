@@ -154,6 +154,7 @@
 .msg small {
   display: block;
   margin-bottom: 5px;
+  overflow-wrap: anywhere;
 }
 .bubble-icon {
   width: 32px;
@@ -267,6 +268,21 @@
   text-overflow: ellipsis;
   flex: 1;
 }
+.confirm-quote {
+  border-left: 3px solid var(--green);
+  padding-left: 12px;
+  line-height: 1.65;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.confirm-quote > div {
+  max-height: 18dvh;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+.confirm-quote small {
+  color: var(--muted);
+}
 .confirm {
   width: min(420px, 92vw);
   border-radius: 17px;
@@ -370,6 +386,9 @@
   }
   .msg > div:first-of-type {
     max-width: calc(100% - 98px);
+  }
+  .msg:has([aria-label='微信引用回复']) > div:first-of-type {
+    max-width: calc(100% - 126px);
   }
   .bubble {
     font-size: 13px;

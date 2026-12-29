@@ -371,6 +371,10 @@ fn existing_matching_body_is_not_a_confirmation() {
 #[derive(Default)]
 struct Fake {
     tree: Value,
+    menu: Option<String>,
+    selected_quote: Option<String>,
+    wrong_author: bool,
+    corrupt_echo: bool,
     actions: Vec<Value>,
     on_select: Option<Value>,
     change_recipient: bool,
@@ -401,6 +405,16 @@ async fn action(State(shared): State<Shared>, Json(action): Json<Value>) -> Json
             let msg = state.tree["tree"]["children"][1]["text"].take();
             state.tree["tree"]["children"][2]["states"]["enabled"] = json!(false);
             let body = msg.as_str().unwrap();
+            let mut echo = body.to_owned();
+            if let Some(card) = state.selected_quote.take() {
+                state.tree["tree"]["children"]
+                    .as_array_mut()
+                    .unwrap()
+                    .truncate(6);
+                if !state.corrupt_echo {
+                    echo = format!("{body}\n{card}");
+                }
+            }
             let selected = state.tree["tree"]["children"][3]["children"]
                 .as_array_mut()
                 .unwrap()
@@ -414,7 +428,44 @@ async fn action(State(shared): State<Shared>, Json(action): Json<Value>) -> Json
                 .unwrap();
             let last = &rows.last().unwrap()["bounds"];
             let y = last["y"].as_i64().unwrap() + last["h"].as_i64().unwrap();
-            rows.push(item(body, y as i32, 80));
+            rows.push(item(&echo, y as i32, 80));
+        }
+        Some("click") if action["arguments"]["button"] == "right" => {
+            let y = action["arguments"]["at"][1].as_i64().unwrap();
+            let rows = state.tree["tree"]["children"][4]["children"]
+                .as_array()
+                .unwrap();
+            let row = rows
+                .iter()
+                .find(|r| {
+                    let b = &r["bounds"];
+                    let start = b["y"].as_i64().unwrap();
+                    (start..start + b["h"].as_i64().unwrap()).contains(&y)
+                })
+                .unwrap();
+            let raw = row["name"].as_str().unwrap();
+            let name = if state.wrong_author {
+                "异名"
+            } else if raw == "好的" {
+                "小禾"
+            } else if raw.starts_with('＠') {
+                "乙"
+            } else {
+                "甲"
+            };
+            state.menu = Some(format!("引用 {name} 的消息 : {raw}"));
+        }
+        Some("click") if state.menu.is_some() => {
+            assert_eq!(action["arguments"]["at"], json!([404, 310]));
+            let label = state.menu.take().unwrap();
+            state.selected_quote = Some(label.clone());
+            let nodes = state.tree["tree"]["children"].as_array_mut().unwrap();
+            nodes.push(control("invalid", &label, geometry(300, 688, 100, 24)));
+            nodes.push(control(
+                "button",
+                "删除引用消息",
+                geometry(404, 688, 16, 16),
+            ));
         }
         Some("click") => {
             if let Some(next) = state.on_select.take() {
@@ -446,6 +497,14 @@ async fn local() -> (Desktop, Shared) {
         .route(
             "/base/api/pelorus/window/4/tree",
             get(|State(s): State<Shared>| async move { Json(s.lock().unwrap().tree.clone()) }),
+        )
+        .route(
+            "/base/api/pelorus/test-popup",
+            post(|State(s): State<Shared>, Json(q): Json<Value>| async move {
+                assert_eq!(q["kind"], "quote");
+                assert!(s.lock().unwrap().menu.is_some());
+                Json(json!({"ok":true,"count":1,"x":404,"y":310}))
+            }),
         )
         .route("/base/api/pelorus/tool", post(action))
         .with_state(shared.clone());
@@ -911,4 +970,62 @@ fn withdrawal_is_a_boundary_and_keeps_the_previous_row_unattributed() {
     assert_eq!(summary["messages"][1]["sender"], "");
     data["tree"]["children"][4]["children"][4] = item(body, 331, 80);
     assert_eq!(read(&data).summary()["messages"][2]["kind"], "text");
+}
+
+#[tokio::test]
+async fn native_card_must_match_and_unquoted_echo_is_uncertain() {
+    for (wrong, corrupt) in [(true, false), (false, true), (false, false)] {
+        let (driver, shared) = local().await;
+        {
+            let mut state = shared.lock().unwrap();
+            state.wrong_author = wrong;
+            state.corrupt_echo = corrupt;
+        }
+        let rev = crate::workspace::revision(&driver.snapshot().await.unwrap());
+        let q = Quote {
+            sender: "小禾".into(),
+            text: "好的".into(),
+        };
+        let result = driver.send_bound("演练甲群", "了解", &rev, Some(&q)).await;
+        if wrong {
+            assert!(result.is_err());
+            assert!(shared
+                .lock()
+                .unwrap()
+                .actions
+                .iter()
+                .all(|v| v["name"] == "click"));
+            assert_eq!(driver.snapshot().await.unwrap()["draft"], true);
+        } else {
+            let out = result.unwrap();
+            assert_eq!(out["confirmed"], !corrupt);
+            assert_eq!(out["uncertain"], corrupt);
+            assert_eq!(
+                shared
+                    .lock()
+                    .unwrap()
+                    .actions
+                    .iter()
+                    .filter(|v| v["name"] == "key")
+                    .count(),
+                1
+            );
+        }
+    }
+}
+#[test]
+fn duplicate_body_or_unverified_author_never_selects_a_quote() {
+    let mut p = payload();
+    let q = Quote {
+        sender: "小禾".into(),
+        text: "好的".into(),
+    };
+    assert!(read(&p).quote_point(&p, &q).is_ok());
+    let bad = Quote {
+        sender: "另一位".into(),
+        text: q.text.clone(),
+    };
+    assert!(read(&p).quote_point(&p, &bad).is_err());
+    p["tree"]["children"][4]["children"][2]["name"] = json!("好的");
+    assert!(read(&p).quote_point(&p, &q).is_err());
 }

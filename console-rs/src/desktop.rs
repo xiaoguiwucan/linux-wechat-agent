@@ -3,6 +3,8 @@
 
 mod actions;
 mod catalog;
+mod quote;
+pub(crate) use quote::Quote;
 mod roster;
 pub(crate) use actions::popup_cli;
 #[cfg(test)]
@@ -23,6 +25,7 @@ const MAX_RESPONSE: usize = 8 * 1024 * 1024;
 /// may be attempted by an independent controller.
 pub(crate) const ROSTER_YIELDED: &str = "有新消息，暂停同步";
 pub const NOT_VISIBLE: &str = "未在可见会话中找到该名称";
+pub(crate) const AMBIGUOUS_QUOTE: &str = "引用原文不唯一或不可见，已停止发送";
 const UNCERTAIN: &str = "微信提交结果不明，请到原群核对，勿重复发送";
 
 struct Endpoint {
@@ -267,6 +270,15 @@ impl Desktop {
         body: &str,
         expected_revision: &str,
     ) -> Result<Value, String> {
+        self.send_bound(name, body, expected_revision, None).await
+    }
+    pub(crate) async fn send_bound(
+        &self,
+        name: &str,
+        body: &str,
+        expected_revision: &str,
+        quote: Option<&Quote>,
+    ) -> Result<Value, String> {
         validate_name(name)?;
         if body.trim().is_empty()
             || body.chars().count() > 4000
@@ -289,7 +301,9 @@ impl Desktop {
         check_chat(&frame)?;
         frame.require_empty()?;
         let pin = frame.window.clone();
-        if !frame.editor_focused() {
+        if let Some(q) = quote {
+            frame = client.prepare_quote(&pin, q, &check_chat).await?;
+        } else if !frame.editor_focused() {
             let point = frame.editor_point()?;
             client.tool(&pin, "click", json!({"at":point})).await?;
             frame = client.frame(Some(&pin)).await?;
@@ -305,7 +319,14 @@ impl Desktop {
             .map_err(|_| "输入结果未确认，未提交消息，请检查草稿")?;
         let before = client.frame(Some(&pin)).await?;
         check_chat(&before)?;
-        before.require_draft(body)?;
+        if let Some(q) = quote {
+            before.check_body(body)?;
+            if !before.quote_matches(q) {
+                return Err("微信引用在输入期间已变化，保留草稿未发送".into());
+            }
+        } else {
+            before.require_draft(body)?;
+        }
         let unknown = || {
             json!({
                 "ok":false, "confirmed":false, "uncertain":true, "error":UNCERTAIN
@@ -328,10 +349,14 @@ impl Desktop {
             if after.require_group(name).is_err() {
                 return Ok(unknown());
             }
-            if after.require_empty().is_ok() && after.has_new_echo(&before, body) {
+            if after.require_empty().is_ok()
+                && after.has_new_echo(&before, body)
+                && quote.is_none_or(|q| after.quoted_echo(q))
+            {
                 return Ok(json!({
                     "ok":true, "confirmed":true, "uncertain":false, "sent":true,
-                    "confirmed_by":"desktop_echo", "input_cleared":true,
+                    "confirmed_by":if quote.is_some(){"native_quote_echo"}else{"desktop_echo"},
+                    "input_cleared":true,
                     "window_id":pin.id
                 }));
             }

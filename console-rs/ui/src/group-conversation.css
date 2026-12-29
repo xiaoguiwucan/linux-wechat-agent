@@ -1,0 +1,120 @@
+.gc-editor {
+  container: gc-editor / inline-size;
+  font-size: 13px;
+}
+.gc-editor .au-head strong {
+  font-weight: 600;
+}
+.au-root .gc-editor .au-head button {
+  color: var(--green);
+  min-height: 28px;
+  font-size: 12px;
+}
+.au-root .gc-editor .as-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+  cursor: pointer;
+  margin-block: 12px 6px;
+  font-weight: 600;
+}
+.au-root .gc-editor .as-controls {
+  align-items: start;
+  margin-block: 8px;
+  column-gap: 16px;
+  row-gap: 8px;
+}
+.au-root .gc-editor .as-controls > label {
+  gap: 5px;
+}
+.au-root .gc-editor .as-controls select {
+  min-height: 35px;
+  padding-block: 6px;
+}
+.gc-editor .gc-mood {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.gc-editor small,
+.gc-source,
+.gc-turn {
+  color: var(--as-text);
+  font-size: 12px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.gc-source,
+.gc-turn {
+  background: var(--bg);
+  border-radius: 9px;
+  padding: 9px 12px;
+  margin-top: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.gc-source,
+.gc-turn > div {
+  display: flex;
+  align-items: center;
+  gap: 3px 10px;
+}
+.gc-source strong {
+  display: block;
+}
+.gc-source svg,
+.gc-turn svg {
+  flex: none;
+  color: var(--green);
+}
+.gc-turn > div {
+  flex-wrap: wrap;
+}
+.gc-turn > * + * {
+  margin-top: 4px;
+  display: block;
+}
+.gc-source strong,
+.gc-turn strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+.gc-warning {
+  color: #96531a;
+}
+.gc-lines {
+  display: grid;
+  gap: 6px;
+  margin: 8px 0;
+  padding: 0;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.gc-lines li {
+  display: grid;
+  grid-template-columns: 50px 28px minmax(0, 1fr);
+  gap: 8px;
+}
+.gc-lines li > :first-child {
+  font-size: 12px;
+  color: var(--as-text);
+}
+.gc-lines strong {
+  color: var(--green);
+  font-weight: 600;
+}
+.au-root .au-tags span {
+  overflow-wrap: anywhere;
+}
+@container gc-editor (max-width:390px) {
+  .gc-editor .as-controls {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .gc-editor .as-control {
+    grid-template-columns: minmax(0, 1fr) 108px;
+    align-items: center;
+    row-gap: 0;
+  }
+  .gc-editor .as-control input[type='range'] {
+    grid-column: 1/-1;
+  }
+}

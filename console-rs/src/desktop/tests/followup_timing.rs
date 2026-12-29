@@ -181,7 +181,17 @@ async fn another_speakers_arrival_is_not_a_condition_of_the_direct_request() {
     for ms in [350, 800, 6100, 15500] {
         tick(&f, start, ms).await;
     }
-    let decision = assert_one_delivery(&f).await;
+    let report = f.app.store.decisions(ROOM.into()).await.unwrap();
+    let [other, decision] = report["items"].as_array().unwrap().as_slice() else {
+        panic!("{report}")
+    };
+    assert_eq!(other["sender"], "乙");
+    assert_eq!(other["delivery"], "skipped");
+    assert_eq!(decision["sender"], "甲");
+    assert_eq!(decision["quote_target"], "甲");
+    assert_eq!(decision["lane"], "direct");
+    assert_eq!(decision["delivery"], "confirmed");
+    assert_eq!(f.app.store.summary().await.unwrap()["sent"], 1);
     assert_eq!(decision["parts"], json!([direct]));
     let payload = model_input(&f, 1);
     assert!(!payload.to_string().contains(ARRIVAL), "{payload}");

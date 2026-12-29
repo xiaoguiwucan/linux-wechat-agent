@@ -9,6 +9,7 @@ import {
   ChevronLeft,
   Archive,
   MessageSquareQuote,
+  Reply,
   LoaderCircle,
   CircleAlert,
   CheckCheck,
@@ -25,8 +26,15 @@ type Props = {
   busy: boolean
   notify: Notify
 }
-type Confirm = { chat: string; revision: string; text: string; request_id: string }
-type Draft = { body: string; quote?: Message }
+type Confirm = {
+  chat: string
+  revision: string
+  text: string
+  request_id: string
+  quote?: Pick<Message, 'sender' | 'text'>
+}
+type Draft = { body: string; quote?: Message; needsNativeQuote?: boolean; quoteRevision?: string }
+const clearQuote = { quote: undefined, quoteRevision: undefined, needsNativeQuote: false }
 export function Inbox({ live, overview, open, refresh, busy, notify }: Props) {
   const [drafts, setDrafts] = useState<Record<string, Draft>>(savedDrafts),
     [confirm, setConfirm] = useState<Confirm | null>(null)
@@ -37,7 +45,7 @@ export function Inbox({ live, overview, open, refresh, busy, notify }: Props) {
     [sending, setSending] = useState(false),
     [thinking, setThinking] = useState(''),
     [smallList, setSmallList] = useState(!live?.verified),
-    [latest, setLatest] = useState<{ chat: string; text: string } | null>(null)
+    [latest, setLatest] = useState<Confirm | null>(null)
   const [saved, setSaved] = useState(false),
     [unsure, setUnsure] = useState<string[]>([])
   const list = useRef<HTMLDivElement>(null),
@@ -51,9 +59,38 @@ export function Inbox({ live, overview, open, refresh, busy, notify }: Props) {
     profile = overview?.models?.profiles?.find((m: any) => m.active)
   const allowed =
     live?.verified && live.group && live.editable && !live.draft && !live.popup && !live.searching && !busy
+  const tail = preview.at(-1)
+  const mine =
+    tail &&
+    (!tail.sender?.trim() || ['我', '自己', 'Me', 'You'].includes(tail.sender) || tail.own === true) &&
+    latest?.chat === chat &&
+    latest.text === tail.text &&
+    (latest.quote?.sender || '') === (tail.quoted_target || '')
+  const quotable = !!(
+    live?.verified &&
+    live.group &&
+    live.revision &&
+    tail?.kind === 'text' &&
+    !mine &&
+    tail.own !== true &&
+    tail.sender?.trim() &&
+    !['我', '自己', 'Me', 'You'].includes(tail.sender) &&
+    tail.text.trim() &&
+    !/[\r\n]/.test(tail.text) &&
+    preview.filter((m) => m.kind === 'text' && m.text === tail.text).length === 1
+  )
+  const quoteStale =
+    draft.needsNativeQuote &&
+    (!quotable ||
+      !draft.quote ||
+      draft.quoteRevision !== live?.revision ||
+      draft.quote.sender !== tail?.sender ||
+      draft.quote.text !== tail?.text ||
+      draft.quote.quoted_target !== tail?.quoted_target)
   const noSend =
     !allowed ||
     !draft.body.trim() ||
+    quoteStale ||
     sending ||
     !!thinking ||
     draft.body.trim().length > 2000 ||
@@ -123,6 +160,8 @@ export function Inbox({ live, overview, open, refresh, busy, notify }: Props) {
       sending ||
       noSend ||
       chat !== c.chat ||
+      !!c.quote !== !!draft.needsNativeQuote ||
+      (c.quote && (c.quote.sender !== draft.quote?.sender || c.quote.text !== draft.quote?.text)) ||
       c.text !== draft.body.trim() ||
       live?.revision !== c.revision
     )
@@ -131,9 +170,9 @@ export function Inbox({ live, overview, open, refresh, busy, notify }: Props) {
     try {
       const v = await api('/v1/send', { ...c, confirmed: true })
       if (v.confirmed !== true) throw Error('投递结果未确认，请到微信核对')
-      setLatest({ chat: c.chat, text: c.text })
+      setLatest(c)
       setDrafts((old) => ({ ...old, [c.chat]: { body: '' } }))
-      notify('「' + c.chat + '」微信窗口已回显消息')
+      notify('「' + c.chat + '」' + (c.quote ? '已核对微信引用和回复正文' : '微信窗口已回显消息'))
     } catch (e: any) {
       if (!e.rejected) setUnsure((old) => [...old, c.chat])
       notify(e.rejected ? e.message : '结果未确认，请先到微信核对，不要重复发送', true)
@@ -229,7 +268,7 @@ export function Inbox({ live, overview, open, refresh, busy, notify }: Props) {
         >
           <div className="in-hint">仅显示微信可见内容 · 部分消息不提供发送者信息</div>
           {preview.map((m, i) => {
-            const me = !m.quoted_target && i === preview.length - 1 && latest?.chat === chat && latest.text === m.text
+            const me = i === preview.length - 1 && mine
             return (
               <div key={i + '-' + m.time}>
                 <div className="time-line">{(i === 0 || preview[i - 1].time !== m.time) && m.time}</div>
@@ -247,9 +286,24 @@ export function Inbox({ live, overview, open, refresh, busy, notify }: Props) {
                     <div className="bubble">{m.text}</div>
                   </div>
                   <div className="msg-actions">
+                    {quotable && i === preview.length - 1 && (
+                      <button
+                        className="iconbtn"
+                        title="微信引用回复"
+                        aria-label="微信引用回复"
+                        disabled={busy || sending || !!thinking}
+                        onClick={() => {
+                          change({ quote: m, quoteRevision: live?.revision, needsNativeQuote: true })
+                          box.current?.focus()
+                        }}
+                      >
+                        <Reply size={16} />
+                      </button>
+                    )}
                     <button
                       className="iconbtn"
                       title="引用到 AI 草稿"
+                      disabled={draft.needsNativeQuote || sending || !!thinking}
                       onClick={() => {
                         change({ quote: m })
                         box.current?.focus()
@@ -289,7 +343,7 @@ export function Inbox({ live, overview, open, refresh, busy, notify }: Props) {
               <button
                 onClick={() => {
                   setUnsure((old) => old.filter((n) => n !== chat))
-                  change({ body: '' })
+                  change({ body: '', ...clearQuote })
                 }}
               >
                 已核对并清空草稿
@@ -308,11 +362,22 @@ export function Inbox({ live, overview, open, refresh, busy, notify }: Props) {
               </div>
             )
           )}
-          {draft.quote && (
-            <div className="quoted">
+          {(draft.quote || draft.needsNativeQuote) && (
+            <div className={quoteStale ? 'attention' : 'quoted'}>
               <MessageSquareQuote size={15} />
-              <span>{draft.quote.text}</span>
-              <button onClick={() => change({ quote: undefined })}>
+              {quoteStale ? (
+                <span role="alert">原消息需重新核对。请重新选择微信引用，或移除引用后编辑草稿。</span>
+              ) : (
+                <span>
+                  {draft.needsNativeQuote ? '微信引用 · ' + draft.quote?.sender : '仅供 AI 起草'} ·{' '}
+                  {draft.quote?.text}
+                </span>
+              )}
+              <button
+                aria-label="移除引用"
+                disabled={sending || !!thinking}
+                onClick={() => change(clearQuote)}
+              >
                 <X size={16} />
               </button>
             </div>
@@ -337,7 +402,7 @@ export function Inbox({ live, overview, open, refresh, busy, notify }: Props) {
                 className="assist"
                 title="仅将选中引用和编辑框内容发给模型"
                 onClick={writeAI}
-                disabled={!profile?.configured || !!thinking || !chat || sending}
+                disabled={!profile?.configured || !!thinking || !chat || sending || quoteStale}
               >
                 {thinking === chat ? <LoaderCircle size={16} className="spin" /> : <Sparkles size={16} />} AI
                 起草
@@ -354,17 +419,20 @@ export function Inbox({ live, overview, open, refresh, busy, notify }: Props) {
                     chat,
                     revision: live.revision,
                     text: draft.body.trim(),
+                    ...(draft.needsNativeQuote && draft.quote
+                      ? { quote: { sender: draft.quote.sender, text: draft.quote.text } }
+                      : {}),
                     request_id: crypto.randomUUID(),
                   })
                 }
               >
                 <Send size={15} />
-                发送
+                {draft.needsNativeQuote ? '引用回复' : '发送'}
               </button>
             </div>
           </div>
           <small className="composer-note">
-            Enter 换行 · Ctrl + Enter 预览发送 · AI 仅接收引用内容和草稿
+            Enter 换行 · Ctrl + Enter 预览发送 · 仅支持引用末条作者明确、内容唯一的单行文字
           </small>
         </div>
       </section>
@@ -378,8 +446,17 @@ export function Inbox({ live, overview, open, refresh, busy, notify }: Props) {
       >
         <h3>确认发送到「{confirm?.chat}」</h3>
         <p>这会在微信中发送一条真实群消息。</p>
+        {confirm?.quote && (
+          <div className="confirm-quote">
+            <strong>微信引用 · {confirm.quote.sender}</strong>
+            <div>{confirm.quote.text}</div>
+            <small>引用核对失败时停止发送，不改发普通消息。</small>
+          </div>
+        )}
         <div className="confirm-body">{confirm?.text}</div>
-        {live?.revision !== confirm?.revision && <p className="over">当前会话有变化，请重新核对。</p>}
+        {(quoteStale || live?.revision !== confirm?.revision) && (
+          <p className="over">当前会话有变化，请重新核对。</p>
+        )}
         <div className="inline">
           <button className="btn" disabled={sending} onClick={() => setConfirm(null)}>
             返回编辑

@@ -20,9 +20,10 @@ import {
 import { api, timeLabel } from './api'
 import type { Decision } from './Automation'
 import { LiveMerge, SessionClock, TaskSummary, TurnAnalysis, useMergeFeed } from './AutomationLive'
+import { GroupTurn, type GroupDecision } from './GroupConversation'
 import './automation-session.css'
 
-export type DecisionDetails = {
+export type DecisionDetails = GroupDecision & {
   sender?: string
   message?: string
   parts?: string[]
@@ -150,7 +151,16 @@ export function SessionPath({
   const cd = d.cooldown_kind && kinds[d.cooldown_kind]
   const remaining = typeof d.cooldown_remaining === 'number' && d.cooldown_remaining > 0
   const phase = d.session_state && states[d.session_state]
-  const enriched = !!(phase || cd || n || d.delivery || d.task_goal || d.semantic_candidate || d.merge_reason)
+  const enriched = !!(
+    phase ||
+    cd ||
+    n ||
+    d.delivery ||
+    d.task_goal ||
+    d.semantic_candidate ||
+    d.merge_reason ||
+    d.atmosphere
+  )
   if (!enriched && simulation) return null
   const steps = [
     {
@@ -216,6 +226,7 @@ export function SessionPath({
           </li>
         ))}
       </ol>
+      <GroupTurn decision={d} />
       <TurnAnalysis decision={d} simulation={simulation} />
       {(d.greeting_fallback ||
         d.session_reason ||
@@ -231,7 +242,7 @@ export function SessionPath({
           </div>
           {remaining ? (
             <p className="as-attention">判定时还需等待 {d.cooldown_remaining} 秒</p>
-          ) : d.limited ? (
+          ) : d.limited && !d.room_limited ? (
             <p className="as-attention">本轮触发频率限制</p>
           ) : null}
           {d.greeting_fallback && <p className="as-attention">模型未及时回复，已用简短招呼</p>}
@@ -242,6 +253,10 @@ export function SessionPath({
   )
 }
 
+// Simultaneous replies can have the same timestamp. Older servers lack seq.
+const roundKey = (d: Decision) =>
+  d.seq != null ? String(d.seq) : JSON.stringify([d.time, d.sender, d.message])
+
 export function SessionPanel({
   feed,
   describe,
@@ -249,7 +264,7 @@ export function SessionPanel({
 }: {
   feed: FeedState
   describe: (row: Decision) => string
-  jump: (id: 'au-rhythm' | 'au-scenarios') => void
+  jump: (id: 'au-rhythm' | 'au-scenarios' | 'au-people') => void
 }) {
   const { chat, items, error, retry, queue } = feed
   const item = queue?.item
@@ -259,7 +274,7 @@ export function SessionPanel({
   const index = pin
     ? Math.max(
         0,
-        rounds.findIndex((d) => d.time === pin),
+        rounds.findIndex((d) => roundKey(d) === pin),
       )
     : 0
   const current = rounds[index]
@@ -272,6 +287,10 @@ export function SessionPanel({
           本群会话
         </h3>
         <div className="as-links">
+          <button type="button" onClick={() => jump('au-people')}>
+            <UsersRound size={14} />
+            多人接话
+          </button>
           <button type="button" onClick={() => jump('au-rhythm')}>
             <SlidersHorizontal size={14} />
             调整节奏
@@ -324,22 +343,24 @@ export function SessionPanel({
             <ol aria-label="最近轮次" ref={timeline}>
               {rounds.map((d, i) => {
                 const a = action(d)
-                const title = [route(d), count(d) > 1 ? '合并 ' + count(d) + ' 条' : '', a.title]
+                const title = [d.sender, route(d), count(d) > 1 ? '合并 ' + count(d) + ' 条' : '', a.title]
                   .filter(Boolean)
                   .join(' · ')
                 return (
-                  <li key={d.time || i}>
+                  <li key={d.seq ?? i}>
                     <button
                       type="button"
                       aria-pressed={index === i}
                       data-tone={a.tone}
                       aria-label={'查看第 ' + (i + 1) + ' 轮 · ' + stamp(d.time) + ' · ' + title}
-                      onClick={() => setPin(i === 0 ? undefined : d.time)}
+                      onClick={() => setPin(i === 0 ? undefined : roundKey(d))}
                     >
                       <time dateTime={d.time}>{stamp(d.time)}</time>
                       <span className="as-marker" aria-hidden="true" />
                       <span className="as-line">
-                        <strong>{(d.session_state && states[d.session_state]) || route(d)}</strong>
+                        <strong>
+                          {d.sender || (d.session_state && states[d.session_state]) || route(d)}
+                        </strong>
                         {count(d) > 1 && <span>×{count(d)}</span>}
                       </span>
                       <span>{a.title}</span>
@@ -348,7 +369,7 @@ export function SessionPanel({
                 )
               })}
             </ol>
-            <TaskSummary decision={current} key={current.time} />
+            <TaskSummary decision={current} key={roundKey(current)} />
           </div>
           <div className="as-picked">
             <div className="as-caption">
@@ -360,7 +381,7 @@ export function SessionPanel({
             </div>
             <SessionPath decision={current} current={index === 0} />
             <p className="as-reason">{describe(current)}</p>
-            <Originals decision={current} key={current.time} />
+            <Originals decision={current} key={roundKey(current)} />
           </div>
         </div>
       )}

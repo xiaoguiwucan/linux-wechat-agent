@@ -18,18 +18,21 @@ const IMAGE: &str = "cp0204/weclawbot-api:latest";
 const BINARY: &str = "/opt/wechat-controller/wechat-console";
 const ERR: &str = "无法访问桌面服务，请核对 Docker 接口和容器状态";
 #[cfg(unix)]
-fn docker() -> R<Client> {
+fn docker_for(deadline: Duration) -> R<Client> {
     Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .unix_socket("/var/run/docker.sock")
-        .timeout(Duration::from_secs(12))
+        .timeout(deadline)
         .build()
         .map_err(|_| ERR.into())
 }
 #[cfg(not(unix))]
-fn docker() -> R<Client> {
+fn docker_for(_: Duration) -> R<Client> {
     Err(ERR.into())
+}
+fn docker() -> R<Client> {
+    docker_for(Duration::from_secs(12))
 }
 async fn call(client: &Client, path: &str, data: Option<Value>) -> R<reqwest::Response> {
     let url = format!("http://localhost{path}");
@@ -67,7 +70,13 @@ fn stdout(bytes: &[u8]) -> R<Vec<u8>> {
     }
     Ok(out)
 }
-async fn exec(c: &Client, name: &str, user: &str, cmd: &[&str], detach: bool) -> R<Vec<u8>> {
+async fn start_exec(
+    c: &Client,
+    name: &str,
+    user: &str,
+    cmd: &[&str],
+    detach: bool,
+) -> R<reqwest::Response> {
     let body =
         json!({"AttachStdout":!detach,"AttachStderr":!detach,"Tty":false,"Cmd":cmd,"User":user});
     let resp = call(c, &format!("/containers/{name}/exec"), Some(body)).await?;
@@ -79,7 +88,7 @@ async fn exec(c: &Client, name: &str, user: &str, cmd: &[&str], detach: bool) ->
     if id.len() != 64 || !id.bytes().all(|v| v.is_ascii_hexdigit()) {
         return Err(ERR.into());
     }
-    let mut response = call(
+    let response = call(
         c,
         &format!("/exec/{id}/start"),
         Some(json!({"Detach":detach,"Tty":false})),
@@ -88,6 +97,10 @@ async fn exec(c: &Client, name: &str, user: &str, cmd: &[&str], detach: bool) ->
     if !response.status().is_success() {
         return Err(ERR.into());
     }
+    Ok(response)
+}
+async fn exec(c: &Client, name: &str, user: &str, cmd: &[&str], detach: bool) -> R<Vec<u8>> {
+    let mut response = start_exec(c, name, user, cmd, detach).await?;
     if detach {
         return Ok(vec![]);
     }
@@ -99,6 +112,39 @@ async fn exec(c: &Client, name: &str, user: &str, cmd: &[&str], detach: bool) ->
         data.extend_from_slice(&chunk);
     }
     stdout(&data)
+}
+// Read-only notification bridge. The desktop image already ships the DBus
+// and GObject bindings. No shell, arbitrary commands, nicknames or messages
+// are accepted here. Limit the lifetime even if the caller disconnects.
+pub(crate) async fn feed_stream(groups: &[String]) -> R<reqwest::Response> {
+    if groups.is_empty() || groups.len() > 512 {
+        return Err(ERR.into());
+    }
+    let hashes = groups
+        .iter()
+        .map(|g| crate::store::hash(g))
+        .collect::<Vec<_>>()
+        .join(",");
+    let command = [
+        "/usr/bin/timeout",
+        "-k",
+        "3",
+        "180",
+        "/usr/bin/python3",
+        "-I",
+        "-u",
+        "-c",
+        include_str!("../feed/bridge.py"),
+        &hashes,
+    ];
+    start_exec(
+        &docker_for(Duration::from_secs(195))?,
+        DESKTOP,
+        &desktop_uid()?,
+        &command,
+        false,
+    )
+    .await
 }
 fn desktop_uid() -> R<String> {
     let uid = std::env::var("WECHAT_DESKTOP_UID").unwrap_or_else(|_| "1000".into());
@@ -136,7 +182,7 @@ pub(crate) async fn image_clipboard(file: &str, mime: &str) -> R<()> {
 pub(crate) async fn popup(query: &Value) -> R<Value> {
     if !matches!(
         text(query, "kind"),
-        "catalog" | "search" | "mention" | "chat-info" | "roster-more" | "roster-scroll"
+        "catalog" | "quote" | "search" | "mention" | "chat-info" | "roster-more" | "roster-scroll"
     ) || query.to_string().len() > 4096
     {
         return Err("无效的弹窗定位请求".into());

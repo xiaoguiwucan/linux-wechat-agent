@@ -148,6 +148,8 @@ pub fn merged(title: &str, policy: &Value, config: &Value) -> R<Value> {
         "style_memory":true,"style_history_count":6,"avoid_repeat":true,"greeting_max_chars":16,"greeting_timeout_ms":3500,
         "merge_enabled":true,"merge_wait_ms":1800,"merge_max_wait_ms":15000,"merge_max_messages":8,
         "dynamic_cooldown":true,"help_confidence_pct":90,"help_min_interval_seconds":5,
+        "parallel_limit":3,"quote_mode":"auto","independent_source":true,"atmosphere_enabled":true,
+        "atmosphere_window_seconds":120,"busy_messages":12,"participation_pct":25,
         "busy_messages_per_minute":8,"busy_cooldown_pct":180,
         "natural_voice":true,"casual_max_chars":36,"technical_max_chars":180,"avoid_service_tone":true,
         "reply_length":"balanced","ask_back_pct":15,"emoji_pct":12,"humor_pct":30,"casual_pct":75,"continue_pct":20,
@@ -196,6 +198,14 @@ pub fn merged(title: &str, policy: &Value, config: &Value) -> R<Value> {
         .to_string()
     ));
     Ok(result)
+}
+
+// Check exactly the same roster and identity aliases before joining
+// adjacent rows as before building model context. No memory is requested.
+pub(crate) fn ambiguous_for_merge(title: &str, sender: &str) -> bool {
+    let mut cfg = json!({});
+    enrich(&mut cfg, &Value::Null, title, sender, "", "").is_err()
+        || cfg["sender_ambiguous"] != false
 }
 
 pub fn enrich(
@@ -268,14 +278,19 @@ pub fn enrich(
             cfg["style_prompt"] =
                 json!(crate::personas::style_prompt(&id, text(cfg, "persona_id")));
         }
-        if !body.is_empty() {
-            cfg["memory_context"] = json!(crate::memories::context(&id, body));
-        }
+    }
+    let ambiguous = matched > 1 || crate::directory::ambiguous_sender(title, sender);
+    cfg["sender_ambiguous"] = json!(ambiguous);
+    if !ambiguous && !id.is_empty() && !body.is_empty() {
+        cfg["memory_context"] = json!(crate::memories::context(&id, body, sender));
+    }
+    if ambiguous {
+        cfg["member_familiarity"] = json!({});
     }
     cfg["owner_names"] = json!(owners);
     cfg["other_names"] = json!(others);
     cfg["sender_allowed"] =
-        json!(!blocked && matched <= 1 && (excluded.is_empty() || id.is_empty() || matched == 1));
+        json!(!blocked && (excluded.is_empty() || id.is_empty() || (!ambiguous && matched == 1)));
     cfg["safety_policy"] = c["agent"]["safety_policy"].clone();
     Ok(())
 }

@@ -49,14 +49,15 @@ export type Notify = (s: string, bad?: boolean) => void
 export const desktopLink = import.meta.env?.VITE_WECHAT_URL || 'https://' + location.hostname + ':3001/'
 // Keep unfinished text in this tab only. A recovered message is never pasted
 // into the real desktop until a separate, explicit confirmation.
-export function savedDrafts(): Record<string, { body: string }> {
+type SavedDraft = { body: string; needsNativeQuote?: boolean }
+export function savedDrafts(): Record<string, SavedDraft> {
   try {
     return JSON.parse(sessionStorage.getItem('workspace:drafts') || '{}') || {}
   } catch {
     return {}
   }
 }
-export function retainDrafts(d: Record<string, { body: string }>) {
+export function retainDrafts(d: Record<string, SavedDraft>) {
   try {
     sessionStorage.setItem(
       'workspace:drafts',
@@ -64,7 +65,9 @@ export function retainDrafts(d: Record<string, { body: string }>) {
         Object.fromEntries(
           Object.entries(d)
             .filter(([, v]) => v.body)
-            .map(([k, v]) => [k, { body: v.body }]),
+            // Never retain another member's message in browser storage. A
+            // restored reply must be re-bound before it can leave the editor.
+            .map(([k, v]) => [k, { body: v.body, needsNativeQuote: v.needsNativeQuote || undefined }]),
         ),
       ),
     )

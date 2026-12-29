@@ -488,6 +488,73 @@ pub(super) fn shares_topic(body: &str, earlier: &str) -> bool {
     !subjects(body).is_disjoint(&subjects(earlier))
 }
 
+// The answer to "which model?" often contains a new product name and none of
+// the original question's words. Require an actual request for specifics in
+// the last confirmed reply before treating an elliptical product as a detail.
+pub(super) fn equipment_detail(body: &str, answer: &str) -> bool {
+    if !contains(
+        answer,
+        &[
+            "哪款",
+            "哪一款",
+            "哪种",
+            "什么设备",
+            "哪个牌子",
+            "什么品牌",
+            "什么牌子",
+            "型号",
+            "哪台",
+            "哪家的",
+            "什么版本",
+            "哪个版本",
+        ],
+    ) || !contains(
+        answer,
+        &[
+            "？",
+            "?",
+            "说下",
+            "告诉",
+            "发个",
+            "发一下",
+            "发来",
+            "具体",
+            "提供",
+        ],
+    ) || contains(
+        body,
+        &[
+            "别人",
+            "他说",
+            "她说",
+            "几点",
+            "天气",
+            "明天",
+            "今天",
+            "晚上",
+            "怎么",
+            "为什么",
+            "多少钱",
+            "能不能帮",
+        ],
+    ) {
+        return false;
+    }
+    static ITEM: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"(?x)^(?:(?:那|我的是|是|比如|换成|如果是|用的是|我家)\s*)?
+        (?:
+            [\p{Han}A-Za-z0-9]{1,12}的[\p{Han}A-Za-z0-9]{1,12}(?:能吗|能接吗|能用吗|可以用吗|支持吗)
+          | (?:
+                [\p{Han}A-Za-z0-9]{1,12}(?:灯|灯泡|音箱|开关|插座|网关|电视|空调|摄像头|窗帘|门锁|手机|电脑|路由器)
+              | [a-zA-Z][a-zA-Z0-9\x20-]{0,12}\d[A-Za-z0-9\x20-]{0,10}
+            )(?:也|还)?(?:可以吗|能吗|能接吗|能用吗|可以用吗|支持吗|行吗|行不行|呢|能不能|可以不)?
+        )[。？！!?]*$"
+    ).unwrap()
+    });
+    ITEM.is_match(body)
+}
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(super) enum Relation {
     Same,
@@ -574,7 +641,7 @@ pub(super) fn relation(body: &str, previous: &str, answer: &str, check_topic: bo
         return Relation::New;
     }
     let overlap = shares_topic(body, &format!("{previous} {answer}"));
-    if overlap {
+    if overlap || equipment_detail(body, answer) {
         return Relation::Same;
     }
     // Time adverbs anchor a reference only when pointing back to an actual

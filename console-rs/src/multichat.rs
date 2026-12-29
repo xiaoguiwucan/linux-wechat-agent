@@ -103,7 +103,7 @@ fn source_ready(frame: &Value) -> bool {
         && frame["sessions"].as_array().is_some_and(|s| !s.is_empty())
 }
 
-fn recent_clock(clock: &str) -> bool {
+pub(crate) fn recent_clock(clock: &str) -> bool {
     let clock = clock.strip_prefix("今天").unwrap_or(clock).trim_start();
     let period = ["凌晨", "上午", "中午", "下午", "晚上"]
         .into_iter()
@@ -168,6 +168,14 @@ impl Scheduler {
             .filter_map(|(name, slot)| slot.pending.as_ref().map(|p| p.batch.queue_item(name, now)))
             .collect()
     }
+    // Qt often projects our own echo with no author. A subsequent
+    // identical question from the same member is a new turn. Keep the
+    // transcript and last sidebar hint to prevent preview-only replays.
+    pub(crate) fn confirmed_echo(&mut self, chat: &str) {
+        if let Some(slot) = self.chats.get_mut(chat) {
+            slot.displayed = None;
+        }
+    }
     pub(crate) fn forget(&mut self, chat: &str) {
         self.chats.remove(chat);
     }
@@ -199,7 +207,8 @@ impl Scheduler {
                 if row["duplicate"] == true {
                     return false;
                 }
-                !slot.visible
+                crate::feed::waiting(rule)
+                    || !slot.visible
                     || !slot.initialized
                     || row["unread"].as_u64().unwrap_or_default() > slot.unread
                     || session_hint(text(row, "preview"), &rule.self_name)
@@ -242,7 +251,7 @@ impl Scheduler {
                     (
                         name.clone(),
                         json!({
-                            "status":state.status,"visible":state.visible,
+                            "status":state.status,"visible":state.visible,"source":crate::feed::status(name),
                             "active":state.active,"pending":state.pending.is_some()
                         }),
                     )
@@ -311,8 +320,11 @@ impl Scheduler {
         let Some(pending) = self.confirm(&selected, &rule.chat) else {
             return Ok(None);
         };
-        let turn = if Options::enabled(rule) {
-            let rows = selected["messages"]
+        let turn = if rule.strategy == "persona" {
+            // Keep the Pelorus snapshot unmodified for the final delivery check.
+            let mut evidence = selected.clone();
+            crate::feed::enrich(rule, &mut evidence);
+            let rows = evidence["messages"]
                 .as_array()
                 .map(Vec::as_slice)
                 .unwrap_or_default();
@@ -505,6 +517,7 @@ impl Scheduler {
                 slot.status = "等待聊天记录同步";
                 continue;
             }
+            let independent = crate::feed::take_matching(rule, &hint);
             let incoming = if foreground {
                 // Scrolling back down the same conversation can also create
                 // a transcript overlap. Its unchanged tail is not a new event.
@@ -519,7 +532,10 @@ impl Scheduler {
                 let switched = !same
                     && ((known && previous.as_ref().is_some_and(|p| p != &hint))
                         || (promoted && previous.as_ref() != Some(&hint)));
-                (switched || new_tail || (late && (self.late_rows > 0 || slot.pending.is_none())))
+                (switched
+                    || new_tail
+                    || independent
+                    || (late && (self.late_rows > 0 || slot.pending.is_none())))
                     && fresh
                     && matched
             } else {
@@ -528,6 +544,7 @@ impl Scheduler {
                 // First appearances also need both a move and a fresh clock.
                 previous.as_ref() != Some(&hint)
                     && (promoted
+                        || independent
                         || (unread && (previous.is_some() || slot.unread > old_unread))
                         || (known
                             && previous.is_some()

@@ -38,6 +38,7 @@ import {
 } from './AutomationSession'
 import { SavedRhythm, setting } from './AutomationRhythm'
 import { percentage } from './AutomationLive'
+import { ExampleHistory, groupExamples, groupTags, type SourceState } from './GroupConversation'
 
 type Rule = {
   strategy: 'persona' | 'simple'
@@ -96,7 +97,7 @@ export type Decision = DecisionDetails &
     send_delay_seconds?: number
     context_stage?: string
   }
-type Monitor = { status?: string; checked?: string; last_decision?: Decision }
+type Monitor = { status?: string; checked?: string; last_decision?: Decision; source?: SourceState }
 type RuleList = { rules: Rule[]; monitors: Record<string, Monitor> }
 type Draft = { id: number; kind: string; chat: string; text: string; time: string }
 type Props = { live: Live | null; overview: any; onChange: () => void; notify: Notify }
@@ -413,6 +414,7 @@ const sources: Record<string, string> = {
 function DecisionTags({ decision }: { decision: Decision }) {
   const confidence = percentage(decision)
   const tags = [
+    ...groupTags(decision),
     decision.lane && decision.source !== 'ignore' && lanes[decision.lane],
     decision.source && (sources[decision.source] || decision.source),
     confidence != null && '置信度 ' + confidence + '%',
@@ -555,8 +557,10 @@ const scenes = [
   '补充任务条件',
   '含蓄追问',
   '先 @ 后提问',
+  ...(Object.keys(groupExamples) as (keyof typeof groupExamples)[]),
 ] as const
 type Scene = (typeof scenes)[number]
+const isGroupScene = (key: Scene): key is keyof typeof groupExamples => Object.hasOwn(groupExamples, key)
 type Sample = {
   sender: string
   text: string
@@ -590,6 +594,7 @@ function Simulator({ rule, blocked }: { rule: Rule; blocked: boolean }) {
   const [volume, setVolume] = useState('')
   const [original, setOriginal] = useState<Sample>()
   const [scene, setScene] = useState<Scene>()
+  const example = scene && isGroupScene(scene) ? groupExamples[scene] : undefined
   const joined = multi ? text.split(/\r?\n/).map((t) => t.trim()) : [text.trim()]
   const maxParts = setting(rule.policy ?? {}, 'merge_max_messages')
   const canMerge = rule.policy?.merge_enabled !== false
@@ -628,17 +633,18 @@ function Simulator({ rule, blocked }: { rule: Rule; blocked: boolean }) {
     const direct = key === '先 @ 后提问' || key === '明确 @ 我'
     const group = key === '公开求助' || key === '群聊繁忙'
     const busyAt = setting(rule.policy ?? {}, 'busy_messages_per_minute')
+    const phrase = isGroupScene(key) ? groupExamples[key].text : phrases[key]
     setScene(key)
     setSample({
-      sender: '小夏',
-      text: phrases[key],
+      sender: isGroupScene(key) ? groupExamples[key].sender : '小夏',
+      text: phrase,
       recent: false,
-      custom: !group && !direct,
+      custom: !group && !direct && !isGroupScene(key),
       before: task ? '帮我做一张活动分组表' : '表格里两列数据怎么合并？',
       answer: task ? '有多少人，每组有什么要求？' : '可以用 & 把两列内容连起来。',
       beforeSender: '小夏',
       age: '12',
-      multi: phrases[key].includes('\n'),
+      multi: phrase.includes('\n'),
       elapsed: group ? '8' : direct ? '0' : '',
       volume: group ? String(key === '群聊繁忙' ? busyAt + 2 : 2) : '',
     })
@@ -657,21 +663,23 @@ function Simulator({ rule, blocked }: { rule: Rule; blocked: boolean }) {
     self_name: rule.self_name || '',
     semantic,
     ...(preview ? { preview: true } : {}),
-    ...(recent
-      ? { use_recent: true }
-      : custom
-        ? {
-            recent: [
-              {
-                text: before.trim(),
-                sender: beforeSender.trim() || sender.trim(),
-                age_seconds: seconds,
-                is_self_message: false,
-              },
-              { text: answer.trim(), sender: '', age_seconds: seconds, is_self_message: true },
-            ],
-          }
-        : {}),
+    ...(example
+      ? { recent: example.recent }
+      : recent
+        ? { use_recent: true }
+        : custom
+          ? {
+              recent: [
+                {
+                  text: before.trim(),
+                  sender: beforeSender.trim() || sender.trim(),
+                  age_seconds: seconds,
+                  is_self_message: false,
+                },
+                { text: answer.trim(), sender: '', age_seconds: seconds, is_self_message: true },
+              ],
+            }
+          : {}),
   }
   const key = JSON.stringify(input)
   const multiIssue =
@@ -831,28 +839,34 @@ function Simulator({ rule, blocked }: { rule: Rule; blocked: boolean }) {
           </div>
           <small>主动接话和被动回复各自计时，留空可跳过间隔检查。</small>
         </details>
-        <label className="au-check">
-          <input
-            type="checkbox"
-            checked={recent}
-            onChange={(e) => {
-              setRecent(e.target.checked)
-              if (e.target.checked) setCustom(false)
-            }}
-          />
-          带入本群最近对话，模拟连续追问
-        </label>
-        <label className="au-check">
-          <input
-            type="checkbox"
-            checked={custom}
-            onChange={(e) => {
-              setCustom(e.target.checked)
-              if (e.target.checked) setRecent(false)
-            }}
-          />
-          自定义上轮对话
-        </label>
+        {example ? (
+          <ExampleHistory key={scene} example={example} />
+        ) : (
+          <>
+            <label className="au-check">
+              <input
+                type="checkbox"
+                checked={recent}
+                onChange={(e) => {
+                  setRecent(e.target.checked)
+                  if (e.target.checked) setCustom(false)
+                }}
+              />
+              带入本群最近对话，模拟连续追问
+            </label>
+            <label className="au-check">
+              <input
+                type="checkbox"
+                checked={custom}
+                onChange={(e) => {
+                  setCustom(e.target.checked)
+                  if (e.target.checked) setRecent(false)
+                }}
+              />
+              自定义上轮对话
+            </label>
+          </>
+        )}
         {custom && (
           <details className="ad-options" key={scene || 'manual'} open={!scene}>
             <summary>上轮问答{age && ' · ' + age + ' 秒前'}</summary>
@@ -1703,7 +1717,7 @@ export function Automation({ live, overview, onChange, notify }: Props) {
               key={edit.chat}
               feed={feed}
               describe={(d) => reasons[d.reason] || d.reason || '未记录判定原因'}
-              jump={(id) => moveTo(id === 'au-rhythm' ? 'settings' : 'simulate', id)}
+              jump={(id) => moveTo(id === 'au-scenarios' ? 'simulate' : 'settings', id)}
             />
             {(!feed.chat || isNew) && (
               <section className="panel au-card ad-start">
@@ -1772,6 +1786,7 @@ export function Automation({ live, overview, onChange, notify }: Props) {
                   key={edit.chat}
                   chat={edit.chat}
                   value={edit.policy}
+                  source={indexError ? undefined : monitor?.source}
                   onChange={(policy) => patch({ policy })}
                 />
               </fieldset>

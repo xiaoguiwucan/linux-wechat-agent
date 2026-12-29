@@ -15,7 +15,7 @@
   <a href="https://hub.docker.com/r/xiaoguiwucan/linux-wechat-agent">
     <img alt="DockerHub" src="https://img.shields.io/badge/DockerHub-xiaoguiwucan%2Flinux--wechat--agent-2496ED?style=for-the-badge&logo=docker&logoColor=white">
   </a>
-  <img alt="Version" src="https://img.shields.io/badge/Version-v0.12.1-00A86B?style=for-the-badge">
+  <img alt="Version" src="https://img.shields.io/badge/Version-v0.13.0-00A86B?style=for-the-badge">
   <img alt="Platforms" src="https://img.shields.io/badge/Platforms-amd64%20%7C%20arm64-6C5CE7?style=for-the-badge">
 </p>
 
@@ -31,7 +31,7 @@
 
 </div>
 
-WeChatAgent v0.12.1 通过 Rust 和 React 工作台统一管理微信消息、自动接话、群记忆、技能和系统设置。登录微信后，可在“消息中心”查看当前窗口、起草回复和核对投递。在“自动接话”为不同群分别设置关闭、仅生成草稿或自动发送。**新安装默认关闭自动接话。**
+WeChatAgent v0.13.0 通过 Rust 和 React 工作台统一管理微信消息、自动接话、群记忆、技能和系统设置。登录微信后，可在“消息中心”查看当前窗口、起草回复和核对投递。在“自动接话”为不同群分别设置关闭、仅生成草稿或自动发送。**新安装默认关闭自动接话。**
 
 [工作台使用指南](docs/WORKSPACE.md) · [NAS 部署与回滚](docs/DEPLOY_NAS.md) · [更新日志](CHANGELOG.md)
 
@@ -42,7 +42,7 @@ WeChatAgent v0.12.1 通过 Rust 和 React 工作台统一管理微信消息、�
 | 模块 | 能力 |
 | --- | --- |
 | 工作概览 | 查看桌面连接、当前会话、模型、接话规则、今日收发数量和最近投递 |
-| 消息中心 | 读取可见消息、精确切换会话、保存快照、引用消息交给模型起草、确认群文本发送 |
+| 消息中心 | 读取可见消息、精确切换会话、保存快照、引用消息交给模型起草、原生引用回复、确认群文本发送 |
 | 群组与成员 | 自动读取微信的已有群目录，空闲时分群复查名单。可搜索群名和成员，查看核验时间与接话状态 |
 | 多群接话 | 按群设置策略。根据当前聊天和可见会话预览发现新消息，按需切群核对，显示判定理由 |
 | 记录与日志 | 分开查看工作台记录、历史消息、事实和会话，恢复草稿，核对投递状态，筛选并导出本页 JSON |
@@ -63,6 +63,16 @@ WeChatAgent v0.12.1 通过 Rust 和 React 工作台统一管理微信消息、�
 > 每一个发布版本都必须写入 `CHANGELOG.md`。发布脚本会自动检查更新日志，缺少对应版本记录会拒绝发布镜像。
 
 <table>
+  <tr>
+    <td width="20%" align="center">
+      <h3>v0.13.0</h3><strong>多人接话与原生引用</strong><br>
+      <sub>2026-12-30</sub><br>
+    </td>
+    <td>
+      在「自动接话 → 群设置 → 多人接话与引用」为每个群设置跟进人数、引用方式、消息来源和发言占比。多人交错提问时，工作台按成员保留条件，通过微信原生引用核验回复对象。明确 @ 本人不受氛围和主动接话名额限制。
+      <a href="docs/WORKSPACE.md">设置与验证</a> · <a href="docs/PELORUS.md">消息来源与核验范围</a>
+    </td>
+  </tr>
   <tr>
     <td width="20%" align="center">
       <h3>v0.12.1</h3><strong>群目录与跨会话监听</strong><br>
@@ -433,7 +443,7 @@ docker compose ps
 
 选择“人格与评分”后，先填写“我在本群的昵称”，再按需开启“连续对话”。希望少插话又能跟上追问时，可在“回复频率与发送延时”点“填入建议限额”，在“接话模拟”试一组连续问答，核对结果后保存。**明确 @ 本人时跳过评分和两类限频**，暂停、排除名单和群身份核对仍生效。详见[群人格、时间衰减和限频](docs/WORKSPACE.md#人格与评分)。
 
-自动接话向已核对的群聊发送纯文本。识别收到的 @ 本人与发出微信原生蓝色 @ 是两项独立能力。详见[控制方式与验证边界](docs/PELORUS.md)。
+自动接话支持群聊文字和微信原生引用，引用时会在输入前和提交前核对原作者及正文。识别收到的 @ 本人与发出微信原生蓝色 @ 是两项独立能力。详见[控制方式与验证边界](docs/PELORUS.md)。
 
 ### 本地开发和测试
 
@@ -480,8 +490,8 @@ docker compose restart wechat-workspace
 在仓库根目录可分别构建两个镜像。现有 `scripts/publish-dockerhub.sh` 仅处理历史同步镜像。工作台、记忆索引和桌面控制程序使用同一个 Rust 镜像。
 
 ```bash
-docker build -t linux-wechat-agent:0.12.1 .
-docker build -f console-rs/Dockerfile -t linux-wechat-workspace:0.12.1 .
+docker build -t linux-wechat-agent:0.13.0 .
+docker build -f console-rs/Dockerfile -t linux-wechat-workspace:0.13.0 .
 ```
 
 使用自有镜像仓库时，请分别填写 `WECHAT_AGENT_IMAGE` 和 `WECHAT_WORKSPACE_IMAGE`，并检查两个服务的拉取策略。

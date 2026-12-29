@@ -50,6 +50,10 @@ async function browserTest() {
       task_goal: '用宏把多张表合并成一份月报',
       task_constraints: ['保留各表表头', '按日期排列', '只汇总本月数据'],
     }
+    const source = {
+      enabled: true, connected: true, notifications: true, atspi: true, archive: false,
+      events: 24, matched: 19, last_at: Date.parse('2026-06-15T02:10:32Z') / 1000,
+    }
     const sends = [],
       generations = [],
       rules = [],
@@ -61,6 +65,8 @@ async function browserTest() {
     let chat = primary,
       revision = 'r1',
       uncertain = false,
+      tailAuthor = '小禾',
+      repeated = false,
       desktopDraft = false
     const snapshot = () => ({
       ok: true,
@@ -84,8 +90,8 @@ async function browserTest() {
         preview: '离线消息',
         time: '11:30',
       })),
-      messages: [unrelated, question].map((text) => ({
-        sender: '小禾',
+      messages: [repeated ? question : unrelated, question].map((text, i) => ({
+        sender: i === 1 ? tailAuthor : '小禾',
         text,
         kind: 'text',
         time: '11:30',
@@ -297,7 +303,12 @@ async function browserTest() {
           monitors: Object.fromEntries(
             [...managed.keys()].map((group) => [
               group,
-              group === overview.rule.chat ? overview.monitor : { status: '等待新消息' },
+              {
+                ...(group === overview.rule.chat ? overview.monitor : { status: '等待新消息' }),
+                source: group === other
+                  ? { ...source, enabled: managed.get(group).policy?.independent_source !== false }
+                  : { ...source, connected: false },
+              },
             ]),
           ),
         })
@@ -326,6 +337,7 @@ async function browserTest() {
           items: [
             {
               chat: other,
+              seq: 125,
               time: '2026-06-15T02:10:32Z',
               decision: 'reply',
               lane: 'passive',
@@ -341,6 +353,10 @@ async function browserTest() {
               merge_target_ms: 1800,
               merge_reason: '普通消息，短暂等待',
               sender: '小夏',
+              parallel_count: 2, parallel_limit: 3, atmosphere: 'pair',
+              atmosphere_messages: 11, atmosphere_speakers: 2, participation_pct: 18,
+              atmosphere_reason: '两位群友正在交流，继续回应原提问者。',
+              quote_target: '小夏', message_source: 'atspi',
               message: '还有第二张表',
               parts: ['那能用宏吗？', '还有第二张表'],
               merge_wait_ms: 1800,
@@ -354,7 +370,10 @@ async function browserTest() {
             },
             {
               chat: other,
-              time: '2026-06-15T02:06:22Z',
+              // Two inbound messages can share a timestamp. Selecting one must not show the other's task.
+              seq: 124,
+              time: '2026-06-15T02:10:32Z',
+              message_source: 'notifications', atmosphere: 'busy',
               decision: 'silent',
               lane: 'active',
               session_state: 'pending',
@@ -373,6 +392,7 @@ async function browserTest() {
             {
               chat: other,
               time: '2026-06-15T02:03:15Z',
+              sender: '小宁', quote_target: '小宁', message_source: 'desktop',
               decision: 'reply',
               lane: 'direct',
               session_state: 'started',
@@ -424,6 +444,12 @@ async function browserTest() {
           followup: true,
           ...(input.preview
             ? { preview_reply: '可以，用宏时先把表格另存一份。', send_delay_seconds: 1.8 }
+            : {}),
+          ...(input.recent?.length > 2
+            ? {
+                sender: input.sender, require_quote: true, parallel_count: 2, parallel_limit: input.policy.parallel_limit,
+                atmosphere: 'normal', atmosphere_messages: 5, atmosphere_speakers: 2, participation_pct: 40,
+              }
             : {}),
           ...(input.parts
             ? {
@@ -641,6 +667,46 @@ async function browserTest() {
       await editor.waitFor()
       assert.equal(await editor.inputValue(), archived)
     }
+    const nativeReply = button('微信引用回复')
+    assert.equal(await nativeReply.count(), 1)
+    await nativeReply.click()
+    await page.locator('.quoted').getByText(/微信引用 · 小禾/).waitFor()
+    await send.click()
+    await modal.locator('.confirm-quote').getByText(question).waitFor()
+    // The body and revision can remain equal after a sender correction.
+    tailAuthor = '小宁'
+    await refresh()
+    await modal.getByText(/当前会话有变化/).waitFor()
+    assert.ok(await final.isDisabled())
+    await button('返回编辑').click()
+    assert.ok(await send.isDisabled())
+    await nativeReply.click()
+    await page.reload()
+    await waitDraft(archived)
+    if (!(await editor.isVisible())) await page.locator('.session-row').filter({ hasText: primary }).click()
+    await page.getByText(/原消息需重新核对/).waitFor()
+    assert.ok(await send.isDisabled())
+    await nativeReply.click()
+    await send.click()
+    await modal.locator('.confirm-quote').getByText(/微信引用 · 小宁/).waitFor()
+    chat = other
+    await refresh()
+    await waitChat(other)
+    await modal.waitFor({ state: 'hidden' })
+    assert.equal(await editor.inputValue(), '')
+    assert.equal(await page.locator('.quoted').count(), 0)
+    chat = primary
+    repeated = true
+    await refresh()
+    await waitChat(primary)
+    assert.ok(await send.isDisabled())
+    assert.equal(await nativeReply.count(), 0)
+    repeated = false
+    tailAuthor = '小禾'
+    await refresh()
+    await nativeReply.click()
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+    assert.equal(sends.length, 1)
     uncertain = true
     await send.click()
     await final.click()
@@ -650,6 +716,10 @@ async function browserTest() {
     await editor.press('Control+Enter')
     assert.ok(!(await modal.isVisible()))
     assert.equal(sends.length, 2)
+    assert.deepEqual(sends[1].quote, { sender: '小禾', text: question })
+    assert.equal(sends[1].text, archived)
+    assert.equal(sends[1].chat, primary)
+    console.log('PASS  微信引用绑定群、作者和末条正文，切群、重复原文、作者变化和刷新后无法降级发送。')
     assert.notEqual(sends[0].request_id, sends[1].request_id)
     console.log('PASS  手机布局、已有草稿保护、回显不明时禁止重发')
 
@@ -1168,12 +1238,22 @@ async function browserTest() {
     await pathView.getByText('任务剩余 9 分 30 秒').waitFor()
     assert.equal(await pathView.getByRole('meter', { name: '语义置信度' }).getAttribute('value'), '94')
     await pathView.getByText('普通消息，短暂等待 · 目标 1.8 秒').waitFor()
+    const groupTurn = pathView.getByRole('region', { name: '本轮群聊情况' })
+    assert.match(await groupTurn.innerText(), /跟进 2 \/ 3 人/)
+    await groupTurn.getByText('两人交谈').waitFor()
+    await groupTurn.getByText('来源 · 独立会话采集').waitFor()
+    await groupTurn.getByText('引用目标 · 小夏').waitFor()
+    assert.doesNotMatch(await groupTurn.innerText(), /已引用/)
+    assert.equal(await groupTurn.getByRole('meter', { name: '本轮我的发言占比' }).getAttribute('value'), '18')
     await panel.getByText('查看原话 · 2 条').click()
     await panel.getByText('还有第二张表').waitFor()
     const rounds = panel.locator('.as-timeline button[aria-pressed]')
     assert.equal(await rounds.count(), 5)
     await rounds.nth(1).click()
     await pathView.getByText('判定时还需等待 27 秒').waitFor()
+    await groupTurn.getByText('来源 · 系统通知').waitFor()
+    assert.doesNotMatch(await groupTurn.innerText(), /小夏|引用目标|两人交谈/)
+    assert.equal(await panel.locator('.al-task').count(), 0)
     await pathView.getByText(/当轮时限至/).waitFor()
     assert.equal(await pathView.getByRole('timer').count(), 0)
     assert.match(await pathView.innerText(), /群聊繁忙/)
@@ -1183,6 +1263,7 @@ async function browserTest() {
     await pathView.getByText(/明确 @ 本人优先/).waitFor()
     await pathView.getByText('模型未及时回复，已用简短招呼').waitFor()
     await pathView.getByText('已确认发送').waitFor()
+    await groupTurn.getByText('已引用 · 小宁').waitFor()
     await rounds.nth(3).click()
     await pathView.getByText('需核对微信').waitFor()
     await rounds.nth(4).click()
@@ -1238,19 +1319,55 @@ async function browserTest() {
     overview.monitor.checked = '2026-06-15T02:10:38Z'
     await refresh()
     await state.getByText(overview.monitor.status).waitFor()
+    await changeDelivery('failed')
+    await groupTurn.getByText(/引用回复未完成.*不会改发普通消息/).waitFor()
+    assert.doesNotMatch(await groupTurn.innerText(), /已引用/)
     await changeDelivery('draft')
     await pathView.getByText('已生成草稿', { exact: true }).waitFor()
-    assert.equal(decisionReads, readsBeforeIdle + 1)
+    assert.equal(decisionReads, readsBeforeIdle + 2)
     await historyPage()
     await page.getByText('本群判定记录', { exact: true }).click()
     await Promise.all([
       page.waitForResponse((response) => response.url().includes('/v1/decisions?')),
       button('刷新会话记录').click(),
     ])
-    assert.equal(decisionReads, readsBeforeIdle + 2)
+    assert.equal(decisionReads, readsBeforeIdle + 3)
     await page.getByText('本群判定记录', { exact: true }).click()
     await page.setViewportSize({ width: 1456, height: 2250 })
     await overviewPage()
+    await button('多人接话').click()
+    const people = page.locator('#au-people')
+    const sourceStatus = people.getByRole('group', { name: '本群消息来源状态' })
+    await sourceStatus.getByText('已连接 · 系统通知、独立会话采集').waitFor()
+    assert.match(await sourceStatus.innerText(), /去重后 24 个事件 · 匹配正文 19 条.*10:10/)
+    assert.equal(await field('同时跟进人数滑块').inputValue(), '3')
+    assert.equal(await field('微信引用方式').inputValue(), 'auto')
+    assert.equal(await field('我的发言占比上限滑块').inputValue(), '25')
+    await field('同时跟进人数（人）').fill('13')
+    assert.ok(await save.isDisabled())
+    await field('同时跟进人数（人）').fill('4')
+    await field('微信引用方式').selectOption('off')
+    await people.getByText(/安全紧跟/).waitFor()
+    await field('微信引用方式').selectOption('always')
+    await field('观察时长（秒）').fill('29')
+    assert.ok(await save.isDisabled())
+    await field('观察时长（秒）').fill('180')
+    await field('活跃门槛（条）').fill('14')
+    await field('我的发言占比上限（%）').fill('4')
+    assert.ok(await save.isDisabled())
+    await field('我的发言占比上限（%）').fill('20')
+    for (const width of [320,390,768,1024,1456]) {
+      await page.setViewportSize({ width, height: 1640 })
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'group controls overflow at ' + width)
+      if (width === 390 || width === 1456) await capture('people-' + width, people)
+    }
+    await field('判断群聊氛围和参与度').uncheck()
+    assert.equal(await field('活跃门槛（条）').count(), 0)
+    await field('判断群聊氛围和参与度').check()
+    assert.equal(await field('活跃门槛（条）').inputValue(), '14')
+    await field('启用独立消息源辅助采集').uncheck()
+    await overviewPage()
+    console.log('PASS  同秒多人判定互不串话、区分待引用与已引用、氛围和消息来源。')
     await button('调整节奏').click()
     await page.waitForFunction(()=>document.activeElement.id==='au-rhythm')
     assert.equal(await page.evaluate(() => document.activeElement.id), 'au-rhythm')
@@ -1317,6 +1434,13 @@ async function browserTest() {
     await field('按聊天内容调整表达').uncheck()
     const editedRhythm = {
       ...advancedPolicy,
+      parallel_limit: 4,
+      quote_mode: 'always',
+      independent_source: false,
+      atmosphere_enabled: true,
+      atmosphere_window_seconds: 180,
+      busy_messages: 14,
+      participation_pct: 20,
       task_seconds: 780,
       task_enabled: false,
       implicit_semantic: false,
@@ -1351,6 +1475,7 @@ async function browserTest() {
     await save.click()
     await details.getByText('已保存的对话节奏').click()
     await details.getByText(/最长 6.25 秒/).waitFor()
+    await details.getByText(/同时跟进 4 人 · 始终引用 · 仅微信桌面/).waitFor()
     assert.deepEqual(rules.at(-1).rule.policy, editedRhythm)
     const beforeSamples = [sends.length, rules.length, simulations.length]
     await overviewPage()
@@ -1372,6 +1497,22 @@ async function browserTest() {
     await sampleResult.waitFor()
     assert.equal(simulations.at(-1).recent_per_minute, 2)
     assert.equal(simulations.at(-1).elapsed_seconds, 8)
+    await button('恢复原输入').click()
+    assert.equal(await field('模拟消息').inputValue(), '保留我的输入')
+    await button('两人交谈').click()
+    assert.equal(await page.locator('.gc-lines li').count(), 3)
+    await button('发言偏多').click()
+    assert.equal(await page.locator('.gc-lines li').count(), 4)
+    await button('多人穿插').click()
+    await button('模拟判定').click()
+    await sampleResult.getByText('需引用原消息').waitFor()
+    const peopleExample = simulations.at(-1)
+    assert.equal(peopleExample.sender, '小夏')
+    assert.deepEqual(peopleExample.recent.map(m => m.sender), ['小夏', '', '小宁', ''])
+    assert.equal(peopleExample.use_recent, undefined)
+    assert.equal(peopleExample.semantic, false)
+    assert.equal(peopleExample.preview, undefined)
+    assert.deepEqual([sends.length, rules.length], beforeSamples.slice(0, 2))
     await button('恢复原输入').click()
     assert.equal(await field('模拟消息').inputValue(), '保留我的输入')
     await button('换个话题').click()
@@ -1429,6 +1570,16 @@ async function browserTest() {
     await page.reload()
     await showSettings()
     await details.getByText('熟悉大家的记录员').waitFor()
+    await intent('多人接话与引用')
+    await sourceStatus.getByText('辅助采集当前未启用').waitFor()
+    assert.equal(await field('观察时长（秒）').inputValue(), '180')
+    assert.equal(await field('微信引用方式').inputValue(), 'always')
+    assert.ok(!(await field('启用独立消息源辅助采集').isChecked()))
+    await button('恢复多人接话默认值').click()
+    assert.equal(await field('同时跟进人数滑块').inputValue(), '3')
+    assert.equal(await field('微信引用方式').inputValue(), 'auto')
+    assert.ok(await field('启用独立消息源辅助采集').isChecked())
+    await button('取消编辑').click()
     await pace()
     await field('会话保留时长（秒）').waitFor()
     assert.equal(await field('会话保留时长（秒）').inputValue(), '240')
@@ -1489,6 +1640,11 @@ async function browserTest() {
     console.log('PASS  自动接话工作区、分区直达、未保存保护、键盘操作和多尺寸布局。')
     assert.equal(await field('活跃度').inputValue(), '')
     assert.equal(await field('会话保留时长（秒）').inputValue(), '')
+    await intent('多人接话与引用')
+    await sourceStatus.getByText(/辅助采集未连接/).waitFor()
+    assert.equal(await field('微信引用方式').inputValue(), 'auto')
+    assert.equal(await field('同时跟进人数（人）').inputValue(), '')
+    assert.ok(await field('启用独立消息源辅助采集').isChecked())
     await simulate()
     assert.ok(await button('明确 @ 我').isEnabled())
     await button('明确 @ 我').click()
@@ -1529,6 +1685,19 @@ async function browserTest() {
     assert.equal(sends.length, 2)
     assert.deepEqual(errors, [])
     console.log('PASS  多群独立策略、语义判断、连续追问、接话模拟、单群及全部停止和删除。')
+    await page.goto(origin + '/#inbox')
+    await waitChat(other)
+    await editor.fill('在乙群引用测试')
+    uncertain = false
+    await page.locator('.msg').last().hover()
+    await nativeReply.click()
+    await send.click()
+    await modal.locator('.confirm-quote').getByText(question).waitFor()
+    await final.click()
+    await waitDraft('')
+    assert.equal(sends.length, 3)
+    assert.equal(sends.at(-1).chat, other)
+    assert.deepEqual(sends.at(-1).quote, { sender: '小禾', text: question })
     await page.goto(origin + '/#test')
     const fits = async () =>
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))

@@ -22,6 +22,10 @@ pub(crate) fn bound_mention(body: &str, binding: &str) -> bool {
     !binding.is_empty() && language::identify(&json!({}), body, binding, &[], "") == Call::Direct
 }
 
+pub(crate) fn public_invitation(body: &str) -> bool {
+    language::public(body)
+}
+
 /// Lexical queue hints only. They cannot establish an addressee or a reply.
 pub(crate) fn task_signal(raw: &str) -> (bool, bool) {
     task::signal(raw)
@@ -343,6 +347,12 @@ fn local(cfg: &Value, input: &Value) -> Value {
     }
     let rows = recent(input);
     let call = language::identify(cfg, body, binding, rows, sender);
+    if cfg["sender_ambiguous"] == true && call != Call::Direct {
+        return stop(
+            out,
+            "本群存在同名成员，无法可靠区分发言者，仅回应可引用原文的明确 @",
+        );
+    }
     if call == Call::Other {
         session::mark(
             &mut out,
@@ -358,9 +368,10 @@ fn local(cfg: &Value, input: &Value) -> Value {
     if language::unsupported(body) && call != Call::Direct {
         return stop(out, "需要专用技能，普通文字接话不执行该操作");
     }
-    if rows
-        .iter()
-        .any(|r| r["is_self_message"] == true && r["text"] == body)
+    if call != Call::Direct
+        && rows
+            .iter()
+            .any(|r| r["is_self_message"] == true && r["text"] == body)
     {
         return stop(out, "与近期本人发言重复");
     }

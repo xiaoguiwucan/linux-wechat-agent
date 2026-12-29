@@ -238,6 +238,47 @@ impl Reader {
 
     // Pelorus 1.0.6 omits bounds for deep Qt nodes. Only inspect the
     // header or a named member list inside this exact application frame.
+    fn quote_point(&self, pid: u32, rect: Rect) -> R<[i64; 2]> {
+        let mut frame = None;
+        let mut menu = None;
+        for n in self.children(self.application(pid)?)? {
+            if !self.showing(n, false)? {
+                continue;
+            }
+            match self.label(n, true)?.as_str() {
+                "frame" if self.rect(n)? == rect && frame.replace(n).is_none() => {}
+                "popup menu" if menu.replace(n).is_none() => {}
+                _ => return Err("ambiguous"),
+            }
+        }
+        let f = frame.ok_or("stale")?;
+        let m = menu.ok_or("popup")?;
+        let r = self.rect(m)?;
+        let mut quote = None;
+        let mut copy = false;
+        for i in self.children(m)? {
+            if !self.showing(i, true)? || self.label(i, true)? != "menu item" {
+                continue;
+            }
+            match self.label(i, false)?.as_str() {
+                "复制" | "Copy" => copy = true,
+                "引用" | "Quote" if quote.replace(i).is_some() => return Err("ambiguous"),
+                _ => {}
+            }
+        }
+        let node = quote.ok_or("not_found")?;
+        let item = self.rect(node)?;
+        if !copy
+            || !item.inside(r)
+            || !item.inside(rect)
+            || !self.showing(node, true)?
+            || self.rect(m)? != r
+            || self.rect(f)? != rect
+        {
+            return Err("stale");
+        }
+        Ok(item.center())
+    }
     fn group_point(&self, pid: u32, rect: Rect, kind: &str) -> R<[i64; 2]> {
         let mut frame = None;
         for node in self.children(self.application(pid)?)? {
@@ -412,6 +453,7 @@ pub(super) fn lookup(raw: &str) -> R<Option<[i64; 2]>> {
     let q: Value = serde_json::from_str(raw).map_err(|_| "request")?;
     let name = q["name"].as_str().ok_or("request")?;
     let kind = match q["kind"].as_str() {
+        Some("quote") if name == "引用" => None,
         Some("chat-info") if name == "聊天信息" => None,
         Some("roster-more" | "roster-scroll") if name == "聊天成员" => None,
         Some("search") if q["group"] == true => {
@@ -461,6 +503,13 @@ pub(super) fn lookup(raw: &str) -> R<Option<[i64; 2]>> {
         ]));
     }
     let reader = Reader::new()?;
+    if q["kind"] == "quote" {
+        let p = reader.quote_point(pid, bounds)?;
+        if reader.quote_point(pid, bounds)? != p {
+            return Err("stale");
+        }
+        return Ok(Some(p));
+    }
     let Some(kind) = kind else {
         return reader
             .group_point(pid, bounds, q["kind"].as_str().ok_or("request")?)

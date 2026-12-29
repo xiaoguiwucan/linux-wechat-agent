@@ -1,0 +1,169 @@
+use super::*;
+
+fn rule(title: &str) -> Rule {
+    Rule {
+        chat: title.into(),
+        self_name: "风".into(),
+        mode: "auto".into(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn native_clock_newlines_and_own_quote_are_handled_without_losing_at() {
+    let mut feed = Feed::default();
+    let room = rule("一群");
+    feed.configure(std::slice::from_ref(&room));
+    let t = Instant::now();
+    let mut local = chrono::Local::now();
+    if local.offset().local_minus_utc() == 0
+        && std::env::var("TZ").is_ok_and(|tz| tz == "Asia/Shanghai")
+    {
+        local += chrono::Duration::hours(8);
+    }
+    let clock = local.format("%H:%M");
+    let row = |body: &str| {
+        json!({"kind":"atspi", "chat":"一群", "at":100,
+        "preview":format!("{body}\n{clock}\n"),"previous":"旧消息\n昨天\n"})
+    };
+    for msg in [
+        "那就周末吧",
+        "那就周末吧\n引用 乙 的消息 : @风\u{2005}明天吗",
+        "风: 那就周末吧\n引用 乙 的消息 : @风\u{2005}明天吗",
+        "我: 那就周末吧",
+    ] {
+        feed.input(&row(msg), 100, t);
+    }
+    assert_eq!(feed.status("一群")["events"], 0);
+    feed.input(&row("甲: @风\u{2005}"), 100, t);
+    let hint = session_hint("甲: @风\u{2005}", "风").unwrap().0;
+    assert!(feed.get(&room).unwrap().claim(&hint, t));
+    let alt = format!("甲: @风\u{2005}\r\n  {clock}  \r\n");
+    assert_eq!(preview(&alt).unwrap().0.body, "@风\u{2005}");
+}
+fn notice(room: &str, body: &str) -> Value {
+    json!({"kind":"notifications","chat":room,"preview":body,"at":100})
+}
+fn live(author: &str, msg: &str) -> Value {
+    json!({"sender":author,"text":msg,"kind":"text"})
+}
+
+#[test]
+fn exact_unique_sequence_only_and_one_shot_wakeup() {
+    let mut feed = Feed::default();
+    let a = rule("一群");
+    let b = rule("二群");
+    feed.configure(&[a.clone(), b.clone()]);
+    let now = Instant::now();
+    let first = json!({"kind":"atspi","chat":"一群","preview":"[1条] 甲: @风 你在吗","previous":"我: 上一条","at":100});
+    feed.input(&first, 100, now);
+    feed.input(&notice("一群", "甲: @风 你在吗"), 100, now);
+    feed.input(&notice("一群", "乙: 好呀"), 100, now);
+    let hint = session_hint("乙: 好呀", "").unwrap().0;
+    assert!(!feed.get(&b).unwrap().claim(&hint, now));
+    let room = feed.get(&a).unwrap();
+    assert_eq!(room.events, 2);
+    assert!(room.claim(&hint, now));
+    assert!(!room.claim(&hint, now));
+    let mut wrong = vec![live("", "@风 你在吗"), live("丙", "好呀")];
+    room.bind(&mut wrong, now);
+    assert_eq!(wrong[0]["sender"], "");
+    let mut good = vec![live("", "@风 你在吗"), live("乙", "好呀")];
+    room.bind(&mut good, now);
+    assert_eq!(good[0]["sender"], "甲");
+    assert_eq!(good[0]["message_source"], "notifications");
+    assert_eq!(room.matched, 2);
+    room.bind(&mut good, now);
+    assert_eq!(room.matched, 2);
+    let status = feed.status("一群").to_string();
+    assert!(!status.contains("你在吗") && !status.contains('乙'));
+}
+
+#[test]
+fn reject_stale_self_private_disabled_and_badge_only_changes() {
+    let mut feed = Feed::default();
+    let a = rule("一群");
+    let mut b = rule("二群");
+    b.policy = json!({"independent_source":false});
+    feed.configure(&[a.clone(), b.clone()]);
+    let t = Instant::now();
+    feed.input(&notice("一群", "甲: 旧"), 109, t);
+    feed.input(&notice("一群", "风: 你好"), 100, t);
+    feed.input(&notice("二群", "甲: 你好"), 100, t);
+    feed.input(&notice("私聊", "甲: 你好"), 100, t);
+    feed.input(&json!({"kind":"atspi","chat":"一群","preview":"[2条] 甲: 你好","previous":"[1条] 甲: 你好","at":100}),100,t);
+    assert_eq!(feed.status("一群")["events"], 0);
+    assert_eq!(feed.status("二群")["enabled"], false);
+    feed.input(&notice("一群", "甲: 你好"), 100, t);
+    let room = feed.get(&a).unwrap();
+    assert!(room.pending(t + Duration::from_secs(4)).is_none());
+    let mut rows = vec![live("甲", "你好")];
+    room.bind(&mut rows, t + Duration::from_secs(25));
+    assert_eq!(room.matched, 0);
+    feed.configure(&[]);
+    assert!(feed.rooms.is_empty());
+}
+
+#[test]
+fn equal_text_cannot_assign_a_speaker_or_cross_a_missing_message() {
+    for pair in [("甲: 重复", "乙: 重复"), ("甲: 重复", "乙: 收到")] {
+        let now = Instant::now();
+        let mut feed = Feed::default();
+        let rule = rule("群");
+        feed.configure(std::slice::from_ref(&rule));
+        feed.input(&notice("群", pair.0), 100, now);
+        feed.input(&notice("群", pair.1), 100, now);
+        let mut rows = vec![
+            live("", "重复"),
+            live("", "缺口"),
+            live("乙", pair.1.split_once(": ").unwrap().1),
+        ];
+        feed.get(&rule).unwrap().bind(&mut rows, now);
+        assert_eq!(rows[0]["sender"], "");
+        assert_eq!(rows[1]["sender"], "");
+    }
+}
+
+#[test]
+fn health_is_per_group_and_never_exposes_titles_or_digest() {
+    let mut feed = Feed::default();
+    feed.configure(&[rule("一群"), rule("二群")]);
+    let now = Instant::now();
+    feed.input(
+        &json!({"kind":"health","at":100,"notifications":false,"available":[hash("一群")]}),
+        100,
+        now,
+    );
+    assert_eq!(feed.status("一群")["atspi"], true);
+    assert_eq!(feed.status("二群")["connected"], false);
+    assert!(!feed.status("一群").to_string().contains(&hash("一群")));
+}
+
+#[test]
+fn two_mentions_in_one_poll_are_bound_to_independent_speakers() {
+    let mut feed = Feed::default();
+    let rule = Rule {
+        strategy: "persona".into(),
+        ..rule("群")
+    };
+    feed.configure(std::slice::from_ref(&rule));
+    let now = Instant::now();
+    let mut rows = vec![
+        live("", "@风\u{2005}明天几点"),
+        live("乙", "@风\u{2005}路上多久"),
+    ];
+    let second = session_hint("乙: @风\u{2005}路上多久", "风").unwrap().0;
+    let mut batch = crate::burst::Batch::new(&rule, now);
+    batch.observe(&rule, &second, true, &rows, 2, now);
+    feed.input(&notice("群", "甲: @风\u{2005}明天几点"), 100, now);
+    feed.input(&notice("群", "乙: @风\u{2005}路上多久"), 100, now);
+    feed.get(&rule).unwrap().bind(&mut rows, now);
+    let turns = batch
+        .resolve(&rows, &rule, now + Duration::from_secs(2), 2)
+        .unwrap();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0].newest["sender"], "甲");
+    assert_eq!(turns[1].newest["sender"], "乙");
+    assert_eq!(turns[0].newest["parts"], json!(["@风\u{2005}明天几点"]));
+    assert_eq!(turns[1].newest["parts"], json!(["@风\u{2005}路上多久"]));
+}

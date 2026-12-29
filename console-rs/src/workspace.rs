@@ -1,4 +1,5 @@
 use crate::{
+    desktop::Quote,
     guard, policy,
     store::{hash, Rule},
     App,
@@ -16,7 +17,11 @@ pub fn revision(frame: &Value) -> String {
     let mut msg = vec![];
     if let Some(rows) = frame["messages"].as_array() {
         for row in rows.iter().rev().take(3) {
-            msg.push(text(row, "text"));
+            msg.push((
+                text(row, "sender"),
+                text(row, "text"),
+                text(row, "quoted_target"),
+            ));
         }
     }
     hash(&json!([frame["window_id"], frame["active"], frame["members"], msg]).to_string())
@@ -43,7 +48,15 @@ fn visible_history(frame: &Value) -> String {
         .as_array()
         .into_iter()
         .flatten()
-        .map(|m| (&m["kind"], &m["sender"], &m["text"], &m["own"]))
+        .map(|m| {
+            (
+                &m["kind"],
+                &m["sender"],
+                &m["text"],
+                &m["own"],
+                &m["quoted_target"],
+            )
+        })
         .collect::<Vec<_>>();
     hash(&json!(rows).to_string())
 }
@@ -99,12 +112,47 @@ pub async fn deliver(s: Arc<App>, input: Value, mode: &'static str) -> R<Value> 
             }
         }
     }
+    let quote = if input["quote"].is_null() {
+        None
+    } else {
+        let q: Quote =
+            serde_json::from_value(input["quote"].clone()).map_err(|_| "引用参数无效")?;
+        if mode != "auto" {
+            let tail = frame["messages"]
+                .as_array()
+                .and_then(|a| a.last())
+                .ok_or(REVISION_CHANGED)?;
+            if tail["text"] != q.text
+                || tail["sender"] != q.sender
+                || matches!(q.sender.as_str(), "我" | "自己" | "Me" | "You")
+                || tail["kind"] != "text"
+                || tail["own"] == true
+            {
+                return Err("请重新确认当前群的末条消息及作者".into());
+            }
+        }
+        // Reject an ambiguous target before reserving a delivery. It is
+        // not an attempt, and must not consume the next speaker's identical
+        // short answer. The desktop will independently recheck the card.
+        let mut rows = frame["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|row| row["kind"] == "text" && row["text"] == q.text);
+        let matched = rows.next().is_some_and(|r| {
+            r["own"] != true && (text(r, "sender").is_empty() || r["sender"] == q.sender)
+        });
+        if !matched || rows.next().is_some() {
+            return Err(crate::desktop::AMBIGUOUS_QUOTE.into());
+        }
+        Some(q)
+    };
     s.store
         .reserve_lane(id.into(), name.into(), body, mode, text(&input, "lane"))
         .await?;
     let result = s
         .desktop
-        .send_checked(name, body, text(&input, "revision"))
+        .send_bound(name, body, text(&input, "revision"), quote.as_ref())
         .await;
     let status = match &result {
         Ok(v) if v["confirmed"] == true => "confirmed",
@@ -112,7 +160,7 @@ pub async fn deliver(s: Arc<App>, input: Value, mode: &'static str) -> R<Value> 
         Err(_) => "failed",
     };
     if s.store
-        .finish(id.into(), status, body.into())
+        .finish_bound(id.into(), status, body.into(), quote)
         .await
         .is_err()
     {
@@ -314,7 +362,7 @@ impl Monitor {
                     .as_str()
                     .unwrap_or(&self.status)
             };
-            out[&r.chat] = json!({"status":status,"checked":self.checked,"last_decision":self.decisions.get(&r.chat),"visible":scheduler[&r.chat]["visible"],"active":scheduler[&r.chat]["active"],"pending":scheduler[&r.chat]["pending"],"merge_queue":queue.iter().filter(|entry|entry["chat"]==r.chat).collect::<Vec<_>>()});
+            out[&r.chat] = json!({"status":status,"source":scheduler[&r.chat]["source"],"checked":self.checked,"last_decision":self.decisions.get(&r.chat),"visible":scheduler[&r.chat]["visible"],"active":scheduler[&r.chat]["active"],"pending":scheduler[&r.chat]["pending"],"merge_queue":queue.iter().filter(|entry|entry["chat"]==r.chat).collect::<Vec<_>>()});
         }
         out
     }
@@ -544,6 +592,9 @@ async fn poll_once(s: &Arc<App>) -> R<()> {
     } else {
         None
     };
+    // A prior burst of ordinary messages must not hold up a verified @.
+    turns.sort_by_key(|turn| text(&turn.newest, "self_mention").is_empty());
+    let mut first_error = None;
     let mut echoes = Vec::new();
     let mut current = frame.clone();
     for (index, turn) in turns.iter().enumerate() {
@@ -579,7 +630,7 @@ async fn poll_once(s: &Arc<App>) -> R<()> {
                 .to_string(),
             )
         };
-        if let Some(echo) = reply_one(
+        match reply_one(
             s,
             &rule,
             &current,
@@ -588,12 +639,20 @@ async fn poll_once(s: &Arc<App>) -> R<()> {
             recheck.as_ref().map(|q| q.1),
             request_id,
         )
-        .await?
+        .await
         {
-            echoes.push(echo);
+            Ok(Some(echo)) => echoes.push(echo),
+            Ok(None) => {}
+            // A duplicate body cannot be quoted. It must not suppress a
+            // different, unambiguous @. The next iteration still verifies
+            // every visible row, draft, rule and confirmed echo.
+            Err(error) if error == crate::desktop::AMBIGUOUS_QUOTE => {
+                first_error.get_or_insert(error);
+            }
+            Err(error) => return Err(error),
         }
     }
-    Ok(())
+    first_error.map_or(Ok(()), Err)
 }
 
 // After a confirmed reply WeChat may append one local echo and scroll the
@@ -626,13 +685,14 @@ fn still_visible(
         return false;
     }
     let dropped = old.len() + echoes.len() - rows.len();
-    if dropped > anchor || dropped > echoes.len() {
+    if dropped > anchor || (dropped > 0 && echoes.is_empty()) {
         return false;
     }
     let (remaining, added) = rows.split_at(old.len() - dropped);
     if !remaining.iter().zip(&old[dropped..]).all(|(a, b)| {
         a["text"] == b["text"]
             && a["kind"] == b["kind"]
+            && a["quoted_target"] == b["quoted_target"]
             && (a["sender"] == b["sender"] || (!echoes.is_empty() && text(a, "sender").is_empty()))
     }) {
         return false;
@@ -644,6 +704,37 @@ fn still_visible(
             && row["own"] != false
             && (matches!(sender, "" | "我" | "自己" | "Me" | "You") || sender == rule.self_name)
     })
+}
+
+// Only quote a real individual row, never synthetic merged text. An
+// intervening participant or our own previous echo makes a bare reply unsafe.
+fn quote_for_turn(rule: &Rule, newest: &Value, tail: &Value, decision: &Value) -> R<Option<Quote>> {
+    let sender = text(newest, "sender");
+    let raw = newest["parts"]
+        .as_array()
+        .and_then(|p| p.last())
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| text(newest, "text"));
+    let required = decision["require_quote"] == true
+        || tail["sender"] != sender
+        || tail["text"] != raw
+        || newest["interleaved_batch"] == true;
+    let use_quote = match text(&rule.policy, "quote_mode") {
+        "always" => true,
+        "off" if required => {
+            return Err("多人插话时需要原生引用，本群已关闭引用，已保留草稿".into())
+        }
+        "off" => false,
+        _ => {
+            required
+                || decision["parallel_count"].as_u64().unwrap_or(0) > 1
+                || newest["quoted_target"].is_string()
+        }
+    };
+    Ok(use_quote.then(|| Quote {
+        sender: sender.into(),
+        text: raw.into(),
+    }))
 }
 
 async fn reply_one(
@@ -675,7 +766,7 @@ async fn reply_one(
         return Ok(None);
     }
     let chat = rule.chat.clone();
-    let mut recent = s.store.recent(chat.clone(), "".into(), 60).await?;
+    let mut recent = s.store.recent(chat.clone(), "".into(), 300).await?;
     if let Some(id) = &recheck {
         if !matches_received(&recent["items"][0], newest, *id) {
             return Ok(None);
@@ -684,10 +775,14 @@ async fn reply_one(
             items.remove(0);
         }
     }
-    if recent["items"].as_array().is_some_and(|rows| {
-        rows.iter()
-            .any(|r| r["kind"] == "sent" && r["text"] == body)
-    }) {
+    // Persona duplicate checks run after selecting the speaker's thread.
+    // A different member may legitimately repeat a phrase or a direct @.
+    if rule.strategy != "persona"
+        && recent["items"].as_array().is_some_and(|rows| {
+            rows.iter()
+                .any(|r| r["kind"] == "sent" && r["text"] == body)
+        })
+    {
         return Ok(None);
     }
     let persona = rule.strategy == "persona";
@@ -698,6 +793,7 @@ async fn reply_one(
     let mut delay = 0.;
     let checked_config;
     let mut lane = "active";
+    let quote;
     let out = if persona {
         let result = policy::plan(
             s,
@@ -710,6 +806,16 @@ async fn reply_one(
         )
         .await?;
         let mut decision = policy::decision(&result, &chat);
+        quote = quote_for_turn(rule, newest, observed_tail, &decision);
+        decision["message_source"] = json!(newest["message_source"].as_str().unwrap_or("desktop"));
+        if result["decision"] == "reply" {
+            if let Ok(Some(ref q)) = quote {
+                decision["quote_target"] = json!(q.sender);
+            }
+            if let Err(ref reason) = quote {
+                decision["reason"] = json!(reason);
+            }
+        }
         decision["request_id"] = json!(request_id);
         decision["delivery"] = json!(if result["decision"] != "reply" {
             "skipped"
@@ -751,6 +857,7 @@ async fn reply_one(
         let Some(settings) = policy::check_simple(s, rule, sender, counts.active).await? else {
             return Ok(None);
         };
+        quote = quote_for_turn(rule, newest, observed_tail, &Value::Null);
         checked_config = settings;
         if !s.monitor.lock().await.unchanged(&rule.chat, epoch)
             || !s.store.claim_simple(chat.clone(), rule.cooldown).await?
@@ -784,7 +891,8 @@ async fn reply_one(
             if !s.monitor.lock().await.unchanged(&rule.chat,epoch){
                 return Ok(());
             }
-            let input=json!({"request_id":request_id,"chat":chat,"revision":revision(frame),"observed_tail":observed_tail,
+            let quote=quote?;
+            let input=json!({"request_id":request_id,"chat":chat,"revision":revision(frame),"observed_tail":observed_tail,"quote":quote,
                 "observed_rows":newest["parts"].is_array().then(||visible_history(frame)),
                 "rule":rule,"confirmed":true,"text":answer,"checked_config":checked_config,"lane":lane});
             let delivered=deliver(s.clone(), input, "auto").await?;
@@ -792,6 +900,7 @@ async fn reply_one(
                 state="uncertain";
                 return Err("自动投递未确认，请人工核对".into());
             }
+            s.monitor.lock().await.scheduler.confirmed_echo(&chat);
             state="confirmed";
         }
         Ok(())
@@ -963,6 +1072,10 @@ mod tests {
             *bad.pointer_mut(ptr).unwrap() = val;
             assert!(!still_visible(&r, &original, &bad, &echoes, 2), "{ptr}");
         }
+        let mut scrolled = live.clone();
+        scrolled["messages"].as_array_mut().unwrap().drain(0..2);
+        assert!(still_visible(&r, &original, &scrolled, &echoes, 2));
+        assert!(!still_visible(&r, &original, &scrolled, &echoes, 1));
         live["messages"].as_array_mut().unwrap().drain(0..3);
         assert!(!still_visible(&r, &original, &live, &echoes, 2));
         original["messages"][2]["sender"] = json!("丙");

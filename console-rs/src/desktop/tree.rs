@@ -9,6 +9,8 @@ use serde_json::{json, Value};
 
 #[path = "actions/controls.rs"]
 mod action_controls;
+#[path = "quote_controls.rs"]
+mod quote_controls;
 #[path = "roster_controls.rs"]
 mod roster_controls;
 
@@ -251,6 +253,8 @@ fn group_title(n: &Value) -> Option<(&str, u32)> {
 
 #[derive(Default)]
 struct Controls<'a> {
+    quote: Vec<&'a Value>,
+    remove_quote: Vec<&'a Value>,
     info: Vec<&'a Value>,
     roster: Vec<&'a Value>,
     expand: Vec<&'a Value>,
@@ -268,6 +272,9 @@ impl<'a> Controls<'a> {
     fn visit(&mut self, n: &'a Value) {
         if !visible(n) {
             return;
+        }
+        if role(n) == "invalid" && name(n).starts_with("引用 ") {
+            self.quote.push(n)
         }
         match role(n) {
             "list" | "list box" | "tree" | "tree table" | "table" => {
@@ -290,6 +297,9 @@ impl<'a> Controls<'a> {
                         self.expand.push(n)
                     }
                     "聊天信息" | "Chat Info" if role(n) != "image" => self.info.push(n),
+                    "删除引用消息" | "Remove Quote" if role(n) != "image" => {
+                        self.remove_quote.push(n)
+                    }
                     "二维码" | "登录" | "重新登录" | "进入微信" | "扫码登录" | "Log in"
                     | "Log In" | "QR Code" => self.login = true,
                     "发送" | "Send" if role(n) != "image" => self.send.push(n),
@@ -346,6 +356,8 @@ struct Message {
     sender: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     quoted_target: Option<String>,
+    #[serde(skip)]
+    quote_text: Option<String>,
     // A native mention of this account requires evidence from this exact row
     // and this snapshot's selected session. Never reuse a previous badge.
     self_mention: String,
@@ -429,6 +441,9 @@ fn native_mention_name(text: &str) -> Option<&str> {
 // Qt appends a second line for an inline quotation. Only the top line
 // belongs to this speaker. Never use an @ in the quoted text for routing.
 fn quoted(raw: &str) -> Option<(&str, &str)> {
+    quotation(raw).map(|(body, target, _)| (body, target))
+}
+fn quotation(raw: &str) -> Option<(&str, &str, &str)> {
     let (first, quoted) = raw.split_once('\n')?;
     let body = first.strip_suffix('\r').unwrap_or(first);
     let quote = quoted.strip_prefix("引用 ")?;
@@ -446,7 +461,7 @@ fn quoted(raw: &str) -> Option<(&str, &str)> {
     {
         return None;
     }
-    Some((body, target))
+    Some((body, target, snippet))
 }
 fn valid_sender(name: &str) -> bool {
     !name.is_empty() && !name.contains([':', '：']) && !name.starts_with('[')
@@ -577,9 +592,10 @@ fn messages(
             continue;
         }
         let short = item["bounds"]["h"].as_i64().is_some_and(|h| h <= 50);
-        let (text, quoted_target) = quoted(text).map_or((text, None), |(body, target)| {
-            (body, Some(target.to_owned()))
-        });
+        let (text, quoted_target, quote_text) = quotation(text)
+            .map_or((text, None, None), |(body, target, snippet)| {
+                (body, Some(target.to_owned()), Some(snippet.to_owned()))
+            });
         let kind = match text {
             s if short && s.ends_with("撤回了一条消息") => "system",
             "[图片]" | "[Image]" => "image",
@@ -591,6 +607,7 @@ fn messages(
         at_bottom = true;
         rows.push(Message {
             quoted_target,
+            quote_text,
             sender: String::new(),
             self_mention: String::new(),
             text: text.replace("\r\n", "\n"),
@@ -645,6 +662,9 @@ pub(super) struct Frame {
     members: Option<u32>,
     sessions: Vec<Session>,
     messages: Vec<Message>,
+    quote_visible: bool,
+    quote_label: Option<String>,
+    quote_remove: Option<[i64; 2]>,
     editor_text: Option<String>,
     editor_focused: bool,
     editor_point: Option<[i64; 2]>,
@@ -716,6 +736,15 @@ impl Frame {
             vacant,
             return_tab,
             panel_open: !parts.roster.is_empty(),
+            quote_visible: !parts.quote.is_empty() || !parts.remove_quote.is_empty(),
+            quote_label: match (parts.quote.as_slice(), parts.remove_quote.as_slice()) {
+                ([q], [_]) => q["name"].as_str().map(str::to_owned),
+                _ => None,
+            },
+            quote_remove: match parts.remove_quote.as_slice() {
+                [n] if n["states"]["enabled"] == true => window.point(root, n, None),
+                _ => None,
+            },
             window,
             logged_in,
             searching: parts.searching,
@@ -741,7 +770,7 @@ impl Frame {
             "active":self.active, "group":self.members.is_some(), "members":self.members,
             "verified":self.verified, "editable":self.require_group(&self.active).is_ok()
                 && self.editor_text.is_some() && self.send_enabled.is_some(),
-            "draft":self.editor_text.as_deref().is_some_and(|s| !s.is_empty()) || self.send_enabled == Some(true),
+            "draft":self.quote_visible || self.editor_text.as_deref().is_some_and(|s| !s.is_empty()) || self.send_enabled == Some(true),
             "sessions":self.sessions, "messages":self.messages
         })
     }
@@ -797,13 +826,22 @@ impl Frame {
     }
 
     pub fn require_empty(&self) -> Result<(), String> {
-        if self.editor_text.as_deref() != Some("") || self.send_enabled != Some(false) {
+        if self.quote_visible
+            || self.editor_text.as_deref() != Some("")
+            || self.send_enabled != Some(false)
+        {
             return Err("输入框已有草稿或无法确认其为空，已保留原内容".into());
         }
         Ok(())
     }
 
     pub fn require_draft(&self, text: &str) -> Result<(), String> {
+        if self.quote_visible {
+            return Err("已有微信引用，已保留草稿".into());
+        }
+        self.check_body(text)
+    }
+    pub(super) fn check_body(&self, text: &str) -> Result<(), String> {
         if !self.editor_focused
             || self.editor_text.as_deref() != Some(text)
             || self.send_enabled != Some(true)

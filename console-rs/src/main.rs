@@ -7,6 +7,7 @@ use conversation::commute;
 mod desktop;
 mod directory;
 mod discovery;
+mod feed;
 mod guard;
 #[cfg(test)]
 mod http_tests;
@@ -357,6 +358,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         tokio::spawn(maintenance::scheduled(state.clone()));
         tokio::spawn(directory::watch(state.clone()));
         tokio::spawn(discovery::watch(state.clone()));
+        feed::start(state.clone());
         tokio::spawn(workspace::watcher(state.clone()));
     }
     axum::serve(listener, app(state, public.into())).await?;

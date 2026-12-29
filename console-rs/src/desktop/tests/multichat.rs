@@ -642,6 +642,7 @@ async fn two_observed_mentions_bind_different_senders_to_two_confirmed_echoes_on
         assert_eq!(items[i]["self_mention"], true);
         assert_eq!(items[i]["sender"], sender);
         assert_eq!(items[i]["parts"], json!([question]));
+        assert_eq!(items[i]["quote_target"], sender);
         assert_eq!(items[i]["delivery"], "confirmed");
     }
     let counts = f.app.store.summary().await.unwrap();
@@ -657,7 +658,7 @@ async fn two_observed_mentions_bind_different_senders_to_two_confirmed_echoes_on
             .iter()
             .map(|v| v["name"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["type", "key", "type", "key"]
+        ["click", "click", "type", "key", "click", "click", "type", "key"]
     );
     f.server.abort();
 }
@@ -1089,4 +1090,72 @@ async fn a_failed_target_inspection_does_not_discard_another_rooms_pending_turn(
     assert_eq!(r.chat, A);
     assert!(scheduler.next(&driver, &rules).await.unwrap().is_none());
     assert_eq!(shared.lock().unwrap().actions.len(), 1);
+}
+
+#[tokio::test]
+async fn duplicate_first_quote_does_not_drop_another_identifiable_mention() {
+    use crate::workspace;
+    let f = monitor_fixture().await;
+    f.app
+        .store
+        .save_rules(&[merging(A, 2000, 5)])
+        .await
+        .unwrap();
+    let a = "@小风 在吗";
+    let b = "＠小风 几点下班";
+    display(&f.shared, screen(A, FIRST, SECOND, &[a, "好的"]), None);
+    workspace::poll(&f.app).await.unwrap();
+    display(
+        &f.shared,
+        screen(A, &format!("甲: {a}"), SECOND, &[a, "好的", a]),
+        None,
+    );
+    workspace::poll(&f.app).await.unwrap();
+    display(
+        &f.shared,
+        screen(A, &format!("乙: {b}"), SECOND, &[a, "好的", a, b]),
+        None,
+    );
+    assert_eq!(
+        workspace::poll(&f.app).await.unwrap_err(),
+        crate::desktop::AMBIGUOUS_QUOTE
+    );
+    let history = f.app.store.decisions(A.into()).await.unwrap();
+    let items = &history["items"];
+    assert_eq!(items[0]["quote_target"], "乙");
+    assert_eq!(items[0]["delivery"], "confirmed");
+    assert_eq!(items[1]["quote_target"], "甲");
+    assert_eq!(items[1]["delivery"], "cancelled");
+    assert_eq!(f.app.store.summary().await.unwrap()["sent"], 1);
+    f.server.abort();
+}
+
+#[tokio::test]
+async fn repeated_direct_after_our_confirmed_echo_is_a_new_question() {
+    use crate::workspace;
+    let f = monitor_fixture().await;
+    let mut r = rules()[0].clone();
+    r.policy = json!({"merge_enabled":false,"send_delay_min_seconds":0,"send_delay_max_seconds":0});
+    f.app.store.save_rules(&[r]).await.unwrap();
+    let line = "@小风 在吗";
+    display(&f.shared, screen(A, FIRST, SECOND, &["好的"]), None);
+    workspace::poll(&f.app).await.unwrap();
+    for round in 0..2 {
+        let rows = if round == 0 {
+            vec!["好的", line]
+        } else {
+            vec!["好的", line, "模拟答复", line]
+        };
+        display(
+            &f.shared,
+            screen(A, &format!("甲: {line}"), SECOND, &rows),
+            None,
+        );
+        workspace::poll(&f.app).await.unwrap();
+        workspace::poll(&f.app).await.unwrap();
+    }
+    let items = f.app.store.decisions(A.into()).await.unwrap();
+    assert_eq!(items["items"].as_array().unwrap().len(), 2, "{items}");
+    assert_eq!(f.app.store.summary().await.unwrap()["sent"], 2);
+    f.server.abort();
 }

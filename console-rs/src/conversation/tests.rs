@@ -324,6 +324,27 @@ fn a_spoken_capability_followup_requires_the_same_speaker_and_semantic_confirmat
 }
 
 #[test]
+fn explicit_recall_and_router_both_exclude_foreign_answers() {
+    let cfg = policy();
+    let mut input = incoming("前面提到的那个问题，再具体点？");
+    input["recent"] = json!([
+        {"sender":"红杉","text":"别人的条件","is_self_message":false,"age_seconds":20},
+        {"sender":"","text":"别人的答复","is_self_message":true,"age_seconds":16},
+        {"sender":"云杉","text":"表格有两列","is_self_message":false,"age_seconds":14},
+        {"sender":"","text":"用函数合并","is_self_message":true,"age_seconds":11}
+    ]);
+    let d = local(&cfg, &input);
+    for payload in [
+        voice::router_input(&cfg, &input),
+        voice::writer_input(&cfg, &input, &d, &[0; 16]),
+    ] {
+        let body = payload.to_string();
+        assert!(body.contains("表格有两列") && body.contains("用函数合并"));
+        assert!(!body.contains("别人的"), "{body}");
+    }
+}
+
+#[test]
 fn routing_is_minimal_and_does_not_include_secrets_or_unrelated_history() {
     let cfg = policy();
     let mut input = incoming("云杉，为什么？");

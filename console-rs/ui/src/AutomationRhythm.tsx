@@ -11,6 +11,10 @@ import {
 
 // [label, inclusive upper bound, inclusive lower bound, default, unit]
 export const sessionFields = {
+  parallel_limit: ['同时跟进人数', 12, 1, 3, '人'],
+  atmosphere_window_seconds: ['观察时长', 900, 30, 120, '秒'],
+  busy_messages: ['活跃门槛', 100, 4, 12, '条'],
+  participation_pct: ['我的发言占比上限', 100, 5, 25, '%'],
   session_seconds: ['会话保留时长', 3600, 5, 180, '秒'],
   pending_seconds: ['未答问题补充时长', 600, 0, 300, '秒'],
   task_seconds: ['任务跟进时长', 3600, 30, 600, '秒'],
@@ -32,6 +36,8 @@ export const sessionFields = {
 } as const
 
 export const sessionSwitches = [
+  'independent_source',
+  'atmosphere_enabled',
   'session_enabled',
   'task_enabled',
   'implicit_semantic',
@@ -47,9 +53,12 @@ export const sessionSwitches = [
 ] as const
 type Key = keyof typeof sessionFields
 type Toggle = (typeof sessionSwitches)[number]
+export const quoteModes = { auto: '穿插时引用', always: '始终引用', off: '不引用' } as const
+export type QuoteMode = keyof typeof quoteModes
 type Settings = Partial<
   Record<Key, number> &
     Record<Toggle, boolean> & {
+      quote_mode: QuoteMode
       followup_seconds: number
       semantic: boolean
       time_decay: boolean
@@ -115,6 +124,7 @@ const tabs = [
 export const setting = (p: Settings, key: Key) => p[key] ?? sessionFields[key][3]
 const seconds = (n: number) => (n >= 60 && n % 60 === 0 ? n / 60 + ' 分钟' : n + ' 秒')
 export function checkSession(p: Settings) {
+  if (p.quote_mode != null && !Object.hasOwn(quoteModes, p.quote_mode)) return '请重新选择微信引用方式。'
   for (const key of Object.keys(sessionFields) as Key[]) {
     const [label, max, min] = sessionFields[key]
     const n = p[key]
@@ -139,6 +149,54 @@ function windows(p: Settings) {
   }
 }
 const spanLabel = (v: number) => (v ? seconds(v) : '关闭')
+
+export function RhythmSlider({
+  name: k,
+  value,
+  put,
+}: {
+  name: Key
+  value: Settings
+  put: (change: Settings) => void
+}) {
+  const [label, max, min, def, unit] = sessionFields[k]
+  const amount = setting(value, k)
+  const bad =
+    !Number.isInteger(amount) ||
+    amount < min ||
+    amount > max ||
+    (k === 'merge_max_wait_ms' && amount < setting(value, 'merge_wait_ms'))
+  return (
+    <div className="as-control">
+      <label htmlFor={'as-' + k}>{label}</label>
+      <div className="as-amount">
+        <input
+          type="number"
+          id={'as-' + k}
+          aria-label={label + '（' + unit + '）'}
+          className="input"
+          step={1}
+          min={min}
+          max={max}
+          aria-invalid={bad}
+          value={value[k] ?? ''}
+          placeholder={String(def)}
+          onChange={(e) => put({ [k]: e.target.value === '' ? undefined : e.target.valueAsNumber })}
+        />
+        <span>{unit}</span>
+      </div>
+      <input
+        type="range"
+        aria-label={label + '滑块'}
+        min={min}
+        max={max}
+        aria-valuetext={amount + ' ' + unit}
+        value={Math.min(max, Math.max(min, amount))}
+        onChange={(e) => put({ [k]: e.target.valueAsNumber })}
+      />
+    </div>
+  )
+}
 
 export function SessionEditor({ value, put }: { value: Settings; put: (change: Settings) => void }) {
   const [tab, setTab] = useState<(typeof tabs)[number]['id']>('session')
@@ -339,45 +397,9 @@ export function SessionEditor({ value, put }: { value: Settings; put: (change: S
         </small>
       )}
       <div className="as-controls">
-        {section.fields.map((k) => {
-          const [label, max, min, def, unit] = sessionFields[k]
-          const amount = num(k)
-          const bad =
-            !Number.isInteger(amount) ||
-            amount < min ||
-            amount > max ||
-            (k === 'merge_max_wait_ms' && amount < num('merge_wait_ms'))
-          return (
-            <div className="as-control" key={k}>
-              <label htmlFor={'as-' + k}>{label}</label>
-              <div className="as-amount">
-                <input
-                  type="number"
-                  id={'as-' + k}
-                  aria-label={label + '（' + unit + '）'}
-                  className="input"
-                  step={1}
-                  min={min}
-                  max={max}
-                  aria-invalid={bad}
-                  value={value[k] ?? ''}
-                  placeholder={String(def)}
-                  onChange={(e) => put({ [k]: e.target.value === '' ? undefined : e.target.valueAsNumber })}
-                />
-                <span>{unit}</span>
-              </div>
-              <input
-                type="range"
-                aria-label={label + '滑块'}
-                min={min}
-                max={max}
-                aria-valuetext={amount + ' ' + unit}
-                value={Math.min(max, Math.max(min, amount))}
-                onChange={(e) => put({ [k]: e.target.valueAsNumber })}
-              />
-            </div>
-          )
-        })}
+        {section.fields.map((k) => (
+          <RhythmSlider key={k} name={k} value={value} put={put} />
+        ))}
       </div>
       <small>
         滑动或输入数字。留空用默认值，保存规则后只对本群生效。
@@ -393,6 +415,27 @@ export function SavedRhythm({ policy: p }: { policy: Settings }) {
     <details className="as-saved">
       <summary>已保存的对话节奏</summary>
       <dl>
+        <div>
+          <dt>多人接话</dt>
+          <dd>
+            同时跟进 {setting(p, 'parallel_limit')} 人 · {quoteModes[p.quote_mode ?? 'auto']} ·{' '}
+            {p.independent_source === false ? '仅微信桌面' : '启用辅助采集'}
+          </dd>
+        </div>
+        <div>
+          <dt>群聊氛围</dt>
+          <dd>
+            {p.atmosphere_enabled === false
+              ? '关闭'
+              : '观察 ' +
+                seconds(setting(p, 'atmosphere_window_seconds')) +
+                ' · ' +
+                setting(p, 'busy_messages') +
+                ' 条起活跃 · 我的发言占比达到 ' +
+                setting(p, 'participation_pct') +
+                '% 后暂停主动接话'}
+          </dd>
+        </div>
         <div>
           <dt>会话衔接</dt>
           <dd>

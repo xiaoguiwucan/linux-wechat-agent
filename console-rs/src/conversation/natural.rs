@@ -57,6 +57,14 @@ fn task(message: &str) -> bool {
         ],
     )
 }
+fn equipment_followup(input: &Value, d: &Value) -> bool {
+    d["followup"] == true
+        && recent(input).last().is_some_and(|r| {
+            r["is_self_message"] == true
+                && language::equipment_detail(text(input, "text"), text(r, "text"))
+        })
+}
+
 fn max_chars(cfg: &Value, input: &Value, d: &Value) -> (bool, usize) {
     let current = text(input, "text");
     let casual = number(cfg, "casual_max_chars", 36).clamp(8, 200);
@@ -64,7 +72,8 @@ fn max_chars(cfg: &Value, input: &Value, d: &Value) -> (bool, usize) {
         let limit = casual.min(number(cfg, "greeting_max_chars", 16).clamp(4, 60));
         return (false, limit as usize);
     }
-    let detailed = !text(d, "task_goal").is_empty()
+    let detailed = equipment_followup(input, d)
+        || !text(d, "task_goal").is_empty()
         || d["help_request"] == true
         || task(current)
         || (d["topic"] == "same"
@@ -125,7 +134,10 @@ pub(super) fn instruction(cfg: &Value, input: &Value, d: &Value) -> String {
     }
     let (detailed, limit) = max_chars(cfg, input, d);
     let offer = extension_offer(text(input, "text"));
-    let mut line = if offer {
+    let mut line = if equipment_followup(input, d) {
+        let brief = limit.min(90);
+        format!("对方在补充刚才问过的设备。接着原问题说一两句，最多 {brief} 字。只给出已能确认的判断和一个具体验证方法。只有品牌和品类、缺少型号时别断言兼容性，别编造功能或参数。说完完整的句子。")
+    } else if offer {
         let brief = limit.min(60);
         format!("这次新问的是对方愿意动手补功能。像和一起做项目的群友商量，只回一两句，总共最多 {brief} 字。第一句直接提议接什么数据或功能，顺带说清需要什么输入，结果怎么传给回复流程。把缺的环节自然带出来就够了。不要复述上次的拒绝，不讨论未问的平台配置或授权，不许诺告诉你接口就能调用。")
     } else if detailed {
@@ -416,8 +428,31 @@ pub(super) fn fit(body: &str, cfg: &Value, input: &Value, d: &Value) -> String {
         }
     }
     if let Some((head, _)) = prefix.rsplit_once(['，', ',', '；', ';']) {
-        if head.chars().count() >= limit / 3 {
-            return format!("{}。", head.trim_end());
+        let complete = match head.rsplit_once(['，', ',', '；', ';']) {
+            Some((before, fragment))
+                if [
+                    "想要",
+                    "要",
+                    "如果",
+                    "如果要",
+                    "想",
+                    "要是",
+                    "需要",
+                    "若要",
+                    "至于",
+                    "假如",
+                    "为了",
+                ]
+                .iter()
+                .any(|word| fragment.trim().starts_with(word))
+                    && fragment.chars().count() <= 8 =>
+            {
+                before
+            }
+            _ => head,
+        };
+        if complete.chars().count() >= limit / 3 {
+            return format!("{}。", complete.trim_end());
         }
     }
     let cut = prefix.chars().take(limit - 1).collect::<String>();
@@ -431,6 +466,18 @@ pub(super) fn fit(body: &str, cfg: &Value, input: &Value, d: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn equipment_answer_uses_technical_budget_and_drops_dangling_clauses() {
+        let cfg = json!({"casual_max_chars":20,"technical_max_chars":100});
+        let input = json!({"text":"云杉的灯能吗","recent":[{"is_self_message":true,"text":"你说的是哪款设备？有型号吗？"}]});
+        let d = json!({"followup":true});
+        let answer = "要看这盏灯的具体型号，要接入，先看看说明书有没有兼容标记。";
+        assert_eq!(fit(answer, &cfg, &input, &d), answer);
+        assert_eq!(
+            fit(answer, &cfg, &json!({"text":"随便聊聊"}), &json!({})),
+            "要看这盏灯的具体型号。"
+        );
+    }
     #[test]
     fn fast_ping_is_bounded_direct_and_opt_in_per_group() {
         let cfg = json!({"greeting_timeout_ms":1200,"greeting_max_chars":6});
