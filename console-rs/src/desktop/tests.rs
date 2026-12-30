@@ -8,8 +8,10 @@ use axum::{
 };
 use std::sync::Mutex;
 
+mod echo;
 mod followup_timing;
 mod multichat;
+mod photo_evidence;
 mod roster;
 
 fn desktop() -> Value {
@@ -32,7 +34,7 @@ fn item(name: &str, y: i32, h: i32) -> Value {
     control("list item", name, geometry(280, y, 920, h))
 }
 
-fn payload() -> Value {
+pub(super) fn payload() -> Value {
     let bounds = geometry(0, 0, 1200, 800);
     let mut root = control("frame", "微信", bounds.clone());
     let mut title = control("label", "演练甲群(8)", Value::Null);
@@ -216,7 +218,7 @@ async fn readback_waits_for_qt_dialog_without_reissuing_an_export() {
     assert!(ep.after_export(&pin).await.is_err());
 }
 
-fn read(data: &Value) -> Frame {
+pub(super) fn read(data: &Value) -> Frame {
     Frame::parse(Window::parse(&desktop()).unwrap(), data).unwrap()
 }
 
@@ -255,6 +257,103 @@ fn qt_image_label_requires_a_matching_preview_and_preserves_the_author() {
         let last = &frame["messages"][2];
         assert_eq!(last["kind"], kind);
         assert_eq!(last["sender"], sender);
+    }
+}
+
+fn quoted_photo_tree(raw: &str, preview: &str, width: i32, height: i32) -> Value {
+    let mut data = payload();
+    data["tree"]["children"][3]["children"][0]["name"] =
+        json!(format!("演练甲群\n{preview}\n09:18"));
+    data["tree"]["children"][4]["children"][4] =
+        control("list item", raw, geometry(280, 331, width, height));
+    data
+}
+
+#[test]
+fn quoted_photo_uses_the_named_sidebar_author_and_exact_raw_control_hash() {
+    for (separator, preview) in [("\n", "另一人: [图片] "), ("\r\n", "[1条] 另一人：[图片] ")]
+    {
+        let raw = format!("图片{separator}引用 某某 的消息 : 早先文字");
+        let frame = read(&quoted_photo_tree(&raw, preview, 2038, 153));
+        let summary = frame.summary();
+        let row = &summary["messages"][2];
+        let sha = crate::store::hash(&raw);
+        assert_eq!(row["kind"], "image");
+        assert_eq!(row["text"], "[图片]");
+        assert_eq!(row["sender"], "另一人");
+        assert_eq!(row["quoted_target"], "某某");
+        assert_eq!(row["image_candidate"], true);
+        assert_eq!(row["quoted_image_sha"], sha);
+        assert_eq!(row["self_mention"], "");
+        assert!(row.get("quote_text").is_none());
+        assert!(row.get("photo_row").is_none());
+        let proof = frame.photo_row(2).unwrap();
+        assert_eq!(proof["quoted"], true);
+        assert_eq!(proof["name"], sha);
+        assert_eq!(proof["rect"], json!([280, 331, 2038, 153]));
+    }
+}
+
+#[test]
+fn quoted_photo_requires_an_exact_native_label_size_and_unambiguous_sidebar() {
+    let raw = "图片\n引用 某某 的消息 : 早先文字";
+    let preview = "另一人: [图片] ";
+    for (label, hint, w, h) in [
+        (raw, preview, 179, 153),
+        (raw, preview, 2038, 71),
+        (raw, "[图片] ", 2038, 153),
+        (raw, "另一人: 图片", 2038, 153),
+        (raw, "另一人: 文字 [图片] ", 2038, 153),
+        (raw, "另一人: [Image]", 2038, 153),
+        (raw, "转述: 另一人: [图片]", 2038, 153),
+        (raw, "另一人: [图片]\n引用 其他人 的消息 : 文字", 2038, 153),
+        ("[图片]\n引用 某某 的消息 : 文字", preview, 2038, 153),
+        ("普通文字\n引用 某某 的消息 : 图片", preview, 2038, 153),
+        ("图片\n引用 某某 的消息 : ", preview, 2038, 153),
+        ("图片\n引用 某某 的消息 : 文字\n多一行", preview, 2038, 153),
+    ] {
+        let frame = read(&quoted_photo_tree(label, hint, w, h));
+        let summary = frame.summary();
+        let row = &summary["messages"][2];
+        assert_eq!(row["kind"], "text", "{label:?} {hint:?} {w} {h}");
+        assert!(row.get("quoted_image_sha").is_none());
+        assert!(row.get("image_candidate").is_none());
+        assert!(frame.photo_row(2).is_none());
+    }
+}
+
+#[test]
+fn sidebar_cannot_bind_an_earlier_quote_or_mark_an_ordinary_photo_as_quoted() {
+    for y in [490, 860] {
+        let mut data = quoted_photo_tree(
+            "图片\n引用 某某 的消息 : @小风 是什么",
+            "另一人: [图片] ",
+            2038,
+            153,
+        );
+        data["tree"]["children"][4]["children"]
+            .as_array_mut()
+            .unwrap()
+            .push(item("图片", y, 100));
+        let frame = read(&data);
+        let summary = frame.summary();
+        let old = &summary["messages"][2];
+        assert_eq!(old["kind"], "text");
+        assert_eq!(old["sender"], "");
+        assert_eq!(old["quoted_target"], "某某");
+        assert!(old.get("quoted_image_sha").is_none());
+        assert!(frame.photo_row(2).is_none());
+        if y == 490 {
+            let ordinary = &summary["messages"][3];
+            assert_eq!(ordinary["kind"], "image");
+            assert_eq!(ordinary["sender"], "另一人");
+            assert!(ordinary.get("quoted_image_sha").is_none());
+            assert!(frame.photo_row(3).unwrap().get("quoted").is_none());
+            assert_eq!(
+                frame.photo_row(3).unwrap()["name"],
+                crate::store::hash("图片")
+            );
+        }
     }
 }
 
@@ -573,12 +672,16 @@ fn existing_matching_body_is_not_a_confirmation() {
         .as_array_mut()
         .unwrap()
         .push(item("好的", 411, 80));
+    // The initial sidebar still assigns this text to another member.
+    assert!(!read(&data).has_new_echo(&before, "好的"));
+    data["tree"]["children"][3]["children"][0]["name"] = json!("演练甲群\n我：好的\n09:19");
     assert!(read(&data).has_new_echo(&before, "好的"));
 }
 
 #[derive(Default)]
 struct Fake {
     tree: Value,
+    after_return: std::collections::VecDeque<Option<Value>>,
     menu: Option<String>,
     selected_quote: Option<String>,
     wrong_author: bool,
@@ -702,10 +805,7 @@ async fn local() -> (Desktop, Shared) {
             "/base/api/pelorus/desktop",
             get(|| async { Json(desktop()) }),
         )
-        .route(
-            "/base/api/pelorus/window/4/tree",
-            get(|State(s): State<Shared>| async move { Json(s.lock().unwrap().tree.clone()) }),
-        )
+        .route("/base/api/pelorus/window/4/tree", get(echo::tree))
         .route(
             "/base/api/pelorus/test-popup",
             post(|State(s): State<Shared>, Json(q): Json<Value>| async move {
@@ -1236,4 +1336,102 @@ fn duplicate_body_or_unverified_author_never_selects_a_quote() {
     assert!(read(&p).quote_point(&p, &bad).is_err());
     p["tree"]["children"][4]["children"][2]["name"] = json!("好的");
     assert!(read(&p).quote_point(&p, &q).is_err());
+}
+
+// A real detached chat is shorter than the popup opened on its last row.
+// Both the root and the right-click position are in Qt screen coordinates.
+fn detached_quote_menu(photo: bool, scale: i32) -> (Frame, Value, Value) {
+    let (mut d, main, mut child) = muted_room();
+    let rect = json!([1050, 138, 598 * scale, 640 * scale]);
+    d["windows"][1]["rect"] = rect.clone();
+    child["rect"] = rect;
+    child["tree"]["bounds"] = geometry(1050, 138, 598, 640);
+    let list = &mut child["tree"]["children"][3];
+    list["bounds"] = geometry(1051, 190, 596, 488);
+    let (label, y, h) = if photo {
+        ("图片", 530, 130)
+    } else {
+        ("好的", 557, 88)
+    };
+    list["children"] = json!([control("list item", label, geometry(1051, y, 596, h))]);
+    let main = Frame::parse(Window::parse(&d).unwrap(), &main).unwrap();
+    let window = main.window.room(&d, "演练甲群").unwrap().unwrap();
+    let room = Frame::project(window, &child, Some(main.session("演练甲群").unwrap())).unwrap();
+    let (at, query) = if photo {
+        room.photo_quote_point(&child, 0).unwrap()
+    } else {
+        room.quote_point(
+            &child,
+            &Quote {
+                sender: "小禾".into(),
+                text: label.into(),
+            },
+        )
+        .unwrap()
+    };
+    let x = if photo { 1153 } else { 1137 };
+    assert_eq!(query["anchor"], json!([x, 604]));
+    assert_eq!(query["rect"], json!([1050, 138, 598, 640]));
+    assert_eq!(
+        at,
+        [
+            1050 + (x - 1050) * scale as i64 + scale as i64 / 2,
+            138 + 466 * scale as i64 + scale as i64 / 2
+        ]
+    );
+    let response = json!({"ok":true,"kind":"quote","count":1,"pid":400,
+        "rect":[1050,138,598,640],"anchor":[x,604],"popup":[x,604,162,360],
+        "item":[x,884,162,32],"copy":[x,608,162,32],"x":x+81,"y":900});
+    (room, query, response)
+}
+
+#[test]
+fn verified_text_and_image_quote_menu_may_extend_below_the_detached_chat() {
+    for photo in [false, true] {
+        let (room, query, out) = detached_quote_menu(photo, 1);
+        let x = if photo { 1234 } else { 1218 };
+        assert_eq!(room.menu_point(&query, &out).unwrap(), [x, 900]);
+        let (room, query, out) = detached_quote_menu(photo, 2);
+        assert_eq!(
+            room.menu_point(&query, &out).unwrap(),
+            [1050 + 2 * (x - 1050) + 1, 1663]
+        );
+    }
+}
+
+#[test]
+fn outside_quote_requires_the_same_anchor_process_and_exact_popup_rows() {
+    let (room, query, out) = detached_quote_menu(false, 1);
+    let bare = json!({"ok":true,"count":1,"x":1218,"y":900});
+    assert!(room.menu_point(&query, &bare).is_err());
+    for (k, v) in [
+        ("pid", json!(999)),
+        ("count", json!(2)),
+        ("kind", json!("search")),
+        ("anchor", json!([1137, 600])),
+        ("rect", json!([1050, 139, 598, 640])),
+        ("popup", json!([1137, 550, 162, 450])),
+        ("popup", json!([1137, 604, 162, 4000])),
+        ("copy", json!([1137, 884, 162, 32])),
+        ("copy", Value::Null),
+        ("item", json!([1137, 960, 162, 32])),
+        ("x", json!(1219)),
+        ("y", json!(899)),
+    ] {
+        let mut altered = out.clone();
+        altered[k] = v;
+        assert!(room.menu_point(&query, &altered).is_err(), "{altered}");
+    }
+    let mut wrong = query.clone();
+    wrong["kind"] = json!("mention");
+    assert!(room.menu_point(&wrong, &out).is_err());
+    // A matching coordinate in both payloads is insufficient if the menu
+    // is far from the original right-click, or the click is outside the room.
+    for anchor in [json!([1450, 604]), json!([1137, 964])] {
+        let mut q = query.clone();
+        let mut r = out.clone();
+        q["anchor"] = anchor.clone();
+        r["anchor"] = anchor;
+        assert!(room.menu_point(&q, &r).is_err());
+    }
 }

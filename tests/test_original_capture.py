@@ -132,6 +132,96 @@ class SaveNoticeTests(unittest.TestCase):
             self.notice.items[2].rect.x = 682
 
 
+class QuotedImageTests(unittest.TestCase):
+    def setUp(self):
+        spi = Namespace(StateType=Namespace(SHOWING=1, ENABLED=2, SELECTED=3, ACTIVE=4),
+                        CoordType=Namespace(SCREEN=0))
+        modules = {"gi": Namespace(require_version=lambda *_: None),
+                   "gi.repository": Namespace(Atspi=spi)}
+        with patch.dict(sys.modules, modules):
+            helper = runpy.run_path(str(SOURCE))
+        self.digest, self.pinned, self.option = (
+            helper["digest"], helper["pinned"], helper["photo_option"])
+        self.raw = "图片\n引用 乙 的消息 : 早先文字"
+        self.row = Node("list item", self.raw, rect=(409, 589, 2342, 153))
+        self.previous = Node("list item", "前文", rect=(409, 520, 2342, 69))
+        self.messages = Node("list", "消息", [self.previous, self.row], (409, 50, 2342, 719))
+        self.room = Node("frame", "模拟群", [self.messages])
+        session = Node("list item", "模拟群\n甲: [图片] \n03:04\n")
+        self.main = Node("frame", "微信", [Node("list", "会话", [session]), self.messages])
+        self.proof = {"name": self.digest(self.raw), "quoted": True,
+                      "rect": [409, 589, 2342, 153],
+                      "previous": self.digest("前文"), "next": None}
+
+    def select(self, window=None):
+        return self.pinned(window or self.room, self.digest("模拟群"), self.digest("甲"),
+                           "history", json.dumps(self.proof))
+
+    def test_verified_quoted_row_uses_upper_image_not_lower_quotation(self):
+        for window in (self.room, self.main):
+            self.assertEqual(self.select(window), ((494, 649), 1))
+        self.row.name = "[图片]\r\n引用 乙 的消息 ： 另一句"
+        self.proof["name"] = self.digest(self.row.name)
+        self.assertEqual(self.select(), ((494, 649), 1))
+
+    def test_never_accept_partial_hash_implicit_quote_or_sidebar_fallback(self):
+        for raw in ("图片", self.raw.replace("乙", "甲"), self.raw.replace("早先文字", "新文字")):
+            self.proof["name"] = self.digest(raw)
+            with self.assertRaises(ValueError):
+                self.select()
+        self.proof["name"] = self.digest(self.raw)
+        del self.proof["quoted"]
+        with self.assertRaises(ValueError):
+            self.select()
+        with self.assertRaises(ValueError):
+            self.pinned(self.main, self.digest("模拟群"), self.digest("甲"),
+                        "03:04", self.digest("前文"))
+        self.proof["quoted"] = True
+        del self.proof["name"]
+        with self.assertRaises(ValueError):
+            self.select()
+
+    def test_reject_noncanonical_quote_even_with_matching_digest(self):
+        for raw in ("图片", "图片\n引用 乙 的消息 : ", "图片\n引用 @乙 的消息 : 看看",
+                    "图片\n引用 乙 的消息 : 看看\n更多内容", "文字\n引用 乙 的消息 : 图片",
+                    "图片\n引用 乙 的消息 : 早先\u2028文字", "图片\n随便一行"):
+            self.row.name = raw
+            self.proof["name"] = self.digest(raw)
+            with self.assertRaises(ValueError, msg=repr(raw)):
+                self.select()
+
+    def test_never_fall_back_after_clipping_movement_or_overlap(self):
+        self.row.rect.y += 1
+        with self.assertRaises(ValueError):
+            self.select()
+        self.row.rect.y -= 1
+        self.previous.name = "变更前文"
+        with self.assertRaises(ValueError):
+            self.select()
+        self.previous.name = "前文"
+        self.previous.rect.height = 140
+        with self.assertRaises(ValueError):
+            self.select()
+        self.previous.rect.height = 69
+        self.messages.rect.height = 685
+        with self.assertRaises(ValueError):
+            self.select()
+        self.messages.rect.height = 719
+        self.row.rect.height = self.proof["rect"][3] = 110
+        with self.assertRaises(ValueError):
+            self.select()
+
+    def test_only_native_incoming_photo_menu_is_accepted(self):
+        def menu(*names):
+            return Node("popup menu", children=[Node("menu item", name) for name in names])
+        names = ("编辑", "用窗口打开", "另存为...")
+        self.assertEqual(self.option(menu(*names)).name, "另存为...")
+        for items in (("引用", "复制"), names[1:], ("编辑", "另存为..."),
+                      (*names, "撤回"), (*names, "另存为…")):
+            with self.assertRaises(ValueError):
+                self.option(menu(*items))
+
+
 @unittest.skipUnless(hasattr(os, "O_NOFOLLOW"), "Linux native save path")
 class CaptureTests(unittest.TestCase):
     def setUp(self):
@@ -272,6 +362,18 @@ class CaptureTests(unittest.TestCase):
 
     def test_history_row_has_independent_evidence_not_last_speaker(self):
         self.history()
+        self.assertEqual(self.png, self.replay())
+        self.assertEqual(self.actions, ["menu", "save_as", "save"])
+
+    def test_verified_quoted_original_keeps_exact_bytes(self):
+        self.row.name = "图片\n引用 乙 的消息 : 早先文字"
+        self.row.rect.height = 153
+        self.window.items[1].items[0].rect.height = 100
+        digest = self.helper["digest"]
+        self.scope = digest("值班群"), digest("甲"), "history", json.dumps({
+            "name": digest(self.row.name), "quoted": True, "rect": [409, 589, 2342, 153],
+            "previous": digest("前文"), "next": None,
+        })
         self.assertEqual(self.png, self.replay())
         self.assertEqual(self.actions, ["menu", "save_as", "save"])
 

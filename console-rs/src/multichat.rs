@@ -1,12 +1,14 @@
 //! One read per idle poll. Only a newly observed message may authorize a
 //! single visible-row inspection. Nothing here types, submits or searches.
 
+mod intake;
 mod media;
 #[cfg(test)]
 mod tests;
 mod windows;
 pub(crate) use media::{
-    asks_about_picture, image_question_wait, photo_question, verified_late_image,
+    asks_about_picture, image_question_wait, photo_question, quoted_photo, rebind_photo,
+    verified_late_image,
 };
 
 use crate::{
@@ -38,6 +40,9 @@ struct Pending {
 
 #[derive(Clone, Default)]
 struct Chat {
+    during_send: intake::Samples,
+    // Newly seen non-tail album rows awaiting a native author check.
+    photos: VecDeque<(Value, Vec<usize>)>,
     visible: bool,
     hidden: bool,
     last_seen: Option<Instant>,
@@ -256,6 +261,9 @@ impl Scheduler {
         }
         Instant::now()
     }
+    pub(crate) fn take_photos(&mut self, rule: &Rule) -> Option<(Value, Vec<usize>)> {
+        self.chats.get_mut(&rule.chat)?.photos.pop_front()
+    }
     pub(crate) fn queue(&self) -> Vec<Value> {
         let now = self.now();
         self.chats
@@ -429,6 +437,7 @@ impl Scheduler {
                 return Err(error);
             }
         };
+        self.merge_witnesses(&frame, rules);
         self.observe(&frame, rules);
         observe(&frame);
         for window in frame["detached"].as_array().into_iter().flatten() {
@@ -748,6 +757,16 @@ impl Scheduler {
                 added
             };
             let new_tail = added > 0;
+            if foreground
+                && known
+                && new_tail
+                && !replacement
+                && recent_clock(clock)
+                && rule.policy["image_capture"] == true
+                && usable(frame)
+            {
+                intake::collect_images(slot, frame, added, instant);
+            }
             let fresh = image.is_some()
                 && (changed || (foreground && new_tail && tail(frame).is_some_and(media::image)));
             slot.image = image;
@@ -760,6 +779,17 @@ impl Scheduler {
                 } else {
                     1
                 };
+            }
+            if foreground
+                && known
+                && new_tail
+                && !replacement
+                && rule.policy["image_capture"] == true
+                && tail(frame).is_some_and(media::image)
+            {
+                // In a detached room the image row can arrive before the sidebar
+                // preview. Remember its position only, never guess the author.
+                slot.image_at = window.map(|w| (instant, w));
             }
             if foreground
                 && fresh
@@ -841,7 +871,11 @@ impl Scheduler {
                 })
             {
                 if new_tail {
-                    self.late = 2;
+                    self.late = if frame["detached_verified"] == true {
+                        12
+                    } else {
+                        2
+                    };
                     self.late_rows = added;
                 } else if self.late == 0 {
                     slot.pending = None;
@@ -957,9 +991,23 @@ impl Scheduler {
                 });
                 pending.image_tail = false;
                 pending.live &= foreground;
+                // Capturing an original can itself use up the ordinary merge
+                // timer. A specific question can look back at the adjacent
+                // new image without waiting for a second upload.
                 let earlier = slot.image_at.is_some_and(|(at, w)| {
-                    Some(w) == window
-                        && instant.saturating_duration_since(at) <= media::interval(rule)
+                    if Some(w) != window {
+                        return false;
+                    }
+                    let age = instant.saturating_duration_since(at);
+                    if age <= media::interval(rule) {
+                        return true;
+                    }
+                    added == 1
+                        && !replacement
+                        && age <= media::question_lookback(rule, &hint.body)
+                        && rows.len() >= 2
+                        && media::image(&rows[rows.len() - 2])
+                        && (rows.len() < 3 || !media::image(&rows[rows.len() - 3]))
                 });
                 pending.images.advance(frame, added);
                 if foreground && rule.policy["image_capture"] == true && Options::enabled(rule) {

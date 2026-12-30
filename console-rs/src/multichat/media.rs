@@ -131,6 +131,21 @@ pub(crate) fn asks_about_picture(body: &str) -> bool {
     ]))
 }
 
+pub(super) fn question_lookback(rule: &Rule, body: &str) -> Duration {
+    if !asks_about_picture(body)
+        || crate::photos::previous_reference(body)
+        || rule.policy["image_analyze"] == false
+    {
+        return Duration::ZERO;
+    }
+    Duration::from_secs(
+        rule.policy["image_late_seconds"]
+            .as_u64()
+            .unwrap_or(30)
+            .clamp(5, 120),
+    )
+}
+
 pub(crate) fn image_question_wait(rule: &Rule, body: &str) -> Option<Duration> {
     (expects_image(rule, body) && crate::conversation::bound_mention(body, &rule.self_name)).then(
         || {
@@ -173,7 +188,11 @@ impl Images {
         };
         self.window = frame["window_id"].as_u64();
         for (back, row) in rows.iter().rev().take(count.min(24)).enumerate() {
-            if image(row) && row["own"] != true && !self.offsets.contains(&back) {
+            if image(row)
+                && row["own"] != true
+                && !quoted_photo(row)
+                && !self.offsets.contains(&back)
+            {
                 self.offsets.push(back);
             }
         }
@@ -188,13 +207,84 @@ impl Images {
     }
 }
 
+// The desktop attests these rows separately. A quoted image is a boundary,
+// never a candidate upload, question, mention or source of a text author.
+pub(crate) fn quoted_photo(row: &Value) -> bool {
+    let sha = text(row, "quoted_image_sha");
+    row["kind"] == "image"
+        && row["image_candidate"] == true
+        && row["text"] == "[图片]"
+        && !text(row, "quoted_target").trim().is_empty()
+        && !text(row, "quote_text").trim().is_empty()
+        && sha.len() == 64
+        && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+// Retain the previous live text's speaker. Only its Batch proof reaches
+// resolution. The private confirmation key pins both rows across redraws.
+fn quoted_boundary(frame: &Value, speaker: &str) -> Option<Hint> {
+    let rows = frame["messages"].as_array()?;
+    let [.., prior, photo] = rows.as_slice() else {
+        return None;
+    };
+    let body = text(prior, "text");
+    if !quoted_photo(photo)
+        || photo["own"] == true
+        || text(photo, "sender").is_empty()
+        || speaker.is_empty()
+        || body.is_empty()
+        || prior["kind"] != "text"
+        || prior["own"] == true
+        || !prior["quoted_target"].is_null()
+        || !prior["quote_text"].is_null()
+        || (!text(prior, "sender").is_empty() && prior["sender"] != speaker)
+        || frame["verified_authors"]
+            .get((rows.len() - 2).to_string())
+            .is_some_and(|s| s != speaker)
+        || frame["verified_authors"]
+            .get((rows.len() - 1).to_string())
+            .is_some_and(|s| *s != photo["sender"])
+        || rows
+            .iter()
+            .filter(|m| m["kind"] == "text" && m["text"] == body)
+            .count()
+            != 1
+    {
+        return None;
+    }
+    let key = crate::store::hash(
+        &json!([
+            frame["window_id"],
+            frame["active"],
+            frame["members"],
+            speaker,
+            body,
+            prior["quoted_target"],
+            prior["quote_text"],
+            photo["sender"],
+            photo["quoted_target"],
+            photo["quote_text"],
+            photo["quoted_image_sha"]
+        ])
+        .to_string(),
+    );
+    Some(Hint {
+        sender: speaker.to_owned(),
+        body: format!("quoted-image/{key}"),
+    })
+}
+
 pub(super) fn matches_image(frame: &Value, hint: &Hint) -> bool {
     tail(frame).is_some_and(|row| {
+        if !row["quoted_target"].is_null() {
+            return quoted_boundary(frame, &hint.sender).as_ref() == Some(hint);
+        }
         row["kind"] == "image"
             && row["own"] != true
             && row["sender"] == hint.sender
             && row["text"] == hint.body
-            && row["quoted_target"].is_null()
+            && row["quote_text"].is_null()
+            && row["quoted_image_sha"].is_null()
     })
 }
 
@@ -269,11 +359,39 @@ pub(super) fn observe(slot: &mut Chat, rule: &Rule, frame: &Value, now: Instant)
     }
     let Some((who, _)) = &slot.image else { return };
     let Some(row) = tail(frame) else { return };
-    let hint = Hint {
-        sender: who.clone(),
-        body: text(row, "text").into(),
+    let quoted = quoted_photo(row);
+    let hint = if quoted {
+        let Some(p) = slot.pending.as_ref() else {
+            return;
+        };
+        let Some(rows) = frame["messages"].as_array() else {
+            return;
+        };
+        if !p.live
+            || p.image_tail
+            || !p.images.is_empty()
+            || slot.image_added != 1
+            || frame["active"] != rule.chat
+            || !usable(frame)
+            || p.members.is_none()
+            || p.members != frame["members"].as_u64()
+            || row["sender"] != *who
+            || rows.len() < 2
+            || rows[rows.len() - 2]["text"] != p.hint.body
+        {
+            return;
+        }
+        let Some(key) = quoted_boundary(frame, &p.hint.sender) else {
+            return;
+        };
+        key
+    } else {
+        Hint {
+            sender: who.clone(),
+            body: text(row, "text").into(),
+        }
     };
-    if !matches_image(frame, &hint) {
+    if !quoted && !matches_image(frame, &hint) {
         slot.status = "等待核对图片消息";
         return;
     }
@@ -321,6 +439,19 @@ pub(super) fn observe(slot: &mut Chat, rule: &Rule, frame: &Value, now: Instant)
     pending.image_tail = true;
     pending.hint = hint;
     pending.members = members;
+    if quoted {
+        crate::trace::emit(
+            &rule.chat,
+            &pending.hint.sender,
+            "merge",
+            "ok",
+            "后续图片引用了其他消息，仅保留已核实的文字",
+            0,
+        );
+        slot.status = "已保留引用图片之前的文字";
+        slot.pending = Some(pending);
+        return;
+    }
     slot.pending = Some(pending);
     slot.status = "等待核对图文消息";
     crate::trace::emit(
@@ -334,6 +465,23 @@ pub(super) fn observe(slot: &mut Chat, rule: &Rule, frame: &Value, now: Instant)
 }
 
 fn context(rule: &Rule, frame: &Value, turn: &Turn, images: &Images) -> Option<Value> {
+    let age = question_lookback(rule, text(&turn.newest, "text"));
+    with_witness(rule, frame, turn, images, |frame, index| {
+        if turn.anchor == index + 1 && age > Duration::ZERO {
+            crate::photos::question_witness(frame, index, age)
+        } else {
+            crate::photos::image_witness(frame, index)
+        }
+    })
+}
+
+fn with_witness(
+    rule: &Rule,
+    frame: &Value,
+    turn: &Turn,
+    images: &Images,
+    witness: impl FnOnce(&Value, usize) -> Option<String>,
+) -> Option<Value> {
     let rows = frame["messages"].as_array()?;
     let before = turn.anchor.checked_sub(1);
     let after = turn.anchor + turn.newest["parts"].as_array()?.len();
@@ -342,30 +490,131 @@ fn context(rule: &Rule, frame: &Value, turn: &Turn, images: &Images) -> Option<V
         .filter_map(|(i, pos)| Some((i?, pos)))
         .filter(|(i, _)| images.permits(frame, *i) && rows.get(*i).is_some_and(image));
     let (index, position) = candidates.next()?;
-    // A question between two pictures has no unambiguous target.
-    if candidates.next().is_some() {
+    // A question between two pictures, or beside a newly arrived album,
+    // cannot identify which one was meant. Never pick the closest by guess.
+    if candidates.next().is_some()
+        || [index.checked_sub(1), Some(index + 1)]
+            .into_iter()
+            .flatten()
+            .any(|i| images.permits(frame, i) && rows.get(i).is_some_and(image))
+    {
         return Some(json!({"blocked":true}));
     }
     let row = &rows[index];
     let sender = text(&turn.newest, "sender");
-    let witness = crate::photos::image_witness(frame, index);
+    let witness = witness(frame, index);
     let name = text(row, "sender");
-    if row["own"] == true
+    if frame["active"] != rule.chat
+        || row["own"] == true
+        || turn.newest["own"] == true
         || !row["quoted_target"].is_null()
+        || !turn.newest["quoted_target"].is_null()
         || sender.is_empty()
+        || witness.as_deref().is_some_and(|w| w != sender)
         || (!name.is_empty() && name != sender)
-        || (name.is_empty() && witness.as_deref() != Some(sender))
-        || (row["kind"] != "image" && witness.as_deref() != Some(sender))
-        || (witness.is_none() && !recent_clock(text(row, "time")))
+        || frame["verified_authors"]
+            .get(index.to_string())
+            .is_some_and(|who| who != sender)
         || crate::scope::ambiguous_for_merge(&rule.chat, sender)
     {
         return Some(json!({"blocked":true}));
     }
     let uid = crate::recovery::image_uid(frame, index)?;
+    if witness.is_none()
+        && (name.is_empty() || row["kind"] != "image" || !recent_clock(text(row, "time")))
+    {
+        // This remains blocked. Only a fresh, uniquely identified row without
+        // contrary authorship can be handed to the independent verifier.
+        if rule.policy["image_capture"] == true
+            && images.offsets.len() == 1
+            && frame["window_id"].is_u64()
+            && !matches!(sender, "我" | "自己" | "Me" | "You")
+            && !sender.eq_ignore_ascii_case(&rule.self_name)
+        {
+            return Some(
+                json!({"blocked":true,"recover_index":index,"position":position,
+                "recover_uid":uid,"recover_window":frame["window_id"],"recover_rows":rows.len()}),
+            );
+        }
+        return Some(json!({"blocked":true}));
+    }
     Some(
         json!({"index":index,"position":position,"uid":uid,"clock":text(row,"time"),
-        "sender":sender,"pending":crate::photos::capture_pending(&rule.chat,sender)}),
+        "sender":sender,"verified":true,"pending":crate::photos::capture_pending(&rule.chat,sender)}),
     )
+}
+
+fn attach(turn: &mut Turn, context: Value) {
+    // The policy transcript already has the original text parts collapsed
+    // into one turn. Keep the real quote anchor and desktop frame unchanged.
+    if let Some(tail) = turn.transcript.last_mut() {
+        tail["image_context"] = context.clone();
+    }
+    turn.newest["image_context"] = context;
+    turn.newest["interleaved_batch"] = json!(true);
+}
+
+/// Consumption of a newly acquired author witness never searches for a
+/// replacement. Even another upload from this same sender cannot be used.
+pub(crate) fn rebind_photo(rule: &Rule, frame: &Value, turn: &mut Turn, index: usize) -> bool {
+    rebind(rule, frame, turn, index, crate::photos::image_witness)
+}
+
+fn rebind(
+    rule: &Rule,
+    frame: &Value,
+    turn: &mut Turn,
+    index: usize,
+    witness: impl FnOnce(&Value, usize) -> Option<String>,
+) -> bool {
+    let blocked = &turn.newest["image_context"];
+    let Some(rows) = frame["messages"].as_array() else {
+        return false;
+    };
+    let Some(parts) = turn.newest["parts"].as_array() else {
+        return false;
+    };
+    let sender = text(&turn.newest, "sender");
+    if blocked["blocked"] != true
+        || blocked["recover_index"].as_u64() != Some(index as u64)
+        || blocked["recover_window"] != frame["window_id"]
+        || blocked["recover_rows"].as_u64() != Some(rows.len() as u64)
+        || rule.policy["image_capture"] != true
+        || rule.mode == "off"
+        || index >= rows.len()
+        || parts.is_empty()
+        || turn.anchor.saturating_add(parts.len()) > rows.len()
+        || rows[turn.anchor..].iter().zip(parts).any(|(row, part)| {
+            row["kind"] != "text"
+                || row["own"] == true
+                || row["text"] != *part
+                || !row["quoted_target"].is_null()
+                || (!text(row, "sender").is_empty() && row["sender"] != sender)
+        })
+    {
+        return false;
+    }
+    let author = witness(frame, index);
+    if author.as_deref() != Some(sender) {
+        return false;
+    }
+    let original = Images {
+        window: frame["window_id"].as_u64(),
+        offsets: vec![rows.len() - index - 1],
+    };
+    let Some(mut value) = with_witness(rule, frame, turn, &original, |_, _| author) else {
+        return false;
+    };
+    if value["verified"] != true
+        || value["uid"] != blocked["recover_uid"]
+        || value["position"] != blocked["position"]
+        || value["index"] != blocked["recover_index"]
+    {
+        return false;
+    }
+    value["single"] = blocked["single"].clone();
+    attach(turn, value);
+    true
 }
 
 /// Re-check a delayed upload against the exact question. The original window
@@ -416,24 +665,39 @@ pub(crate) fn verified_late_image(rule: &Rule, frame: &Value, turn: &Turn) -> Op
 }
 
 pub(super) fn annotate(rule: &Rule, frame: &Value, turns: &mut [Turn], images: &Images) {
+    let single = turns.len() == 1;
     for turn in turns {
         let mut detail = "已复核文字与发言人";
+        if tail(frame).is_some_and(quoted_photo) {
+            turn.newest["interleaved_batch"] = json!(true);
+            detail = "仅处理引用图片前的文字，回复须引用原文";
+        }
         if !images.is_empty() {
-            if let Some(value) = context(rule, frame, turn, images) {
-                detail = if value["blocked"] == true {
+            if let Some(mut value) = context(rule, frame, turn, images) {
+                if value["verified"] == true || value["recover_index"].is_u64() {
+                    value["single"] = json!(single && images.offsets.len() == 1);
+                }
+                detail = if value["recover_index"].is_u64() {
+                    "已定位图片，等待微信引用核对作者"
+                } else if value["blocked"] == true {
                     "图文归属不明确，保留原文字引用"
                 } else {
                     "已合并同一位群友的相邻图文"
                 };
-                turn.newest["image_context"] = value;
-                turn.newest["interleaved_batch"] = json!(true);
+                attach(turn, value);
             }
         }
         crate::trace::emit(
             &rule.chat,
             text(&turn.newest, "sender"),
             "merge",
-            "ok",
+            if turn.newest["image_context"]["recover_index"].is_u64() {
+                "wait"
+            } else if turn.newest["image_context"]["blocked"] == true {
+                "skip"
+            } else {
+                "ok"
+            },
             detail,
             turn.newest["merge_wait_ms"].as_u64().unwrap_or(0),
         );
@@ -443,6 +707,110 @@ pub(super) fn annotate(rule: &Rule, frame: &Value, turns: &mut [Turn], images: &
 #[cfg(test)]
 mod question_tests {
     use super::*;
+
+    fn pending_photo() -> (Rule, Value, Turn, Images) {
+        let r = Rule {
+            chat: "图文证据演练".into(),
+            self_name: "蒲草".into(),
+            strategy: "persona".into(),
+            mode: "auto".into(),
+            policy: json!({"image_capture":true,"image_analyze":true}),
+            ..Default::default()
+        };
+        let newest = json!({"kind":"text","sender":"青鸟","text":"看这是啥","parts":["看这是啥"]});
+        let frame = json!({"active":r.chat,"window_id":501,"messages":[
+            {"kind":"text","text":"刚忙完","own":true},
+            {"kind":"text","text":"图片","image_candidate":true,"sender":""},newest]});
+        let mut images = Images::default();
+        images.record(&frame, 2);
+        let turn = Turn {
+            transcript: frame["messages"].as_array().unwrap().clone(),
+            anchor: 2,
+            newest,
+        };
+        (r, frame, turn, images)
+    }
+
+    #[test]
+    fn recovery_is_pinned_to_the_original_non_tail_row_author_question_and_window() {
+        let (r, frame, mut turn, images) = pending_photo();
+        let raw = frame.clone();
+        annotate(&r, &frame, std::slice::from_mut(&mut turn), &images);
+        let initial = turn.newest["image_context"].clone();
+        assert_eq!(initial["blocked"], true);
+        assert_eq!(initial["recover_index"], 1);
+        assert_eq!(initial["position"], "before");
+        assert!(initial["uid"].is_null());
+        assert!(!photo_question(&r, &turn.newest));
+        assert!(!rebind_photo(&r, &frame, &mut turn, 1));
+        let proof = |_: &Value, _: usize| Some("青鸟".to_owned());
+        assert!(!rebind(&r, &frame, &mut turn, 0, proof));
+        assert!(!rebind(&r, &frame, &mut turn, 1, |_, _| Some(
+            "白鹭".to_owned()
+        )));
+        for (path, val) in [
+            ("/window_id", json!(502)),
+            ("/active", json!("别的群")),
+            ("/messages/0/text", json!("另一轮的图")),
+            ("/messages/1/sender", json!("白鹭")),
+            ("/messages/2/sender", json!("白鹭")),
+            ("/messages/2/text", json!("另一句话")),
+        ] {
+            let mut broken = frame.clone();
+            *broken.pointer_mut(path).unwrap() = val;
+            assert!(!rebind(&r, &broken, &mut turn, 1, proof), "{path}");
+            assert_eq!(turn.newest["image_context"], initial);
+        }
+        assert!(rebind(&r, &frame, &mut turn, 1, proof));
+        assert!(photo_question(&r, &turn.newest));
+        assert_eq!(turn.newest["image_context"]["uid"], initial["recover_uid"]);
+        assert_eq!(
+            turn.newest["image_context"],
+            turn.transcript[2]["image_context"]
+        );
+        assert_eq!(turn.anchor, 2);
+        assert_eq!(raw, frame);
+        assert!(!rebind(&r, &frame, &mut turn, 1, proof));
+    }
+
+    #[test]
+    fn existing_conflicts_and_multiple_photos_never_start_author_recovery() {
+        for key in [
+            "own",
+            "quoted_target",
+            "sender",
+            "other_photo",
+            "album",
+            "disabled",
+            "self",
+            "quoted_question",
+            "author",
+        ] {
+            let (mut r, mut frame, mut turn, mut images) = pending_photo();
+            let picture = frame["messages"][1].clone();
+            match key {
+                "own" => frame["messages"][1]["own"] = json!(true),
+                "quoted_target" => frame["messages"][1]["quoted_target"] = json!("白鹭"),
+                "sender" => frame["messages"][1]["sender"] = json!("白鹭"),
+                "other_photo" => {
+                    frame["messages"].as_array_mut().unwrap().push(picture);
+                    images.advance(&frame, 1);
+                    images.record(&frame, 1);
+                }
+                "album" => {
+                    frame["messages"][0] = picture;
+                    images.record(&frame, 3);
+                }
+                "disabled" => r.policy["image_capture"] = json!(false),
+                "self" => r.self_name = "青鸟".into(),
+                "quoted_question" => turn.newest["quoted_target"] = json!("别人的消息"),
+                "author" => frame["verified_authors"] = json!({"1":"白鹭"}),
+                _ => unreachable!(),
+            }
+            let ctx = context(&r, &frame, &turn, &images).unwrap();
+            assert_eq!(ctx, json!({"blocked":true}), "{key}");
+        }
+    }
     #[test]
     fn paired_image_needs_both_request_and_concordant_author() {
         let mut r = Rule {

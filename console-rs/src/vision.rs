@@ -29,7 +29,7 @@ pub(crate) fn defaults(id: &str, config: &Value) -> Value {
 // the model input changes. The original file, checksum and OCR stay intact.
 static RESIZE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
-fn resized(bytes: Vec<u8>, edge: u32) -> R<Option<(&'static str, Vec<u8>)>> {
+fn resized(bytes: Vec<u8>, edge: u32, small_preview: bool) -> R<Option<(&'static str, Vec<u8>)>> {
     use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
     use std::io::Cursor;
     let mut reader = ImageReader::new(Cursor::new(bytes))
@@ -49,18 +49,26 @@ fn resized(bytes: Vec<u8>, edge: u32) -> R<Option<(&'static str, Vec<u8>)>> {
     {
         return Err("图片尺寸不适合视觉模型".into());
     }
-    if w.max(h) <= edge {
+    let icon = small_preview && w.max(h) <= 96 && w.min(h) >= 32;
+    if !icon && w.max(h) <= edge {
         return Ok(None);
     }
     let orientation = decoder
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
     let decoded = DynamicImage::from_decoder(decoder).map_err(|_| "无法读取图像像素")?;
-    let mut small = decoded.thumbnail(edge, edge);
+    // Very small inputs can collapse into a handful of visual tokens.
+    // Preserve pixel boundaries and colors. Never change the archived file.
+    let mut small = if icon {
+        let scale = (edge.min(384) / w.max(h)).clamp(1, 8);
+        decoded.resize_exact(w * scale, h * scale, image::imageops::FilterType::Nearest)
+    } else {
+        decoded.thumbnail(edge, edge)
+    };
     drop(decoded);
     small.apply_orientation(orientation);
     let mut out = Vec::new();
-    let mime = if small.color().has_alpha() {
+    let mime = if icon || small.color().has_alpha() {
         small
             .write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
             .map_err(|_| "图片转换失败")?;
@@ -91,11 +99,12 @@ pub(crate) async fn model_input(
     if bytes.len() > 8_000_000 {
         return Err("视觉图片超过限制".into());
     }
+    let small_preview = settings["local_slot"] == true && settings["_small_preview"] == true;
     let permit = RESIZE.acquire().await.map_err(|_| "图片转换已暂停")?;
     let bytes = bytes.to_vec();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        resized(bytes, edge.clamp(384, 2048) as u32)
+        resized(bytes, edge.clamp(384, 2048) as u32, small_preview)
     })
     .await
     .map_err(|_| "图片转换未能完成")?
@@ -360,6 +369,31 @@ pub(crate) async fn test(s: &App, title: &str) -> R<Value> {
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn tiny_preview_preserves_pixels_and_does_not_touch_the_archived_original() {
+        let mut img = image::RgbImage::new(59, 33);
+        img.put_pixel(29, 18, image::Rgb([0, 150, 244]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let original = bytes.into_inner();
+        let set = json!({"local_slot":true,"_small_preview":true,"image_max_edge":640});
+        let (mime, data) = model_input(&set, "image/png", &original)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mime, "image/png");
+        let result = image::load_from_memory(&data).unwrap().to_rgb8();
+        assert_eq!(result.dimensions(), (354, 198));
+        assert_eq!(result.get_pixel(29 * 6, 18 * 6), img.get_pixel(29, 18));
+        assert_eq!(image::load_from_memory(&original).unwrap().to_rgb8(), img);
+        assert!(
+            model_input(&json!({"image_max_edge":640}), "image/png", &original)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn model_only_shrinks_oversized_images_without_mutating_the_source() {
         let original = sample().unwrap();
         let set = json!({"image_max_edge":640});
@@ -367,12 +401,12 @@ mod tests {
             .await
             .unwrap()
             .is_none());
-        let (mime, changed) = resized(original.clone(), 192).unwrap().unwrap();
+        let (mime, changed) = resized(original.clone(), 192, false).unwrap().unwrap();
         assert_eq!(mime, "image/jpeg");
         let img = image::load_from_memory(&changed).unwrap();
         assert_eq!((img.width(), img.height()), (192, 128));
         assert_eq!(original, sample().unwrap());
-        assert!(resized(vec![0; 64], 192).is_err());
+        assert!(resized(vec![0; 64], 192, false).is_err());
         let p = defaults("group", &json!({}));
         assert_eq!(p["image_max_edge"], 640);
         assert_eq!(p["image_capture_retries"], 3);

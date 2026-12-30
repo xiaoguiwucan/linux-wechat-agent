@@ -250,6 +250,8 @@ fn awaiting_attachment(rule: &Rule, turn: &Turn, recent: &Value) -> bool {
         && !text(previous, "sender").is_empty()
         && previous["sender"] == question["sender"]
         && text(previous, "paired_image").is_empty()
+        && text(previous, "visual_row_uid").is_empty()
+        && text(previous, "visual_anchor").is_empty()
         && previous["visual_thread"] != true
         && window > 0
         && (0..=window).contains(&(chrono::Utc::now().timestamp() - at.timestamp()))

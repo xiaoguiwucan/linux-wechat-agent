@@ -201,9 +201,11 @@ export function SessionPath({
         ? '优先回应'
         : d.help_request
           ? '公开求助'
-          : d.source === 'semantic'
-            ? '语义判断'
-            : '回复类型',
+          : d.source === 'image'
+            ? '图文提问'
+            : d.source === 'semantic'
+              ? '语义判断'
+              : '回复类型',
     },
     {
       label: direct ? '免冷却' : cd || '间隔未记录',

@@ -9,6 +9,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+mod inbox;
 mod jobs;
 mod reliable;
 mod reviewed;
@@ -283,10 +284,24 @@ async fn deliver_checked(
     s.store
         .reserve_lane(id.into(), name.into(), body, mode, text(&input, "lane"))
         .await?;
-    let result = s
-        .desktop
-        .send_bound(name, body, text(&input, "revision"), quote.as_ref())
-        .await;
+    let mut result = inbox::submit(
+        &s,
+        name,
+        body,
+        text(&input, "revision"),
+        quote.as_ref(),
+        mode,
+    )
+    .await;
+    let token = result
+        .as_mut()
+        .ok()
+        .and_then(Value::as_object_mut)
+        .and_then(|o| o.remove("_receipt_probe"))
+        .and_then(|v| v.as_u64());
+    let probe = token
+        .filter(|_| mode == "auto")
+        .map(|t| inbox::Probe::new(t, id, body, quote.as_ref(), &input));
     let status = match &result {
         Ok(v) if v["confirmed"] == true => "confirmed",
         Ok(_) => "uncertain",
@@ -318,6 +333,9 @@ async fn deliver_checked(
         return Ok(
             json!({"ok":false,"uncertain":true,"error":"投递记录写入失败，请到微信核对，勿重发"}),
         );
+    }
+    if let Some(probe) = probe.filter(|_| status == "uncertain") {
+        s.monitor.lock().await.probes.insert(name.to_owned(), probe);
     }
     result
 }
@@ -435,6 +453,7 @@ fn matches_received(record: &Value, msg: &Value, id: i64) -> bool {
 }
 #[derive(Default)]
 pub struct Monitor {
+    probes: std::collections::BTreeMap<String, inbox::Probe>,
     last: Option<Vec<String>>,
     recheck: Option<(String, i64, String)>,
     scheduler: crate::multichat::Scheduler,
@@ -466,6 +485,7 @@ impl Monitor {
         self.epochs.insert(chat.to_string(), self.epoch);
         self.jobs.invalidate(chat);
         self.scheduler.forget(chat);
+        self.probes.remove(chat);
         if self.last_chat == chat {
             self.last = None;
             self.preview_retries = 0;
@@ -497,6 +517,7 @@ impl Monitor {
         self.recovery = Default::default();
         self.last = None;
         self.jobs.clear();
+        self.probes.clear();
         self.recheck = None;
         self.scheduler = Default::default();
         self.last_decision = Value::Null;
@@ -651,6 +672,7 @@ pub(crate) async fn dispatch(s: &Arc<App>) -> R<Option<tokio::sync::oneshot::Rec
     let scheduled = revisit.is_none();
     let (rule, frame, mut turns) = if scheduled {
         let _write = s.write.lock().await;
+        inbox::reconcile(s).await;
         let (mut scheduler, full) = {
             let m = s.monitor.lock().await;
             if m.epoch != epoch {
@@ -666,6 +688,13 @@ pub(crate) async fn dispatch(s: &Arc<App>) -> R<Option<tokio::sync::oneshot::Rec
                 crate::photos::observe(s, frame);
             })
             .await;
+        if result.is_ok() {
+            for r in &rules {
+                if let Some((source, indices)) = scheduler.take_photos(r) {
+                    inbox::archive(s, r, source, indices, epoch);
+                }
+            }
+        }
         let mut m = s.monitor.lock().await;
         if m.recovery.disconnected(sample.as_ref()) {
             // A pre-disconnect plan must not submit a stale @ after login.
@@ -803,6 +832,10 @@ async fn process(s: &Arc<App>, batch: jobs::Batch) -> R<()> {
     } = batch;
     if !s.monitor.lock().await.unchanged(&rule.chat, epoch) {
         return Err("接话规则已变更，取消排队任务".into());
+    }
+    inbox::bind_images(s, &rule, &frame, &mut turns, epoch).await;
+    if !s.monitor.lock().await.unchanged(&rule.chat, epoch) {
+        return Err("核对图片期间接话规则有变化，已停止".into());
     }
     // The following turn checks a sequence of text-only receipts. Even an
     // explicitly requested sticker would invalidate that chain.
@@ -1139,10 +1172,18 @@ async fn reply_one(
         // the image between the original question and our confirmed echo.
         if result["skill_id"] == "image-understanding"
             && result["skill_status"] == "success"
-            && newest["image_context"]["position"] == "after"
+            && matches!(
+                text(&newest["image_context"], "position"),
+                "before" | "after"
+            )
+            && newest["image_context"]["blocked"] != true
             && newest["image_context"]["sender"] == sender
+            && newest["image_context"]["uid"].is_string()
         {
-            decision["paired_image"] = newest["image_context"]["uid"].clone();
+            decision["visual_row_uid"] = newest["image_context"]["uid"].clone();
+            if newest["image_context"]["position"] == "after" {
+                decision["paired_image"] = newest["image_context"]["uid"].clone();
+            }
         }
         if replacement.is_some() {
             decision["late_image"] = json!(true);
@@ -1262,11 +1303,12 @@ async fn reply_one(
             jobs::phase(s, &chat, epoch, "sending").await?;
             let input=json!({"request_id":request_id,"chat":chat,"revision":revision(frame),"observed_tail":observed_tail,"quote":quote,
                 "observed_rows":visible_history(frame),"observed_window":frame["window_id"],"epoch":epoch,
+                "trace_id":newest["trace_id"],"reply_sender":sender,
                 "rule":rule,"confirmed":true,"text":answer,"checked_config":checked_config,"lane":lane,
                 "skill_id":out["skill_id"],"skill_signature":out["skill_signature"]});
             // An independently witnessed text append may still permit the
             // original image answer, but only with a verified native quote.
-            let paired=lane=="passive" && result["image_request"]==true && result["skill_status"]=="success";
+            let paired=matches!(lane,"passive"|"active") && result["image_request"]==true && result["skill_status"]=="success";
             let direct=(lane=="direct"||paired).then_some((rule, frame, turn));
             let start=Instant::now();
             let delivered=reliable::submit(s, input, direct).await?;

@@ -1,6 +1,7 @@
 //! Read each chat through its own verified top-level window. Only bring a
 //! window forward under the exclusive desktop lease, never for a normal poll.
 use super::{Desktop, Endpoint, Frame, Quote, Window};
+mod evidence;
 use crate::{
     store::Rule,
     trace,

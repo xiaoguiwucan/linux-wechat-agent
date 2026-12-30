@@ -148,7 +148,7 @@ const preciseFields = {
     'vision',
     '先 @ 本人并明确要求看图时，等同一人发图。',
   ],
-  image_late_seconds: ['迟到图片配对时限', 5, 120, '秒', 'vision', '仅给尚未提交的看图问题重新配对。'],
+  image_late_seconds: ['迟到图片配对时限', 5, 120, '秒', 'vision', '先文后图时等待补图。先图后文时，明确看图的问题也可在此时限内匹配同一人紧邻的单张图片。'],
   direct_retry_limit: ['@ 本人重试上限', 0, 3, '次', 'habits', '0 表示关闭重试。'],
   direct_retry_seconds: ['重试有效期', 5, 180, '秒', 'habits', '所有重试共用这段时间。'],
   room_recovery_seconds: ['群窗口重试间隔', 5, 120, '秒', 'queue', '窗口缺失或异常后，间隔多久再试。'],

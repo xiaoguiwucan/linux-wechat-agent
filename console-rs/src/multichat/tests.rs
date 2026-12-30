@@ -306,6 +306,219 @@ fn child_view(r: &Rule, words: &[&str]) -> Value {
     view
 }
 
+// Exercise the write-lease sampling path in the same order as capture().
+// Both rooms deliberately show identical text, so a cross-window lookup
+// by body or nickname would incorrectly produce a second task.
+fn during_send(rules: &[Rule; 2], a: &[&str], b: &[&str]) -> Value {
+    let mut view = child_view(&rules[0], a);
+    let mut other = child_view(&rules[1], b)["detached"][0].clone();
+    other["window_id"] = json!(53);
+    view["detached"].as_array_mut().unwrap().push(other);
+    view
+}
+
+#[test]
+fn send_samples_supply_the_missing_author_in_one_window_exactly_once() {
+    let rules = [rule("投递采样甲群"), rule("投递采样乙群")];
+    let mut w = Scheduler::default();
+    let base = ["起点"];
+    let text = ["起点", Q];
+    let pair = ["起点", Q, "[图片]"];
+    w.observe(&during_send(&rules, &base, &base), &rules);
+    let middle = during_send(&rules, &text, &base)["detached"][0].clone();
+    let end = during_send(&rules, &pair, &pair);
+    assert_eq!(end["detached"][0]["messages"][1]["sender"], "");
+    w.accept_samples(vec![middle.clone(), middle.clone(), middle.clone()]);
+    assert!(w.queue().is_empty());
+    assert_eq!(w.windows[&rules[0].chat].transcript, base);
+    w.merge_witnesses(&end, &rules);
+    w.observe(&end, &rules);
+    assert_eq!(w.queue().len(), 1);
+    assert!(w.chats[&rules[1].chat].pending.is_none());
+    // The photo gets one capture poll before text can be dispatched.
+    assert!(w.choose(&rules, &BTreeMap::new()).is_none());
+    w.observe(&end, &rules);
+    w.clock = Some(Instant::now() + Duration::from_secs(13));
+    assert_eq!(w.choose(&rules, &BTreeMap::new()), Some(0));
+    let turns = resolve(&mut w, &rules[0], &end["detached"][0]);
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].newest["sender"], "测试甲");
+    assert_eq!(turns[0].newest["parts"], json!([Q]));
+    assert_eq!(turns[0].newest["image_context"]["index"], 2);
+    assert_eq!(turns[0].newest["image_context"]["position"], "after");
+    assert_eq!(turns[0].anchor, 1);
+    // Re-delivery of the same samples, plus a redraw of the confirmed
+    // screen, must not enqueue the already consumed question.
+    for _ in 0..2 {
+        w.accept_samples(vec![middle.clone(), end["detached"][0].clone()]);
+        w.merge_witnesses(&end, &rules);
+        w.observe(&end, &rules);
+        assert!(w.queue().is_empty());
+        assert!(w.choose(&rules, &BTreeMap::new()).is_none());
+    }
+}
+
+#[test]
+fn send_samples_reject_stale_foreign_or_unconfirmed_text_before_a_photo() {
+    let rules = [rule("边界采样甲群"), rule("边界采样乙群")];
+    let base = ["起点"];
+    let text = ["起点", Q];
+    let pair = ["起点", Q, "[图片]"];
+    for case in [
+        "另一群",
+        "过期",
+        "换窗口",
+        "换登录",
+        "成员变化",
+        "无作者",
+        "输入草稿",
+        "正文变化",
+        "本人回显",
+        "引用对象变化",
+        "引用正文变化",
+        "仅见预览",
+        "重复正文",
+    ] {
+        let mut w = Scheduler::default();
+        w.observe(&during_send(&rules, &base, &base), &rules);
+        let observed = during_send(&rules, &text, &text);
+        let mut middle = observed["detached"][0].clone();
+        let mut end = during_send(&rules, &pair, &base);
+        match case {
+            "另一群" => middle = observed["detached"][1].clone(),
+            "换窗口" => middle["window_id"] = json!(71),
+            "换登录" => end["window_id"] = json!(72),
+            "成员变化" => middle["members"] = json!(9),
+            "无作者" => middle["messages"][1]["sender"] = json!(""),
+            "输入草稿" => middle["draft"] = json!(true),
+            "正文变化" => end["detached"][0]["messages"][1]["text"] = json!("其他文字"),
+            "本人回显" => end["detached"][0]["messages"][1]["own"] = json!(true),
+            "引用对象变化" => {
+                end["detached"][0]["messages"][1]["quoted_target"] = json!("群友")
+            }
+            "引用正文变化" => {
+                end["detached"][0]["messages"][1]["quote_text"] = json!("别的消息")
+            }
+            "仅见预览" => end = during_send(&rules, &base, &base),
+            "重复正文" => end = during_send(&rules, &["起点", Q, Q, "[图片]"], &base),
+            "过期" => {}
+            _ => unreachable!(),
+        }
+        w.accept_samples(vec![middle]);
+        if case == "过期" {
+            w.clock = Some(Instant::now() + Duration::from_secs(16));
+        }
+        w.merge_witnesses(&end, &rules);
+        w.observe(&end, &rules);
+        assert!(w.queue().is_empty(), "{case}");
+        assert!(w.choose(&rules, &BTreeMap::new()).is_none(), "{case}");
+    }
+}
+
+#[test]
+fn send_samples_preserve_order_across_text_burst_and_do_not_claim_another_users_photo() {
+    let r = rule("采样图文分流");
+    let rules = std::slice::from_ref(&r);
+    let mut w = Scheduler::default();
+    w.observe(&child_view(&r, &["起点"]), rules);
+    let first = child_view(&r, &["起点", Q])["detached"][0].clone();
+    let second = child_view(&r, &["起点", Q, "看右上角"])["detached"][0].clone();
+    let mut end = child_view(&r, &["起点", Q, "看右上角", "[图片]"]);
+    end["detached"][0]["messages"][3]["sender"] = json!("另一位");
+    end["detached"][0]["sessions"][0]["preview"] = json!("另一位: [图片]");
+    w.accept_samples(vec![first, second.clone(), second]);
+    w.merge_witnesses(&end, rules);
+    w.observe(&end, rules);
+    let turns = resolve(&mut w, &r, &end["detached"][0]);
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].newest["sender"], "测试甲");
+    assert_eq!(turns[0].newest["parts"], json!([Q, "看右上角"]));
+    assert_eq!(turns[0].newest["image_context"], json!({"blocked":true}));
+    assert!(w.queue().is_empty());
+}
+
+#[test]
+fn send_samples_cannot_override_a_later_native_author_attestation() {
+    let r = rule("投递采样作者冲突");
+    let rules = std::slice::from_ref(&r);
+    let mut w = Scheduler::default();
+    w.observe(&child_view(&r, &["起点"]), rules);
+    let middle = child_view(&r, &["起点", Q])["detached"][0].clone();
+    assert_eq!(middle["messages"][1]["sender"], "测试甲");
+    let mut end = child_view(&r, &["起点", Q, "[图片]"]);
+    end["detached"][0]["verified_authors"] = json!({"1":"测试乙"});
+    w.accept_samples(vec![middle]);
+    w.merge_witnesses(&end, rules);
+    w.observe(&end, rules);
+    // It is also safe to decline an ambiguous question. An intermediate
+    // sidebar preview must never supersede the native author evidence.
+    if !w.queue().is_empty() {
+        let turns = resolve(&mut w, &r, &end["detached"][0]);
+        assert_eq!(turns[0].newest["sender"], "测试乙");
+        assert_eq!(turns[0].newest["image_context"]["blocked"], true);
+    }
+}
+
+#[test]
+fn send_samples_do_not_assign_an_unnamed_picture_to_the_following_question() {
+    let r = rule("投递采样先图后文");
+    let rules = std::slice::from_ref(&r);
+    for use_middle in [true, false] {
+        let mut w = Scheduler::default();
+        w.observe(&child_view(&r, &["起点"]), rules);
+        if use_middle {
+            let mut middle = child_view(&r, &["起点", "[图片]"])["detached"][0].clone();
+            middle["messages"][1]["image_candidate"] = json!(true);
+            w.accept_samples(vec![middle.clone(), middle]);
+        }
+        let mut live = child_view(&r, &["起点", "[图片]", "看这是啥"]);
+        live["detached"][0]["messages"][1]["image_candidate"] = json!(true);
+        w.merge_witnesses(&live, rules);
+        w.observe(&live, rules);
+        assert!(w.take_photos(&r).is_none(), "单图留给接话任务，不重复补采");
+        let turns = resolve(&mut w, &r, &live["detached"][0]);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].newest["sender"], "测试甲");
+        assert_eq!(turns[0].newest["parts"], json!(["看这是啥"]));
+        let ctx = &turns[0].newest["image_context"];
+        assert_eq!(ctx["position"], "before");
+        assert_eq!(ctx["recover_index"], 1);
+        assert_eq!(ctx["blocked"], true);
+        assert!(ctx["uid"].is_null());
+        w.observe(&live, rules);
+        assert!(w.queue().is_empty());
+        assert!(w.take_photos(&r).is_none());
+    }
+}
+
+#[test]
+fn send_samples_multi_photo_delta_is_scoped_and_consumed_once() {
+    let rules = [rule("采样多图甲"), rule("采样多图乙")];
+    let mut w = Scheduler::default();
+    let base = ["[图片]", "起点"];
+    w.observe(&during_send(&rules, &base, &base), &rules);
+    let mut live = during_send(
+        &rules,
+        &["[图片]", "起点", "[图片]", "[图片]", "看这是啥"],
+        &base,
+    );
+    for i in [0, 2, 3] {
+        live["detached"][0]["messages"][i]["image_candidate"] = json!(true);
+    }
+    w.merge_witnesses(&live, &rules);
+    w.observe(&live, &rules);
+    let (proof, indices) = w.take_photos(&rules[0]).unwrap();
+    assert_eq!(indices, [2, 3]);
+    assert_eq!(proof["window_id"], 52);
+    assert_eq!(proof["active"], rules[0].chat);
+    assert!(w.take_photos(&rules[1]).is_none());
+    let turns = resolve(&mut w, &rules[0], &live["detached"][0]);
+    assert_eq!(turns[0].newest["image_context"], json!({"blocked":true}));
+    w.observe(&live, &rules);
+    assert!(w.take_photos(&rules[0]).is_none());
+    assert!(w.queue().is_empty());
+}
+
 #[test]
 fn transient_tree_loss_recovers_only_a_new_proven_mention_once_with_or_without_a_photo() {
     for (case, delay, picture) in [
@@ -544,4 +757,228 @@ fn idle_detached_room_allows_recovery_but_pending_or_changed_rooms_still_stop_it
     scheduler.observe(&main, &rules);
     assert_eq!(scheduler.queue().len(), 1);
     assert!(scheduler.needs_poll(&a, &rules));
+}
+
+// Relative timings from the field report. All text and identities are fixtures.
+// Normal polling sees both the outgoing echo and a photo-only frame. Qt may
+// then remove the photo author's name when the question becomes the tail.
+fn delayed_photo_turn(
+    author: &str,
+    hide_author: bool,
+    body: &str,
+    gap_ms: u64,
+    limit: u64,
+) -> (Rule, Turn) {
+    let mut r = rule("先图后问间隔演练");
+    r.policy["image_analyze"] = json!(true);
+    r.policy["image_casual"] = json!(true);
+    r.policy["image_late_seconds"] = json!(limit);
+    assert_eq!(r.policy["image_merge_ms"], 3500);
+    let rules = std::slice::from_ref(&r);
+    let mut w = Scheduler::default();
+    let start = Instant::now();
+    let before = ["@演示助手 在吗", "刚忙完"];
+    let mut echo = child_view(&r, &before);
+    echo["detached"][0]["messages"][1]["sender"] = json!("我");
+    echo["detached"][0]["messages"][1]["own"] = json!(true);
+    echo["detached"][0]["sessions"][0]["preview"] = json!("我: 刚忙完");
+    w.clock = Some(start);
+    w.observe(&echo, rules);
+    w.confirmed_echo(&r.chat);
+
+    let mut picture = child_view(&r, &[before[0], before[1], "[图片]"]);
+    let pane = &mut picture["detached"][0];
+    pane["messages"][1]["own"] = json!(true);
+    pane["messages"][2]["sender"] = json!(author);
+    pane["messages"][2]["image_candidate"] = json!(true);
+    pane["sessions"][0]["preview"] = json!(format!("{author}: [图片]"));
+    let at = start + Duration::from_millis(2836);
+    w.clock = Some(at);
+    w.observe(&picture, rules);
+    // Redraw just before the question. This must not renew the attachment.
+    w.clock = Some(at + Duration::from_millis(gap_ms - 100));
+    w.observe(&picture, rules);
+    assert!(w.queue().is_empty());
+
+    let mut live = child_view(&r, &[before[0], before[1], "[图片]", body]);
+    live["detached"][0]["messages"][1]["own"] = json!(true);
+    live["detached"][0]["messages"][2]["image_candidate"] = json!(true);
+    if !hide_author {
+        live["detached"][0]["messages"][2]["sender"] = json!(author);
+    }
+    w.clock = Some(at + Duration::from_millis(gap_ms));
+    w.observe(&live, rules);
+    let mut turns = resolve(&mut w, &r, &live["detached"][0]);
+    assert_eq!(turns.len(), 1);
+    let turn = turns.pop().unwrap();
+    assert_eq!(turn.anchor, 3);
+    assert_eq!(turn.newest["sender"], "测试甲");
+    assert_eq!(turn.newest["parts"], json!([body]));
+    w.observe(&live, rules);
+    assert!(w.queue().is_empty());
+    (r, turn)
+}
+
+#[test]
+fn delayed_photo_question_reuses_only_the_verified_adjacent_photo_after_6126_ms() {
+    let ask = "看看这个是什么";
+    let (rule, named) = delayed_photo_turn("测试甲", false, ask, 6126, 30);
+    assert!(photo_question(&rule, &named.newest));
+    let ctx = &named.newest["image_context"];
+    assert_eq!(ctx["index"], 2);
+    assert_eq!(ctx["position"], "before");
+    assert_eq!(ctx["sender"], "测试甲");
+    assert_eq!(named.transcript[3]["image_context"], *ctx);
+
+    let (_, hidden) = delayed_photo_turn("测试甲", true, ask, 6126, 30);
+    let blocked = &hidden.newest["image_context"];
+    assert_eq!(blocked["blocked"], true);
+    assert_eq!(blocked["recover_index"], 2);
+    assert_eq!(blocked["position"], "before");
+    assert!(blocked["uid"].is_null());
+    assert!(!photo_question(&rule, &hidden.newest));
+}
+
+#[test]
+fn delayed_photo_question_rejects_expired_foreign_and_unrelated_images() {
+    let ask = "看看这个是什么";
+    for (who, body, gap, limit) in [
+        ("测试甲", ask, 30_001, 30),
+        ("测试甲", ask, 6126, 5),
+        ("测试乙", ask, 6126, 30),
+        ("测试甲", "今天晚饭吃什么", 6126, 30),
+    ] {
+        let (rule, turn) = delayed_photo_turn(who, false, body, gap, limit);
+        let ctx = &turn.newest["image_context"];
+        assert!(ctx["uid"].is_null(), "{who} {body} {gap} {ctx}");
+        assert!(ctx["recover_index"].is_null(), "{who} {body} {gap} {ctx}");
+        assert!(!photo_question(&rule, &turn.newest));
+    }
+}
+
+fn quoted_image_after_text(r: &Rule, body: &str) -> (Scheduler, Value) {
+    let mut w = Scheduler::default();
+    let start = Instant::now();
+    let rules = std::slice::from_ref(r);
+    w.clock = Some(start);
+    w.observe(&child_view(r, &["起点"]), rules);
+    w.clock = Some(start + Duration::from_millis(100));
+    w.observe(&child_view(r, &["起点", body]), rules);
+    assert_eq!(w.queue().len(), 1);
+    assert_eq!(
+        w.chats[&r.chat].pending.as_ref().unwrap().hint.sender,
+        "测试甲"
+    );
+    w.clock = Some(start + Duration::from_millis(1900));
+    let mut frame = child_view(r, &["起点", body, "[图片]"]);
+    let live = &mut frame["detached"][0];
+    live["sessions"][0]["preview"] = json!("测试乙: [图片] ");
+    live["messages"][1]["own"] = Value::Null;
+    live["verified_authors"] = json!({});
+    let photo = &mut live["messages"][2];
+    photo["own"] = Value::Null;
+    photo["sender"] = json!("测试乙");
+    photo["quoted_target"] = json!("测试丙");
+    photo["quote_text"] = json!(Q);
+    photo["image_candidate"] = json!(true);
+    photo["quoted_image_sha"] = json!("5e".repeat(32));
+    (w, frame)
+}
+
+#[test]
+fn quoted_image_keeps_previous_text_without_borrowing_the_image_or_quoted_mention() {
+    let mut r = rule("图片引用边界");
+    r.policy["image_analyze"] = json!(true);
+    let rules = std::slice::from_ref(&r);
+    let body = "今天场地布置好了";
+    let (mut w, frame) = quoted_image_after_text(&r, body);
+    w.observe(&frame, rules);
+    w.observe(&frame, rules);
+    let pending = w.chats[&r.chat].pending.as_ref().unwrap();
+    assert!(pending.image_tail && pending.images.is_empty());
+    assert!(!pending.batch.priority(), "引用旧文中的 @ 不得进入本轮");
+    assert_eq!(w.choose(rules, &BTreeMap::new()), Some(0));
+    let turns = resolve(&mut w, &r, &frame["detached"][0]);
+    assert_eq!(turns.len(), 1);
+    let t = &turns[0];
+    assert_eq!(t.anchor, 1);
+    assert_eq!(t.newest["sender"], "测试甲");
+    assert_eq!(t.newest["text"], body);
+    assert_eq!(t.newest["parts"], json!([body]));
+    assert_eq!(t.newest["interleaved_batch"], true);
+    assert!(t.newest["image_context"].is_null());
+    assert!(!photo_question(&r, &t.newest));
+    assert_eq!(t.transcript.len(), 2);
+    assert!(!json!(t.transcript).to_string().contains("测试乙"));
+    assert!(!json!(t.transcript).to_string().contains("演示助手"));
+    w.observe(&frame, rules);
+    assert!(w.queue().is_empty());
+    assert!(w.take_photos(&r).is_none());
+}
+
+#[test]
+fn quoted_image_requires_live_text_and_never_becomes_a_standalone_request() {
+    let r = rule("图片引用无旧文");
+    let rules = std::slice::from_ref(&r);
+    let (_, frame) = quoted_image_after_text(&r, "今天开会吗");
+    let mut w = Scheduler::default();
+    w.observe(&child_view(&r, &["起点"]), rules);
+    w.observe(&frame, rules);
+    w.observe(&frame, rules);
+    assert!(w.queue().is_empty());
+    assert!(w.choose(rules, &BTreeMap::new()).is_none());
+    assert!(w.take_photos(&r).is_none());
+}
+
+#[test]
+fn quoted_image_does_not_relax_ordinary_image_or_quote_verification() {
+    let r = rule("图片引用校验");
+    let rules = std::slice::from_ref(&r);
+    for (path, bad) in [
+        ("/messages/1/sender", json!("测试乙")),
+        ("/messages/1/text", json!("被替换的正文")),
+        ("/messages/1/own", json!(true)),
+        ("/messages/2/quoted_target", Value::Null),
+        ("/messages/2/quote_text", json!("")),
+        ("/messages/2/quoted_image_sha", Value::Null),
+        ("/messages/2/quoted_image_sha", json!("z".repeat(64))),
+        ("/messages/2/image_candidate", json!(false)),
+        ("/messages/2/sender", json!("第三位")),
+        ("/messages/2/own", json!(true)),
+        ("/messages/2/kind", json!("text")),
+        ("/verified_authors", json!({"1":"测试乙"})),
+        ("/verified_authors", json!({"2":"测试甲"})),
+        ("/members", json!(12)),
+    ] {
+        let (mut w, mut frame) = quoted_image_after_text(&r, "前一条");
+        frame["detached"][0]
+            .pointer_mut(path)
+            .unwrap()
+            .clone_from(&bad);
+        w.observe(&frame, rules);
+        assert!(
+            w.confirm(&frame["detached"][0], &r.chat).is_none(),
+            "{path}"
+        );
+    }
+    for (path, changed) in [
+        ("/messages/2/quote_text", json!("另一段旧文")),
+        ("/messages/2/quoted_target", json!("别的作者")),
+        ("/messages/2/quoted_image_sha", json!("ac".repeat(32))),
+        ("/messages/2/sender", json!("另一位")),
+        ("/messages/1/text", json!("变更后的文字")),
+        ("/messages/0/text", json!("前一条")),
+    ] {
+        let (mut w, mut frame) = quoted_image_after_text(&r, "前一条");
+        w.observe(&frame, rules);
+        assert!(w.chats[&r.chat].pending.as_ref().unwrap().image_tail);
+        frame["detached"][0]
+            .pointer_mut(path)
+            .unwrap()
+            .clone_from(&changed);
+        assert!(
+            w.confirm(&frame["detached"][0], &r.chat).is_none(),
+            "{path}"
+        );
+    }
 }

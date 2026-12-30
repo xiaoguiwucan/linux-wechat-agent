@@ -31,6 +31,65 @@ fn paired_picture_just_after_an_answer_is_a_passive_request_even_at_zero_points(
     assert_eq!(d["semantic_candidate"], false);
 }
 
+#[test]
+fn isolated_inspection_request_requires_a_real_single_pair_and_stays_active() {
+    let mut c = config();
+    c["threshold"] = json!(100);
+    let mut row = photo();
+    row["recent"] = json!([]);
+    row["atmosphere_speakers"] = json!(1);
+    row["parallel_count"] = json!(0);
+    row["image_context"]["single"] = json!(true);
+    row["image_context"]["verified"] = json!(true);
+    row["image_context"]["index"] = json!(1);
+    for (position, body) in [
+        ("before", "看这是啥"),
+        ("before", "帮我看看这张图"),
+        ("after", "看看这是什么？"),
+    ] {
+        row["text"] = json!(body);
+        row["image_context"]["position"] = json!(position);
+        let d = local(&c, &row);
+        assert_eq!(d["source"], "image", "{d}");
+        assert_eq!(d["decision"], "reply");
+        assert_eq!(d["lane"], "active");
+        assert_eq!(d["self_mention"], false);
+        assert_eq!(d["semantic_candidate"], false);
+        assert_eq!(d["followup"], false);
+    }
+    for (k, v) in [
+        ("sender", json!("其他人")),
+        ("uid", json!("bad")),
+        ("verified", json!(false)),
+        ("blocked", json!(true)),
+        ("single", json!(false)),
+        ("position", json!("old")),
+        ("index", Value::Null),
+    ] {
+        let mut changed = row.clone();
+        changed["image_context"][k] = v;
+        assert_ne!(local(&c, &changed)["source"], "image", "{k}");
+    }
+    for (k, v) in [
+        ("quoted_target", json!("其他人")),
+        ("multiple_turns", json!(true)),
+        ("atmosphere_speakers", json!(2)),
+        ("parallel_count", json!(1)),
+        ("interleaved", json!(true)),
+        ("text", json!("大家看看这是啥")),
+        ("text", json!("他说看看这是啥")),
+        ("text", json!("@其他人 看看这是啥")),
+        ("text", json!("看看这个周末做什么")),
+    ] {
+        let mut changed = row.clone();
+        changed[k] = v;
+        assert_ne!(local(&c, &changed)["source"], "image", "{k}");
+    }
+    row["text"] = json!("@山谷 看这是啥");
+    row["image_context"]["blocked"] = json!(true);
+    assert_eq!(local(&c, &row)["lane"], "direct");
+}
+
 fn next(body: &str) -> Value {
     let mut input = photo();
     input["image_request"] = json!(false);

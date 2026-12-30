@@ -3,8 +3,8 @@
 //! Dynamically load the installed desktop library so the server image has no
 //! extra system dependency. Only fixed introspection symbols are resolved.
 pub(super) mod catalog;
-use super::{member_name, single_name, Candidate, Kind, Query};
-use serde_json::Value;
+use super::{member_name, single_name, Candidate, Frame, Kind, Query};
+use serde_json::{json, Value};
 use std::{
     ffi::{c_char, c_int, c_uint, c_void, CStr},
     ptr::null_mut,
@@ -30,6 +30,9 @@ struct Rect {
 }
 
 impl Rect {
+    fn bounds(self) -> [i32; 4] {
+        [self.x, self.y, self.w, self.h]
+    }
     fn valid(self) -> bool {
         self.w > 0 && self.h > 0 && self.w < 65536 && self.h < 65536
     }
@@ -47,6 +50,13 @@ impl Rect {
             i64::from(self.y) + i64::from(self.h) / 2,
         ]
     }
+}
+
+#[derive(PartialEq, Eq)]
+struct QuoteMenu {
+    popup: Rect,
+    item: Rect,
+    copy: Rect,
 }
 
 // GEnumValue starts with the signed integer value, then name and nick.
@@ -236,9 +246,9 @@ impl Reader {
         app.ok_or("application")
     }
 
-    // Pelorus 1.0.6 omits bounds for deep Qt nodes. Only inspect the
-    // header or a named member list inside this exact application frame.
-    fn quote_point(&self, pid: u32, rect: Rect) -> R<[i64; 2]> {
+    // A detached chat and its popup are sibling AT-SPI surfaces. The item
+    // has to belong to the popup, which can extend beyond the chat frame.
+    fn quote_point(&self, pid: u32, rect: Rect) -> R<QuoteMenu> {
         let mut frame = None;
         let mut menu = None;
         for n in self.children(self.application(pid)?)? {
@@ -256,29 +266,37 @@ impl Reader {
         let m = menu.ok_or("popup")?;
         let r = self.rect(m)?;
         let mut quote = None;
-        let mut copy = false;
+        let mut copy = None;
         for i in self.children(m)? {
             if !self.showing(i, true)? || self.label(i, true)? != "menu item" {
                 continue;
             }
             match self.label(i, false)?.as_str() {
-                "复制" | "Copy" => copy = true,
+                "复制" | "Copy" if copy.replace(i).is_some() => return Err("ambiguous"),
                 "引用" | "Quote" if quote.replace(i).is_some() => return Err("ambiguous"),
                 _ => {}
             }
         }
         let node = quote.ok_or("not_found")?;
+        let copy_node = copy.ok_or("not_found")?;
+        let copy = self.rect(copy_node)?;
         let item = self.rect(node)?;
-        if !copy
+        if !copy.inside(r)
             || !item.inside(r)
-            || !item.inside(rect)
             || !self.showing(node, true)?
+            || !self.showing(copy_node, true)?
+            || !self.showing(m, false)?
+            || !self.showing(f, false)?
             || self.rect(m)? != r
             || self.rect(f)? != rect
         {
             return Err("stale");
         }
-        Ok(item.center())
+        Ok(QuoteMenu {
+            popup: r,
+            item,
+            copy,
+        })
     }
     fn group_point(&self, pid: u32, rect: Rect, kind: &str) -> R<[i64; 2]> {
         let mut frame = None;
@@ -447,6 +465,66 @@ fn display() -> R<String> {
     Ok(format!(":{display}"))
 }
 
+fn reenter(raw: &str) -> R<Value> {
+    // Never change the environment of the running Tokio process. Re-enter
+    // the same read-only CLI once and retain the complete popup evidence.
+    let child = std::process::Command::new(std::env::current_exe().map_err(|_| ACCESS)?)
+        .args(["desktop-popup", raw])
+        .env("DISPLAY", display()?)
+        .output()
+        .map_err(|_| ACCESS)?;
+    serde_json::from_slice(&child.stdout).map_err(|_| ACCESS)
+}
+
+pub(super) fn quote_lookup(raw: &str) -> R<Value> {
+    if raw.len() > 8192 {
+        return Err("request");
+    }
+    let q: Value = serde_json::from_str(raw).map_err(|_| "request")?;
+    if q["kind"] != "quote" || q["name"] != "引用" {
+        return Err("request");
+    }
+    let pid = q["pid"]
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|p| *p > 0)
+        .ok_or("request")?;
+    let [x, y, w, h] =
+        serde_json::from_value::<[i32; 4]>(q["rect"].clone()).map_err(|_| "request")?;
+    let [ax, ay] =
+        serde_json::from_value::<[i32; 2]>(q["anchor"].clone()).map_err(|_| "request")?;
+    let bounds = Rect { x, y, w, h };
+    if !(Rect {
+        x: ax,
+        y: ay,
+        w: 1,
+        h: 1,
+    })
+    .inside(bounds)
+    {
+        return Err("request");
+    }
+    let out = if std::env::var("DISPLAY").unwrap_or_default().is_empty() {
+        let result = reenter(raw)?;
+        if result["ok"] == false {
+            return Ok(result);
+        }
+        result
+    } else {
+        let reader = Reader::new()?;
+        let menu = reader.quote_point(pid, bounds)?;
+        if reader.quote_point(pid, bounds)? != menu {
+            return Err("stale");
+        }
+        let [cx, cy] = menu.item.center();
+        json!({"kind":"quote","ok":true,"count":1,"x":cx,"y":cy,
+        "pid":pid,"rect":bounds.bounds(),"anchor":[ax,ay],"popup":menu.popup.bounds(),
+        "item":menu.item.bounds(),"copy":menu.copy.bounds()})
+    };
+    Frame::verified_quote_popup(&q, &out).ok_or("stale")?;
+    Ok(out)
+}
+
 pub(super) fn lookup(raw: &str) -> R<Option<[i64; 2]>> {
     if raw.len() > 8192 {
         return Err("request");
@@ -454,7 +532,6 @@ pub(super) fn lookup(raw: &str) -> R<Option<[i64; 2]>> {
     let q: Value = serde_json::from_str(raw).map_err(|_| "request")?;
     let name = q["name"].as_str().ok_or("request")?;
     let kind = match q["kind"].as_str() {
-        Some("quote") if name == "引用" => None,
         Some("chat-info") if name == "聊天信息" => None,
         Some("roster-more" | "roster-scroll") if name == "聊天成员" => None,
         Some("search") if q["group"] == true => {
@@ -479,14 +556,7 @@ pub(super) fn lookup(raw: &str) -> R<Option<[i64; 2]>> {
         return Err("request");
     }
     if std::env::var("DISPLAY").unwrap_or_default().is_empty() {
-        // Do not modify the environment of a running Tokio process. Re-enter
-        // this read-only mode once with the one local X display.
-        let child = std::process::Command::new(std::env::current_exe().map_err(|_| ACCESS)?)
-            .args(["desktop-popup", raw])
-            .env("DISPLAY", display()?)
-            .output()
-            .map_err(|_| ACCESS)?;
-        let result: Value = serde_json::from_slice(&child.stdout).map_err(|_| ACCESS)?;
+        let result = reenter(raw)?;
         if result["ok"] == false
             && matches!(
                 result["code"].as_str(),
@@ -504,13 +574,6 @@ pub(super) fn lookup(raw: &str) -> R<Option<[i64; 2]>> {
         ]));
     }
     let reader = Reader::new()?;
-    if q["kind"] == "quote" {
-        let p = reader.quote_point(pid, bounds)?;
-        if reader.quote_point(pid, bounds)? != p {
-            return Err("stale");
-        }
-        return Ok(Some(p));
-    }
     let Some(kind) = kind else {
         return reader
             .group_point(pid, bounds, q["kind"].as_str().ok_or("request")?)

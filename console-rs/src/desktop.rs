@@ -3,8 +3,11 @@
 
 mod actions;
 mod catalog;
+mod intake;
+pub(crate) use intake::EchoWatch;
 mod pages;
 mod quote;
+mod receipt;
 mod rooms;
 pub(crate) use quote::Quote;
 mod roster;
@@ -20,7 +23,7 @@ use serde_json::{json, Value};
 use tokio::{sync::RwLock, time::sleep};
 
 pub(crate) use tree::{image_hint, session_hint, Hint};
-use tree::{Frame, Window};
+use tree::{Echo, Frame, Window};
 
 pub(crate) enum PhotoSource<'a> {
     Latest { stamp: &'a str, anchor: &'a str },
@@ -35,11 +38,29 @@ pub const NOT_VISIBLE: &str = "未在可见会话中找到该名称";
 pub(crate) const AMBIGUOUS_QUOTE: &str = "引用原文不唯一或不可见，已停止发送";
 const UNCERTAIN: &str = "微信提交结果不明，请到原群核对，勿重复发送";
 
+// A window identity or group mismatch must never be treated as a transient
+// transport error. This is only used for GETs after the one keyboard action.
+fn transient_echo_read(reason: &str) -> bool {
+    matches!(
+        reason,
+        "Pelorus 连接失败或超时"
+            | "Pelorus 响应中断"
+            | "Pelorus 响应格式无效"
+            | "Pelorus HTTP 408"
+            | "Pelorus HTTP 429"
+            | "Pelorus HTTP 500"
+            | "Pelorus HTTP 502"
+            | "Pelorus HTTP 503"
+            | "Pelorus HTTP 504"
+    )
+}
+
 struct Endpoint {
     http: Client,
     base: String,
     user: String,
     password: String,
+    probes: receipt::Probes,
 }
 
 impl Endpoint {
@@ -95,6 +116,7 @@ impl Endpoint {
             base: format!("{base}/api/pelorus"),
             user,
             password,
+            probes: receipt::Probes::default(),
         })
     }
 
@@ -225,8 +247,17 @@ impl Desktop {
         let pid = before.window.process_id().ok_or("无法核对微信进程")?;
         // Bind the actual observed row, not the last photo in the list:
         // another image may have arrived while we waited for the lease.
-        let proof = if before.window.room.is_some() || row + 1 != len {
-            Some(before.photo_row(row).ok_or("图片位置无法核对")?)
+        let quoted = !before_view["messages"][row]["quoted_target"].is_null();
+        let proof = if before.window.room.is_some() || row + 1 != len || quoted {
+            let exact = before.photo_row(row).ok_or("图片位置无法核对")?;
+            if quoted != (exact["quoted"] == true)
+                || (quoted
+                    && (!exact["name"].is_string()
+                        || before_view["messages"][row]["quoted_image_sha"] != exact["name"]))
+            {
+                return Err("图片引用标记已变化".into());
+            }
+            Some(exact)
         } else {
             None
         };
@@ -237,7 +268,8 @@ impl Desktop {
         let after = ep.after_export(&before.window).await?;
         after.require_group(title)?;
         after.require_empty()?;
-        if verify(&after.summary()).is_none() {
+        let confirmed = verify(&after.summary()).ok_or("获取图片时会话或消息已变化，已丢弃")?;
+        if quoted && after.photo_row(confirmed) != proof {
             return Err("获取图片时会话或消息已变化，已丢弃".into());
         }
         Ok(bytes)
@@ -393,7 +425,11 @@ impl Desktop {
         body: &str,
         expected_revision: &str,
     ) -> Result<Value, String> {
-        self.send_bound(name, body, expected_revision, None).await
+        let mut receipt = self.send_bound(name, body, expected_revision, None).await?;
+        if let Some(object) = receipt.as_object_mut() {
+            object.remove("_receipt_probe");
+        }
+        Ok(receipt)
     }
     pub(crate) async fn send_bound(
         &self,
@@ -401,6 +437,17 @@ impl Desktop {
         body: &str,
         expected_revision: &str,
         quote: Option<&Quote>,
+    ) -> Result<Value, String> {
+        self.send_watched(name, body, expected_revision, quote, &EchoWatch::default())
+            .await
+    }
+    pub(crate) async fn send_watched(
+        &self,
+        name: &str,
+        body: &str,
+        expected_revision: &str,
+        quote: Option<&Quote>,
+        watch: &EchoWatch,
     ) -> Result<Value, String> {
         validate_name(name)?;
         if body.trim().is_empty()
@@ -455,6 +502,10 @@ impl Desktop {
                 "ok":false, "confirmed":false, "uncertain":true, "error":UNCERTAIN
             })
         };
+        // An older poll must never claim a subsequent submission in this room.
+        client.probes.invalidate(name);
+        let before = Arc::new(before);
+        watch.arm(before.clone());
         if client
             .tool(&pin, "key", json!({"keys":"Return"}))
             .await
@@ -464,28 +515,46 @@ impl Desktop {
         }
         // Only poll read-only endpoints from here. A cleared editor by itself
         // cannot confirm that the intended text appeared in this conversation.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
         for ms in [80, 150, 300, 500, 750] {
             sleep(Duration::from_millis(ms)).await;
-            let Ok(after) = client.frame(Some(&pin)).await else {
-                return Ok(unknown());
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let until = deadline.min(now + Duration::from_secs(2));
+            let after = match tokio::time::timeout_at(until, client.frame(Some(&pin))).await {
+                Ok(Ok(frame)) => frame,
+                Err(_) => continue,
+                Ok(Err(reason)) if transient_echo_read(&reason) => continue,
+                Ok(Err(_)) => return Ok(unknown()),
             };
-            if after.require_group(name).is_err() {
+            if watch.contested() {
                 return Ok(unknown());
             }
-            if after.require_empty().is_ok()
-                && after.has_new_echo(&before, body)
-                && quote.is_none_or(|q| after.quoted_echo(q))
-            {
-                return Ok(json!({
-                    "ok":true, "confirmed":true, "uncertain":false, "sent":true,
-                    "confirmed_by":if quote.is_some(){"native_quote_echo"}else{"desktop_echo"},
-                    "input_cleared":true,
-                    "echo_revision":crate::workspace::revision(&after.summary()),
-                    "window_id":pin.id
-                }));
-            }
+            let trailing = match after.text_echo(&before, body, quote) {
+                Echo::Pending => continue,
+                Echo::Conflict => return Ok(unknown()),
+                Echo::Confirmed { trailing } => trailing,
+            };
+            // A follow-on sticker requires the echo to still be the tail.
+            // Do not grant a write lease for the new incoming messages.
+            let revision = (trailing == 0).then(|| crate::workspace::revision(&after.summary()));
+            return Ok(json!({
+                "ok":true, "confirmed":true, "uncertain":false, "sent":true,
+                "confirmed_by":if quote.is_some(){"native_quote_echo"}else{"desktop_echo"},
+                "input_cleared":true,
+                "echo_revision":revision,
+                "echo_trailing_rows":trailing,
+                "window_id":pin.id
+            }));
         }
-        Ok(unknown())
+        if watch.contested() {
+            return Ok(unknown());
+        }
+        let mut receipt = unknown();
+        receipt["_receipt_probe"] = json!(client.probes.keep(name, before, body, quote));
+        Ok(receipt)
     }
 }
 

@@ -79,6 +79,31 @@ fn image_id(frame: &Value, index: usize, observed: Option<i64>) -> Option<String
         .or_else(|| clock(text(row, "time"), now))
         .map(|t| t / 60);
     let unknown_day = minute.is_none().then_some((now + 8 * 3600) / 86400);
+    // Consecutive native picture rows share their label and minute. Beyond
+    // the third predecessor the old key collapsed an entire run. Preserve
+    // existing IDs for the first four and disambiguate later visible rows.
+    let run = rows[..index].iter().rev().take_while(|r| image(r)).count();
+    if crate::multichat::quoted_photo(row) {
+        return Some(id(json!([
+            "quoted-image",
+            frame["active"],
+            minute,
+            unknown_day,
+            prior,
+            run,
+            row["quoted_image_sha"]
+        ])));
+    }
+    if run > 3 {
+        return Some(id(json!([
+            "image",
+            frame["active"],
+            minute,
+            unknown_day,
+            prior,
+            run
+        ])));
+    }
     Some(id(json!([
         "image",
         frame["active"],

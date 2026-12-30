@@ -59,6 +59,29 @@ def inside(node, x, y):
     return a <= x < a+w and b <= y < b+h
 
 
+PHOTO_NAMES = ("图片", "Image", "[图片]", "[Image]")
+SAVE_NAMES = ("另存为...", "另存为…", "Save As...", "Save As…")
+
+
+def exact_name(raw, proof):
+    # Hash the raw Qt name including both lines. The quoted person is
+    # metadata, never the sender of the image. Literal labels and quoted
+    # images are deliberately not interchangeable.
+    if not raw or digest(raw) != proof.get("name"):
+        return False
+    if proof.get("quoted") is not True:
+        return raw in PHOTO_NAMES
+    match = re.fullmatch(
+        r"(图片|Image|\[图片\]|\[Image\])\r?\n引用 ([^:：@＠\r\n]{1,128}) 的消息 [:：] (.+)",
+        raw,
+    )
+    if not match:
+        return False
+    _, target, text = match.groups()
+    return (target == target.strip() and not target.startswith("[") and bool(text.strip())
+            and not re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", target + text))
+
+
 def historical_index(messages, proof):
     # The controller has already verified the author independently. Bind
     # that exact row using client-derived geometry AND adjacent raw labels.
@@ -68,8 +91,7 @@ def historical_index(messages, proof):
     rows = [messages.get_child_at_index(i) for i in range(messages.get_child_count())]
     hits = [i for i, row in enumerate(rows)
             if row and row.get_role_name() == "list item" and showing(row)
-            and row.get_name() in ("图片", "Image", "[图片]", "[Image]")
-            and rect(row) == target and digest(row.get_name()) == proof["name"]]
+            and rect(row) == target and exact_name(row.get_name(), proof)]
     check(len(hits) == 1)
     index, = hits
     for key, offset in (("previous", -1), ("next", 1)):
@@ -105,9 +127,10 @@ def pinned(window, group, sender, timestamp, anchor):
         author = re.fullmatch(r"([^:：\n]+)[:：][ \t　]*(.+)", preview)
     index = messages.get_child_count()-1
     check(index >= 0)
-    names = ("图片", "Image", "[图片]", "[Image]")
+    proof = None
     if timestamp == "history":
-        index = historical_index(messages, json.loads(anchor))
+        proof = json.loads(anchor)
+        index = historical_index(messages, proof)
     elif not author or digest(author[1].strip()) != sender:
         raise ValueError("changed")
     elif author[2] in ("[图片]", "[Image]"):
@@ -118,16 +141,28 @@ def pinned(window, group, sender, timestamp, anchor):
         check(anchor and author[2] == messages.get_child_at_index(index).get_name())
         check(re.fullmatch(r"\d{1,2}:\d\d", lines[-1].strip()))
         matches = [i for i in range(index, max(-1, index-6), -1)
-                   if messages.get_child_at_index(i).get_name() in names]
+                   if messages.get_child_at_index(i).get_name() in PHOTO_NAMES]
         check(len(matches)==1 and 0 < matches[0] < index)
         index = matches[0]
         previous = messages.get_child_at_index(index-1)
         check(showing(previous) and digest(previous.get_name().replace("\r\n", "\n")) == anchor)
     row = messages.get_child_at_index(index)
     check(row is not None and showing(row) and row.get_role_name() == "list item")
-    check(row.get_name() in names)
+    check(exact_name(row.get_name(), proof) if proof is not None else row.get_name() in PHOTO_NAMES)
     x, y, w, h = rect(row)
     check(x == rect(messages)[0] and w >= 180 and h >= 72)
+    if proof is not None and proof.get("quoted") is True:
+        # 153px is the observed short photo + quote. Keep the entire row
+        # visible and reserve its lower portion for the inline quotation.
+        # Never slide the probe down towards the quotation to rescue a crop.
+        check((x, y, w, h) == tuple(proof["rect"]) and h >= 144)
+        check(all(inside(box, x, y) and inside(box, x+w-1, y+h-1)
+                  for box in (messages, window)))
+        at = (x+85, y+60)
+        check(sum(1 for item in children(messages)
+                  if showing(item) and item.get_role_name() == "list item"
+                  and inside(item, *at)) == 1)
+        return at, index
     # Qt exposes only a full-width message row. Probe the incoming side,
     # then require the actual WeChat image-only menu at this location.
     at = (x+85, y+min(60, h-12))
@@ -149,6 +184,15 @@ def press(node):
     check(showing(node) and node.get_state_set().contains(A.StateType.ENABLED), "control")
     actions = [i for i in range(node.get_n_actions()) if node.get_action_name(i) == "Press"]
     check(len(actions) == 1 and node.do_action(actions[0]), "control")
+
+
+def photo_option(menu):
+    items = list(controls(menu))
+    choices = named(items, ["menu item"], SAVE_NAMES)
+    check(len(choices) == 1 and named(items, ["menu item"], ["编辑", "Edit"])
+          and named(items, ["menu item"], ["用窗口打开", "Open in New Window"]), "menu")
+    check(not named(items, ["menu item"], ["撤回", "Recall"]), "changed")
+    return choices[0]
 
 
 def expire(_number, _frame):
@@ -233,15 +277,11 @@ def save(app, window, scope, selection, directory, limit):
         check(all(n.get_role_name() == "frame" and rect(n)[2:] != (420, 130)
                   for n in before if showing(n)), "popup")
         A.generate_mouse_event(*point, "abs")
+        if scope[2] == "history" and json.loads(scope[3]).get("quoted") is True:
+            check(pinned(window, *scope) == selection)
         A.generate_mouse_event(*point, "b3c")
         menu = popup(app, "popup menu")
-        names = ("另存为...", "另存为…", "Save As...", "Save As…")
-        items = list(controls(menu))
-        choices = named(items, ["menu item"], names)
-        check(len(choices) == 1 and named(items, ["menu item"], ["编辑", "Edit"])
-              and named(items, ["menu item"], ["用窗口打开", "Open in New Window"]), "menu")
-        check(not named(items, ["menu item"], ["撤回", "Recall"]), "changed")
-        option = choices[0]
+        option = photo_option(menu)
         x, y, w, h = rect(option)
         check(w >= 40 and h >= 12 and option.get_state_set().contains(A.StateType.ENABLED), "menu")
         at = (x+w//2, y+h//2)
@@ -250,7 +290,7 @@ def save(app, window, scope, selection, directory, limit):
         check(showing(option) and inside(menu, *at) and inside(option, *at), "menu")
         A.generate_mouse_event(*at, "b1c")
         current = popup(app, "dialog")
-        check(current.get_name() in names, "dialog")
+        check(current.get_name() in SAVE_NAMES, "dialog")
         dialog = current
         nodes = list(controls(dialog))
         field, = named(nodes, ["text"], ["文件名称：", "文件名：", "File name:"])

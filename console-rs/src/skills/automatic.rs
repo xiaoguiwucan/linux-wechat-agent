@@ -355,7 +355,12 @@ pub(crate) async fn reply(s: &crate::App, cfg: &Value, input: &Value, d: &Value)
                 {
                     return Err("图片授权已变化，未继续调用模型".into());
                 }
-                crate::photos::confirm_selection(chat, text(input, "sender"), None, &uid)?;
+                crate::photos::confirm_context(
+                    chat,
+                    text(input, "sender"),
+                    &input["image_context"],
+                    &uid,
+                )?;
                 let caption = if let Some(caption) = hit {
                     crate::trace::emit(
                         chat,
@@ -369,7 +374,12 @@ pub(crate) async fn reply(s: &crate::App, cfg: &Value, input: &Value, d: &Value)
                 } else {
                     crate::photos::reply_caption(s, &group, &uid, &set, &data).await?
                 };
-                crate::photos::confirm_selection(chat, text(input, "sender"), None, &uid)?;
+                crate::photos::confirm_context(
+                    chat,
+                    text(input, "sender"),
+                    &input["image_context"],
+                    &uid,
+                )?;
                 Ok((caption, Vec::new()))
             }
             _ => unreachable!(),
@@ -417,10 +427,10 @@ pub(crate) async fn reply(s: &crate::App, cfg: &Value, input: &Value, d: &Value)
                 detail.1,
                 started.elapsed().as_millis() as u64,
             );
-            if crate::photos::confirm_selection(
+            if crate::photos::confirm_context(
                 chat,
                 text(input, "sender"),
-                None,
+                &input["image_context"],
                 text(&p, "message_uid"),
             )
             .is_err()

@@ -147,11 +147,14 @@ impl PhotoScope<'_> {
             Reference::Latest | Reference::Unspecified => 0,
             _ => return Ok(None),
         };
-        // Keep one extra row to reject equal-time ambiguity at the boundary.
+        // A quote-verified attachment can finish after a newer upload. Fetch
+        // its exact UID even if it is outside the newest N rows. Without a
+        // verified pair we still reject equal-time ambiguity at the boundary.
         let mut stmt = store.prepare(
             "SELECT message_uid,content_sha256,create_time FROM messages
              WHERE chat_username=?1 AND sender_display_name=?2 AND source_message_db='wechat_capture'
              AND type_label='image' AND create_time BETWEEN ?3 AND ?4
+             AND (?6 IS NULL OR message_uid=?6)
              ORDER BY create_time DESC,message_uid DESC LIMIT ?5")?;
         let photos = stmt
             .query_map(
@@ -160,7 +163,8 @@ impl PhotoScope<'_> {
                     self.sender,
                     self.range.start(),
                     self.range.end(),
-                    limit + 1
+                    limit + 1,
+                    if self.paired { self.expected } else { None }
                 ],
                 |row| Ok((txt(row, 0), txt(row, 1), int(row, 2))),
             )?

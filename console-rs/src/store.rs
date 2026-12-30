@@ -5,6 +5,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{path::PathBuf, time::Duration};
 mod direct;
+#[cfg(test)]
+mod receipt_tests;
 
 #[derive(Clone)]
 pub struct Store(PathBuf);
@@ -553,16 +555,42 @@ impl Store {
         body: String,
         quoted: Option<crate::desktop::Quote>,
     ) -> R<()> {
+        self.settle(id, state, body, quoted, false).await
+    }
+    // This path has no desktop write capability. Only one state transition
+    // can insert a sent record, even when two polls see the same receipt.
+    pub(crate) async fn reconcile_echo(
+        &self,
+        id: String,
+        body: String,
+        quoted: Option<crate::desktop::Quote>,
+    ) -> R<()> {
+        self.settle(id, "confirmed", body, quoted, true).await
+    }
+    async fn settle(
+        &self,
+        id: String,
+        state: &'static str,
+        body: String,
+        quoted: Option<crate::desktop::Quote>,
+        late: bool,
+    ) -> R<()> {
         self.run(move |c| {
             let tx = c.transaction()?;
             let changed = tx.execute(
-                "UPDATE deliveries SET state=?2,at=CASE WHEN ?2='confirmed' THEN ?3 ELSE at END WHERE id=?1 AND state='pending'",
-                params![id, state, now()],
+                "UPDATE deliveries SET state=?2,at=CASE WHEN ?2='confirmed' AND NOT ?4 THEN ?3 ELSE at END
+                 WHERE id=?1 AND ((NOT ?4 AND state='pending') OR
+                     (?4 AND state='uncertain' AND mode='auto' AND fingerprint=?5 AND at BETWEEN ?3-55 AND ?3))",
+                params![id, state, now(),late,hash(&body)],
             )?;
             if changed != 1 {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
             }
             if state == "confirmed" {
+                if late {
+                    tx.execute("UPDATE decisions SET detail=json_set(detail,'$.delivery','confirmed','$.delivery_reason','已通过微信新增行复核，未重新发送')
+                        WHERE seq IN (SELECT decision_seq FROM decision_links WHERE request_id=?1)",params![id])?;
+                }
                 tx.execute(
                     "INSERT INTO records(chat,at,kind,text)
                      SELECT chat,at,'sent',?2 FROM deliveries WHERE id=?1",

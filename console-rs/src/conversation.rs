@@ -481,6 +481,16 @@ fn local(cfg: &Value, input: &Value) -> Value {
         session::mark(&mut out, "engaged", reason);
         return stop(out, reason);
     }
+    if paired && continuity::standalone_photo(input, body) {
+        let reason = "已核实同一成员的单张新图与明确看图请求，按主动接话限频";
+        out["source"] = json!("image");
+        out["decision"] = json!("reply");
+        out["addressee"] = json!("assistant");
+        out["topic"] = json!("new");
+        out["continuity_kind"] = json!("image");
+        session::mark(&mut out, "started", reason);
+        return stop(out, reason);
+    }
     let greeting = language::greeting(body);
     let task_transition = turn.transition && current.goal.is_some() && turn.task.is_none();
     let rel = if task_transition {

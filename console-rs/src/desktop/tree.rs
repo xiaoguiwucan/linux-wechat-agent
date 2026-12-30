@@ -9,6 +9,8 @@ use serde_json::{json, Value};
 
 #[path = "actions/controls.rs"]
 mod action_controls;
+#[path = "photo_evidence.rs"]
+mod photo_evidence;
 #[path = "quote_controls.rs"]
 mod quote_controls;
 #[path = "roster_controls.rs"]
@@ -484,6 +486,8 @@ struct Message {
     // can distinguish a picture from a literal message reading "图片".
     #[serde(skip_serializing_if = "Option::is_none")]
     image_candidate: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quoted_image_sha: Option<String>,
     #[serde(skip)]
     photo_row: Option<Value>,
 }
@@ -723,6 +727,13 @@ fn messages(
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
+    let paired = MENTION_BADGES.find(&session.preview);
+    let preview = paired
+        .or_else(|| PREVIEW_BADGE.find(&session.preview))
+        .map_or(session.preview.as_str(), |m| &session.preview[m.end()..]);
+    // The sidebar describes only the actual last row. A hidden/offscreen
+    // successor must also disqualify an earlier quoted image.
+    let tail = items.iter().rposition(|i| role(i) == "list item");
     for (row, item) in items
         .iter()
         .enumerate()
@@ -742,12 +753,23 @@ fn messages(
             continue;
         }
         let short = item["bounds"]["h"].as_i64().is_some_and(|h| h <= 50);
-        let (text, quoted_target, quote_text) = quotation(text)
+        let raw = text;
+        let (text, quoted_target, quote_text) = quotation(raw)
             .map_or((text, None, None), |(body, target, snippet)| {
                 (body, Some(target.to_owned()), Some(snippet.to_owned()))
             });
+        // A native photo may itself quote an earlier text. The author is
+        // the sidebar's sender, never the person in the quoted excerpt.
+        let quoted_photo = group
+            && Some(row) == tail
+            && text == "图片"
+            && quoted_target.is_some()
+            && single_line(preview)
+            && preview_fields(&session.preview).is_some_and(|(_, body, _, _)| {
+                body.trim_end_matches([' ', '\t', '　']) == "[图片]"
+            });
         let photo_row = if matches!(text, "图片" | "Image" | "[图片]" | "[Image]")
-            && quoted_target.is_none()
+            && (quoted_target.is_none() || quoted_photo)
         {
             Rect::parse(&item["bounds"])
                 .filter(|b| b.h >= 72 && b.w >= 180)
@@ -759,15 +781,25 @@ fn messages(
                             .and_then(|n| n["name"].as_str())
                             .map(|s| crate::store::hash(&s.replace("\r\n", "\n")))
                     };
-                    json!({"rect":[b.x,b.y,b.w,b.h],"name":crate::store::hash(text),
-                    "previous":row.checked_sub(1).and_then(neighbor),"next":neighbor(row+1)})
+                    let mut proof = json!({"rect":[b.x,b.y,b.w,b.h],"name":crate::store::hash(raw),
+                    "previous":row.checked_sub(1).and_then(neighbor),"next":neighbor(row+1)});
+                    if quoted_photo {
+                        proof["quoted"] = json!(true);
+                    }
+                    proof
                 })
         } else {
             None
         };
         // Qt 4.x names a native image row "图片" but renders "[图片] "
         // in the matching sidebar preview. A literal short text remains text.
+        let quoted_image_sha = photo_row
+            .as_ref()
+            .filter(|_| quoted_photo)
+            .and_then(|v| v["name"].as_str())
+            .map(str::to_owned);
         let text = match text {
+            "图片" if quoted_image_sha.is_some() => "[图片]",
             "图片" | "Image"
                 if item["bounds"]["h"].as_i64().is_some_and(|h| h >= 72)
                     && quoted_target.is_none()
@@ -787,6 +819,9 @@ fn messages(
         };
         let kind = match text {
             s if short && s.ends_with("撤回了一条消息") => "system",
+            "[图片]" | "[Image]" if quoted_target.is_some() && quoted_image_sha.is_none() => {
+                "text"
+            }
             "[图片]" | "[Image]" => "image",
             "[视频]" | "[Video]" => "video",
             "[语音]" | "[Voice]" => "voice",
@@ -796,6 +831,7 @@ fn messages(
         at_bottom = true;
         rows.push(Message {
             image_candidate: photo_row.as_ref().map(|_| true),
+            quoted_image_sha,
             photo_row,
             quoted_target,
             quote_text,
@@ -808,10 +844,6 @@ fn messages(
         });
     }
     if let Some((last, history)) = rows.split_last_mut() {
-        let paired = MENTION_BADGES.find(&session.preview);
-        let preview = paired
-            .or_else(|| PREVIEW_BADGE.find(&session.preview))
-            .map_or(session.preview.as_str(), |m| &session.preview[m.end()..]);
         let preview = match quoted(preview) {
             Some((first, target)) if last.quoted_target.as_deref() == Some(target) => first,
             _ => preview,
@@ -1222,11 +1254,24 @@ impl Frame {
                 })
     }
 
+    // Native mentions use the same text verification as plain messages.
+    // Pasted media has no comparable draft body and remains tail-only.
     pub fn has_new_echo(&self, before: &Self, body: &str) -> bool {
+        if !matches!(
+            body,
+            "[图片]" | "[Image]" | "[动画表情]" | "[表情]" | "[Sticker]"
+        ) {
+            return matches!(self.text_echo(before, body, None), Echo::Confirmed { .. });
+        }
         let Some((tail, previous)) = self.messages.split_last() else {
             return false;
         };
-        if tail.text != body {
+        if tail.text != body
+            || self.window != before.window
+            || self.active != before.active
+            || self.members != before.members
+            || !matches!(tail.sender.as_str(), "" | "我" | "自己" | "Me" | "You")
+        {
             return false;
         }
         // A matching message that was already visible does not prove anything.
@@ -1238,3 +1283,7 @@ impl Frame {
             })
     }
 }
+
+#[path = "echo.rs"]
+mod echo;
+pub(super) use echo::Echo;

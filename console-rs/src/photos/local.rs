@@ -358,7 +358,26 @@ pub(crate) async fn recent_image(
     sender: &str,
     policy: &Value,
 ) -> Result<(String, Vec<u8>, String), String> {
-    let expected = capture::wait_for_capture(title, sender).await?;
+    let context = &policy["image_context"];
+    let expected = if context.is_object() {
+        if context["blocked"] == true
+            || context["sender"] != sender
+            || sv(context, "uid").is_empty()
+        {
+            return Err("图片归属不明确".into());
+        }
+        match capture::followup_claim(title, sender, context) {
+            Ok(Some(uid)) => Some(uid),
+            _ => {
+                // A live tail may still be exporting. Never substitute the
+                // current sender's newest picture for an older linked row.
+                capture::wait_for_capture(title, sender).await?;
+                capture::followup_claim(title, sender, context)?
+            }
+        }
+    } else {
+        capture::wait_for_capture(title, sender).await?
+    };
     let chat = crate::scope::group_id(title)?;
     if sender.trim().is_empty()
         || chat.is_empty()
@@ -375,6 +394,29 @@ pub(crate) async fn recent_image(
     let db = mem_db(&chat)?.ok_or("群消息尚未就绪")?;
     let seconds = clamp(policy, "image_window_seconds", 120, 30, 300);
     let now = chrono::Utc::now().timestamp();
+    if context.is_object() {
+        let id = expected.as_deref().ok_or("图片尚未核验")?;
+        if !db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE chat_username=?1
+            AND sender_display_name=?2 AND message_uid=?3 AND source_message_db='wechat_capture'
+            AND type_label='image' AND (create_time BETWEEN ?4-?5 AND ?4
+                OR (?6 AND message_table='gallery_history' AND create_time BETWEEN ?4-?5-120 AND ?4)))",
+                params![chat, sender, id, now, seconds,capture::fresh_history(title,sender,context,id,seconds)],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(db_err)?
+        {
+            return Err("配对图片已过期或作者不符".into());
+        }
+        capture::confirm_context(title, sender, context, id)?;
+        let photo = stored_image(&chat, id)?;
+        capture::confirm_context(title, sender, context, &photo.2)?;
+        if photo.1.len() > capture::max_bytes(policy) {
+            return Err("图片超过本群图片大小限制".into());
+        }
+        return Ok(photo);
+    }
     let mut rows = recent_within(&db, &chat, sender, now, seconds)?;
     // A verified live export can share an original saved moments earlier
     // by recovery. Only an exact in-memory live claim admits that one UID.
@@ -387,13 +429,6 @@ pub(crate) async fn recent_image(
             AND create_time BETWEEN ?4-?5 AND ?4)",params![chat,sender,id,now,seconds],|r|r.get::<_,bool>(0)).map_err(db_err)?{
             rows.push(id.clone());
         }
-    }
-    // Only an independently verified row/author pair may select a
-    // particular original among multiple recent photos from this member.
-    if policy["image_context"].is_object() {
-        let exact = capture::followup_claim(title, sender, &policy["image_context"])?
-            .ok_or("图片尚未核验")?;
-        rows.retain(|uid| *uid == exact);
     }
     if rows.len() != 1 {
         return Err(format!("未找到同一发言者 {seconds} 秒内唯一的图片"));

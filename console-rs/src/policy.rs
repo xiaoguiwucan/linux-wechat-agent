@@ -220,6 +220,28 @@ fn linked_photo_inbound(
         Ok(Some(_))
     )
 }
+// A text-first turn already ends at its question. For a photo-first turn
+// the media verifier has attested the row immediately before that question.
+// Skip just this one row for adjacency, never an arbitrary prior picture.
+fn prior_turn<'a>(rule: &crate::store::Rule, current: &Value, prior: &'a [Value]) -> &'a [Value] {
+    let attachment = &current["image_context"];
+    let Some((photo, earlier)) = prior.split_last() else {
+        return prior;
+    };
+    if attachment["verified"] != true
+        || attachment["position"] != "before"
+        || attachment["index"].as_u64() != Some(earlier.len() as u64)
+        || !crate::multichat::photo_question(rule, current)
+        || (photo["kind"] != "image" && photo["image_candidate"] != true)
+        || photo["own"] == true
+        || !photo["quoted_target"].is_null()
+        || (!text(photo, "sender").is_empty() && photo["sender"] != current["sender"])
+    {
+        return prior;
+    }
+    earlier
+}
+
 fn live_policy(rule: &crate::store::Rule, recent: &Value, transcript: &[Value]) -> Value {
     let mut policy = rule.policy.clone();
     if policy["followup_seconds"].as_u64().unwrap_or(0) == 0 {
@@ -230,7 +252,10 @@ fn live_policy(rule: &crate::store::Rule, recent: &Value, transcript: &[Value]) 
         .into_iter()
         .flatten()
         .filter(|r| r["chat"] == rule.chat && matches!(text(r, "kind"), "sent" | "received"));
-    let adjacent = match (turns.next(), transcript.split_last()) {
+    let current_turn = transcript
+        .split_last()
+        .map(|(current, prior)| (current, prior_turn(rule, current, prior)));
+    let adjacent = match (turns.next(), current_turn) {
         (Some(last), Some((current, prior))) if last["kind"] == "received" => {
             policy["session_enabled"] != false
                 && (policy["pending_seconds"] != 0
@@ -323,6 +348,7 @@ pub async fn plan(
     let adjacent =
         live_policy(rule, recent, transcript)["followup_seconds"] == policy["followup_seconds"];
     let mut input = json!({"chat":chat,"text":body,"sender":sender,"self_mention":binding,
+        "quoted_target":newest["quoted_target"],"multiple_turns":newest["multiple_turns"],
         "policy":policy,"image_context":newest["image_context"],"parts":newest["parts"],"merge_wait_ms":newest["merge_wait_ms"],
         "merge_reason":newest["merge_reason"],"merge_target_ms":newest["merge_target_ms"]});
     input["image_request"] = json!(crate::multichat::photo_question(rule, newest));
@@ -660,6 +686,113 @@ pub fn decision(v: &Value, chat: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn photo_first_preserves_an_adjacent_confirmed_exchange_and_later_visual_replies() {
+        let cfg = json!({"followup_seconds":120,"session_seconds":180,"threshold":100,
+            "image_capture":true,"image_analyze":true,"image_casual":true,"semantic":false});
+        let rule = crate::store::Rule {
+            chat: "图片顺序演练".into(),
+            self_name: "蒲草".into(),
+            policy: cfg.clone(),
+            ..Default::default()
+        };
+        let at = |seconds| (chrono::Utc::now() - chrono::Duration::seconds(seconds)).to_rfc3339();
+        let mut recent = json!({"items":[
+            {"chat":rule.chat,"time":at(12),"kind":"sent","text":"刚忙完","reply_to":11,"lane":"direct"},
+            {"chat":rule.chat,"time":at(17),"id":11,"kind":"received","text":"@蒲草 忙啥","sender":"青鸟",
+             "delivery":"confirmed","decision":"reply","lane":"direct","addressee":"assistant"}
+        ]});
+        let uid = format!("rc_{}", "c".repeat(64));
+        let question = json!({"kind":"text","sender":"青鸟","text":"看这是啥",
+            "image_context":{"uid":uid,"index":2,"position":"before","sender":"青鸟","verified":true,"single":true}});
+        let mut transcript = vec![
+            json!({"kind":"text","text":"@蒲草 忙啥"}),
+            json!({"kind":"text","text":"刚忙完","own":true}),
+            json!({"kind":"image","text":"[图片]","sender":""}),
+            question.clone(),
+        ];
+        for (path, key, changed) in [
+            (2, "own", json!(true)),
+            (2, "sender", json!("其他群友")),
+            (2, "quoted_target", json!("原作者")),
+            (2, "kind", json!("text")),
+            (3, "sender", json!("其他群友")),
+            (
+                3,
+                "image_context",
+                json!({"position":"before","sender":"青鸟","uid":uid}),
+            ),
+            (
+                3,
+                "image_context",
+                json!({"position":"before","sender":"青鸟","uid":uid,"verified":true,"index":1}),
+            ),
+            (
+                3,
+                "image_context",
+                json!({"position":"before","sender":"青鸟","uid":uid,"verified":true,"index":2,"blocked":true}),
+            ),
+        ] {
+            let mut broken = transcript.clone();
+            broken[path][key] = changed;
+            assert_eq!(
+                live_policy(&rule, &recent, &broken)["followup_seconds"],
+                0,
+                "{key}"
+            );
+        }
+        let models = crate::models::Models::offline(std::path::PathBuf::new());
+        for (step, body) in ["看这是啥", "他头上是啥", "你确定吗"]
+            .into_iter()
+            .enumerate()
+        {
+            let rows = history_for(&rule.chat, &recent);
+            let mut policy = live_policy(&rule, &recent, &transcript);
+            assert_eq!(policy, cfg);
+            let mut input = transcript.last().unwrap().clone();
+            input["self_mention"] = json!(rule.self_name);
+            input["chat"] = json!(rule.chat);
+            input["image_request"] = json!(crate::multichat::photo_question(&rule, &input));
+            threads::prepare(
+                &mut policy,
+                &mut input,
+                &rows,
+                threads::Source::Live { adjacent: true },
+            );
+            let mut out = conversation::classify(&models, &policy, &input).await;
+            threads::apply(&policy, &input, &mut out);
+            assert_eq!(out["decision"], "reply", "{body} {out}");
+            assert_eq!(out["lane"], "passive", "{body} {out}");
+            assert_eq!(out["followup"], true);
+            if step == 0 {
+                assert_eq!(out["continuity_kind"], "image");
+                // Only the successful, exact picture skill grants this key.
+                out["visual_row_uid"] = json!(uid);
+            } else {
+                assert_eq!(out["visual_thread"], true);
+                assert_eq!(out["visual_row_uid"], uid);
+            }
+            let Some(next) = ["他头上是啥", "你确定吗"].get(step) else {
+                break;
+            };
+            let mut saved = decision(&out, &rule.chat);
+            let id = 12 + step;
+            let echo = ["是张游戏截图", "头上戴着帽子"][step];
+            let age = [7, 3][step];
+            saved["time"] = json!(at(age + 1));
+            saved["kind"] = json!("received");
+            saved["id"] = json!(id);
+            saved["text"] = json!(body);
+            saved["sender"] = json!("青鸟");
+            saved["delivery"] = json!("confirmed");
+            let items = recent["items"].as_array_mut().unwrap();
+            items.insert(0, saved);
+            items.insert(0,json!({"chat":rule.chat,"time":at(age),"kind":"sent","text":echo,"reply_to":id,"lane":"passive"}));
+            transcript.push(json!({"kind":"text","own":true,"text":echo}));
+            transcript.push(json!({"kind":"text","sender":"青鸟","text":next}));
+        }
+    }
     #[test]
     fn followup_requires_an_adjacent_confirmed_reply_in_the_same_chat() {
         let rule = crate::store::Rule {

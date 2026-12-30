@@ -162,6 +162,9 @@ fn delayed_unmentioned_photo_requires_an_unbroken_receipt_and_named_speaker() {
         ("delivery", json!("uncertain")),
         ("id", json!(4)),
         ("paired_image", json!("first")),
+        ("visual_row_uid", json!(format!("rc_{}", "c".repeat(64)))),
+        ("visual_anchor", json!("123456789abcdef0")),
+        ("visual_thread", json!(true)),
     ] {
         let mut changed = recent.clone();
         changed["items"][1][key] = val;

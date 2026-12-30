@@ -6,7 +6,8 @@ pub(crate) use context::{previous_reference, PhotoScope};
 mod history;
 mod local;
 pub(crate) use capture::{
-    capture_pending, confirm_selection, diagnostics, followup_claim, image_witness, observe,
+    acquire_row, capture_pending, confirm_context, diagnostics, followup_claim, image_witness,
+    observe, question_witness,
 };
 pub(crate) use history::{backfill, history_stored};
 pub(crate) use local::{gallery_path, ocr, recent_image, stored_image, use_local_ocr};

@@ -130,6 +130,11 @@ pub(crate) fn popup_cli(raw: &str) -> Value {
             return atspi::catalog::catalog(raw)
                 .unwrap_or_else(|code| json!({"ok":false,"code":code}));
         }
+        if raw.len() <= 8192
+            && serde_json::from_str::<Value>(raw).is_ok_and(|q| q["kind"] == "quote")
+        {
+            return atspi::quote_lookup(raw).unwrap_or_else(|code| json!({"ok":false,"code":code}));
+        }
         match atspi::lookup(raw) {
             Ok(Some([x, y])) => json!({"ok":true,"x":x,"y":y,"count":1}),
             Ok(None) => json!({"ok":false,"code":"not_found"}),
