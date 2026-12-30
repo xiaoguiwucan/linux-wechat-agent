@@ -942,7 +942,7 @@ pub async fn vision(
         .map_or((mime, bytes), |(kind, data)| (*kind, data.as_slice()));
     let body = json!({
         "model": model,
-        "max_tokens": numf(settings.get("max_tokens"), 256.).clamp(64.,8192.) as u64,
+        "max_tokens": numf(settings.get("max_tokens"), 256.).clamp(if settings["vision_fast"]==true {32.}else{64.},8192.) as u64,
         "temperature":numf(settings.get("temperature"),0.2).clamp(0.,2.),
         "messages": [{ "role": "user", "content": [
             { "type": "text", "text": prompt },

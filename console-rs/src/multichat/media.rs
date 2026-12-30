@@ -17,6 +17,7 @@ pub(super) fn interval(rule: &Rule) -> Duration {
 pub(super) fn expects_image(rule: &Rule, body: &str) -> bool {
     Options::enabled(rule)
         && rule.policy["image_capture"] == true
+        && !crate::photos::previous_reference(body)
         && [
             "这是啥",
             "这啥",
@@ -50,6 +51,86 @@ pub(super) fn expects_image(rule: &Rule, body: &str) -> bool {
         .iter()
         .any(|word| body.contains(word))
 }
+/// The merger has already bound this one photo to a single sender. A
+/// caption, a bare image or a third-party mention is not a request.
+pub(crate) fn photo_question(rule: &Rule, row: &Value) -> bool {
+    let image = &row["image_context"];
+    let body = text(row, "text");
+    if rule.policy["image_capture"] != true
+        || rule.policy["image_analyze"] != true
+        || image["blocked"] == true
+        || text(image, "uid").is_empty()
+        || text(row, "sender").is_empty()
+        || image["sender"] != row["sender"]
+        || row["own"] == true
+        || !row["quoted_target"].is_null()
+    {
+        return false;
+    }
+    rule.policy["image_casual"] != false && asks_about_picture(body)
+}
+pub(crate) fn asks_about_picture(body: &str) -> bool {
+    let contains = |words: &[&str]| words.iter().any(|word| body.contains(word));
+    contains(&[
+        "这是啥",
+        "这是个啥",
+        "这个是啥",
+        "这啥",
+        "这是什么",
+        "这是什么东西",
+        "这是个什么",
+        "这个是什么",
+        "这是谁",
+        "看一下这个",
+        "看看这个",
+        "看看这",
+        "帮我看看",
+        "帮我看下",
+        "帮忙看看",
+        "看这张",
+        "识别一下",
+        "读图",
+        "看图",
+        "认得吗",
+        "什么字",
+        "猜猜这是",
+        "能看出",
+        "看得出",
+    ]) || (contains(&[
+        "图",
+        "这个",
+        "这只",
+        "这款",
+        "这张",
+        "这人",
+        "这上面",
+        "照片",
+        "截图",
+        "画面",
+        "表情包",
+        "上面写",
+        "这东西",
+    ]) && contains(&[
+        "什么",
+        "啥",
+        "认得",
+        "识别",
+        "谁",
+        "哪",
+        "几",
+        "多少",
+        "看看",
+        "怎么样",
+        "写的",
+        "?",
+        "？",
+        "意思",
+        "咋",
+        "怎么",
+        "如何",
+    ]))
+}
+
 pub(crate) fn image_question_wait(rule: &Rule, body: &str) -> Option<Duration> {
     (expects_image(rule, body) && crate::conversation::bound_mention(body, &rule.self_name)).then(
         || {
@@ -356,5 +437,36 @@ pub(super) fn annotate(rule: &Rule, frame: &Value, turns: &mut [Turn], images: &
             detail,
             turn.newest["merge_wait_ms"].as_u64().unwrap_or(0),
         );
+    }
+}
+
+#[cfg(test)]
+mod question_tests {
+    use super::*;
+    #[test]
+    fn paired_image_needs_both_request_and_concordant_author() {
+        let mut r = Rule {
+            policy: json!({"image_capture":true,"image_analyze":true}),
+            ..Default::default()
+        };
+        let mut v = json!({"sender":"Alice","text":"看看这是啥","image_context":{"sender":"Alice","uid":"rc_example"}});
+        assert!(photo_question(&r, &v));
+        for body in [
+            "今晚吃什么？",
+            "什么时间开会",
+            "图片发完啦",
+            "看看天气",
+            "？",
+        ] {
+            v["text"] = json!(body);
+            assert!(!photo_question(&r, &v), "{body}");
+        }
+        v["text"] = json!("这张上面写的啥");
+        assert!(photo_question(&r, &v));
+        v["sender"] = json!("Bob");
+        assert!(!photo_question(&r, &v));
+        v["sender"] = json!("Alice");
+        r.policy["image_casual"] = json!(false);
+        assert!(!photo_question(&r, &v));
     }
 }

@@ -189,7 +189,8 @@ async fn deliver_checked(
             .as_array()
             .and_then(|a| a.last())
             .ok_or(REVISION_CHANGED)?;
-        if crate::multichat::image_question_wait(rule, text(&turn.newest, "text")).is_some()
+        if (crate::multichat::image_question_wait(rule, text(&turn.newest, "text")).is_some()
+            || turn.newest["image_context"].is_object())
             && (last["kind"] == "image" || last["image_candidate"] == true)
         {
             // This is a different upload from the one used for generation.
@@ -856,19 +857,36 @@ async fn process(s: &Arc<App>, batch: jobs::Batch) -> R<()> {
         let linked = text(&turn.newest, "trace_id").to_owned();
         let outcome = crate::trace::scope(
             linked.clone(),
-            reply_one(
-                s,
+            crate::trace::audit::watch(
                 &rule,
-                &current,
-                turn,
-                epoch,
-                recheck,
-                (request_id, received),
+                sender,
+                received,
+                reliable::direct(&rule, &turn.newest),
+                reply_one(
+                    s,
+                    &rule,
+                    &current,
+                    turn,
+                    epoch,
+                    recheck,
+                    (request_id, received),
+                ),
             ),
         )
         .await;
         if outcome.is_err() {
             crate::trace::scope(linked, async {
+                let code = if outcome.as_ref().is_err_and(|e| e.contains("重复操作")) {
+                    "duplicate_blocked"
+                } else {
+                    "delivery_uncertain"
+                };
+                crate::trace::audit::warn(
+                    &rule.chat,
+                    sender,
+                    code,
+                    started.elapsed().as_millis() as u64,
+                );
                 crate::trace::emit(
                     &rule.chat,
                     sender,
@@ -1025,19 +1043,35 @@ async fn reply_one(
     }
     let persona = rule.strategy == "persona";
     let guarded = reliable::direct(rule, newest);
-    let counts = if guarded {
-        let proof = reliable::proof(rule, frame, turn);
+    let image_guard =
+        persona && rule.mode == "auto" && crate::multichat::photo_question(rule, newest);
+    let counts = if guarded || image_guard {
+        let proof = if !guarded && image_guard {
+            hash(
+                &json!([
+                    "paired-v1",
+                    chat,
+                    sender,
+                    body,
+                    newest["image_context"]["uid"]
+                ])
+                .to_string(),
+            )
+        } else {
+            reliable::proof(rule, frame, turn)
+        };
         let Some(counts) = s
             .store
             .receive_direct(&chat, sender, body, proof, &request_id, recheck)
             .await?
         else {
+            crate::trace::audit::warn(&chat, sender, "duplicate_blocked", 0);
             crate::trace::emit(
                 &chat,
                 sender,
                 "decision",
                 "skip",
-                "已登记过同一条直接提问，不重复生成或提交",
+                "已登记过同一条提问，不重复生成或提交",
                 0,
             );
             return Ok(None);
@@ -1100,21 +1134,6 @@ async fn reply_one(
             result["skill_status"] = json!("skipped");
             result["reply"] = json!("这会儿好几个人一起问，表情先欠着 😄");
         }
-        let reply = result["decision"] == "reply";
-        crate::trace::emit(
-            &chat,
-            sender,
-            "decision",
-            if reply { "ok" } else { "skip" },
-            if !reply {
-                "本轮策略未触发回复"
-            } else if result["self_mention"] == true {
-                "已确认 @本人，直接回复"
-            } else {
-                "已触发本群回复策略"
-            },
-            plan_start.elapsed().as_millis() as u64,
-        );
         let mut decision = policy::decision(&result, &chat);
         // Keep only the verified row key. A later follow-up may still see
         // the image between the original question and our confirmed echo.
@@ -1151,7 +1170,14 @@ async fn reply_one(
             "passive" => "passive",
             _ => "active",
         };
-        s.store.log_decision(chat.clone(), decision.clone()).await?;
+        let seq = s.store.log_decision(chat.clone(), decision.clone()).await?;
+        crate::trace::audit::decision(
+            rule,
+            sender,
+            &decision,
+            seq,
+            plan_start.elapsed().as_millis() as u64,
+        );
         let mut m = s.monitor.lock().await;
         if !m.unchanged(&rule.chat, epoch) {
             drop(m);
@@ -1238,7 +1264,10 @@ async fn reply_one(
                 "observed_rows":visible_history(frame),"observed_window":frame["window_id"],"epoch":epoch,
                 "rule":rule,"confirmed":true,"text":answer,"checked_config":checked_config,"lane":lane,
                 "skill_id":out["skill_id"],"skill_signature":out["skill_signature"]});
-            let direct=(lane=="direct").then_some((rule, frame, turn));
+            // An independently witnessed text append may still permit the
+            // original image answer, but only with a verified native quote.
+            let paired=lane=="passive" && result["image_request"]==true && result["skill_status"]=="success";
+            let direct=(lane=="direct"||paired).then_some((rule, frame, turn));
             let start=Instant::now();
             let delivered=reliable::submit(s, input, direct).await?;
             if delivered["confirmed"]!=true {
@@ -1246,7 +1275,7 @@ async fn reply_one(
                 return Err("自动投递未确认，请人工核对".into());
             }
             state="confirmed";
-            crate::trace::emit(&chat,sender,"delivery","ok",if delivered["confirmed_by"]=="native_quote_echo"{"微信已回显原生引用和正文"}else{"微信已回显回复正文"},start.elapsed().as_millis()as u64);
+            crate::trace::audit::delivered(&chat,sender,delivered["confirmed_by"]=="native_quote_echo",start.elapsed().as_millis()as u64);
             if persona && newest["multiple_turns"]!=true {
                 crate::skills::append_sticker(s,rule,&out,&delivered,&checked_config).await;
             }

@@ -1,4 +1,8 @@
 mod capture;
+mod queue;
+pub(crate) use queue::promote;
+mod context;
+pub(crate) use context::{previous_reference, PhotoScope};
 mod history;
 mod local;
 pub(crate) use capture::{
@@ -390,6 +394,35 @@ pub(crate) fn visual_detail(body: &str) -> bool {
     {
         return false;
     }
+    if previous_reference(t)
+        || [
+            "这是什么",
+            "这是啥",
+            "这啥",
+            "这张呢",
+            "这张图",
+            "这张图片",
+            "这个图",
+            "图里",
+            "图上",
+            "图片里",
+            "看看这个",
+            "这个是啥",
+            "图中",
+            "刚发那张",
+            "刚才那张",
+            "刚刚那张",
+            "刚才的图",
+            "刚发的图",
+            "我问的是右下角",
+            "我说的是右下角",
+            "最下面那一行",
+        ]
+        .iter()
+        .any(|word| t.contains(word))
+    {
+        return true;
+    }
     let asks = [
         "吗",
         "呢",
@@ -443,6 +476,19 @@ pub(crate) fn visual_detail(body: &str) -> bool {
         "在做什么",
         "表情",
         "动作",
+        "头上",
+        "身上",
+        "头顶",
+        "脸上",
+        "右下角",
+        "左下角",
+        "左上角",
+        "右上角",
+        "哪一行",
+        "哪个游戏",
+        "哪个动漫",
+        "什么角色",
+        "什么动物",
         "品种",
     ]
     .iter()
@@ -453,6 +499,7 @@ pub(crate) fn visual_detail(body: &str) -> bool {
             .any(|v| t.trim_end_matches(['呢', '呀', '啊', '?', '？']) == *v))
 }
 
+#[cfg(test)]
 fn caption_evidence(
     store: &Connection,
     ai: &Connection,
@@ -461,25 +508,18 @@ fn caption_evidence(
     range: std::ops::RangeInclusive<i64>,
     expected: Option<&str>,
 ) -> rusqlite::Result<bool> {
-    let mut q = store.prepare(
-        "SELECT message_uid,content_sha256 FROM messages
-        WHERE chat_username=?1 AND sender_display_name=?2 AND source_message_db='wechat_capture'
-        AND type_label='image' AND create_time BETWEEN ?3 AND ?4 LIMIT 2",
-    )?;
-    let mut rows = q.query(params![chat, sender, range.start(), range.end()])?;
-    let Some(row) = rows.next()? else {
-        return Ok(false);
-    };
-    let (id, sha) = (txt(row, 0), txt(row, 1));
-    if rows.next()?.is_some()
-        || id.is_empty()
-        || sha.len() != 64
-        || expected.is_some_and(|uid| uid != id)
-    {
-        return Ok(false);
+    PhotoScope {
+        chat,
+        sender,
+        range,
+        body: "",
+        expected,
+        anchor: None,
+        limit: 1,
+        paired: false,
     }
-    ai.query_row("SELECT summary FROM image_understanding_cache WHERE chat_username=?1 AND message_uid=?2 AND media_sha256=?3 ORDER BY updated_at DESC LIMIT 1",
-        params![chat,id,sha],|row|Ok(!stale_summary(&txt(row,0))))
+    .caption(store, ai)
+    .map(|v| v.is_some())
 }
 
 // The caller verifies the previous answered turn and the session window.
@@ -530,15 +570,18 @@ pub(crate) fn visual_followup(cfg: &Value, input: &Value) -> bool {
         return false;
     }
     let at = chrono::Utc::now().timestamp();
-    caption_evidence(
-        &store,
-        &ai,
-        &chat,
-        &sender,
-        at - clamp(cfg, "image_followup_seconds", 600, 30, 3600)..=at,
-        expected.as_deref(),
-    )
-    .unwrap_or(false)
+    PhotoScope {
+        chat: &chat,
+        sender: &sender,
+        range: at - clamp(cfg, "image_followup_seconds", 600, 30, 3600)..=at,
+        body: input["text"].as_str().unwrap_or(""),
+        expected: expected.as_deref(),
+        anchor: None,
+        limit: clamp(cfg, "image_context_limit", 3, 1, 8) as usize,
+        paired: input["image_context"].is_object(),
+    }
+    .caption(&store, &ai)
+    .is_ok_and(|v| v.is_some())
 }
 
 pub(crate) fn stale_summary(s: &str) -> bool {
@@ -1142,14 +1185,43 @@ async fn run_vision(
             );
         }
     }
+    let queued = Instant::now();
+    let _permit = if settings["local_slot"] == true {
+        let p = queue::enter(chat, &m.uid).await;
+        if queued.elapsed() >= Duration::from_millis(150) {
+            let sender = m.content.strip_suffix(":\n[图片]").unwrap_or_default();
+            crate::trace::emit(
+                &m.chat_name,
+                sender,
+                "vision",
+                "wait",
+                "已取得本地视觉执行位置",
+                queued.elapsed().as_millis() as u64,
+            );
+        }
+        let now = group_policy(s, chat).await?;
+        let current = image_settings(&crate::native_admin::config()?);
+        if (automatic && !group_enabled(&current, chat, &now))
+            || group_settings(&current, chat, &now)? != *settings
+        {
+            return Err("视觉等待期间设置已变化".into());
+        }
+        crate::skills::ensure_image()?;
+        Some(p)
+    } else {
+        None
+    };
     let t0 = Instant::now();
     let prompt = format!("{}\n{}", sv(settings, "prompt"), PROMPT);
     let local = use_local_ocr(settings);
     let raw = if local {
         ocr(&bytes).await?
+    } else if let Some((fast, brief)) = queue::profile(settings, &bytes) {
+        crate::skills::vision(s, &fast, &mime, &bytes, brief).await?
     } else {
         crate::skills::vision(s, settings, &mime, &bytes, &prompt).await?
     };
+    drop(_permit);
     let elapsed = t0.elapsed().as_millis() as i64;
     let (summary, tags) = if local {
         (raw, vec!["图片文字".to_string()])
@@ -1164,7 +1236,7 @@ async fn run_vision(
     } else {
         crate::skills::vision_model(settings)?
     };
-    let details = json!({"prompt_hash":caption_key(settings),"tags": tags, "resolve_method": "direct_media_message", "media_sha256": sha,
+    let details = json!({"prompt_hash":queue::key(settings,&bytes),"tags": tags, "resolve_method": "direct_media_message", "media_sha256": sha,
         "llm": {"model": model, "elapsed_ms": elapsed},
         "media": {"message_uid": m.uid, "type_label": m.type_label, "media_type": m.media_type, "media_path": m.media_path,
             "mime_type": mime, "width": m.width, "height": m.height, "status": m.status}});
@@ -1226,7 +1298,7 @@ fn cached_caption(
         crate::skills::vision_model(settings).ok()?
     };
     let sha = format!("{:x}", Sha256::digest(bytes));
-    let prompt = caption_key(settings);
+    let prompt = queue::key(settings, bytes);
     let summary:String=db.query_row(
         "SELECT summary FROM image_understanding_cache WHERE chat_username=?1 AND message_uid=?2
              AND media_sha256=?3 AND model=?4 AND prompt_hash=?5 ORDER BY updated_at DESC LIMIT 1",

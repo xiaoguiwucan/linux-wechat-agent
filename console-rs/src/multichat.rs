@@ -5,7 +5,9 @@ mod media;
 #[cfg(test)]
 mod tests;
 mod windows;
-pub(crate) use media::{image_question_wait, verified_late_image};
+pub(crate) use media::{
+    asks_about_picture, image_question_wait, photo_question, verified_late_image,
+};
 
 use crate::{
     burst::{Batch, Intervals, Options, Turn},

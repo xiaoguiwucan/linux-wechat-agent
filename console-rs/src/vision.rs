@@ -21,7 +21,8 @@ pub(crate) fn defaults(id: &str, config: &Value) -> Value {
         "direct_retry_limit":2,"direct_retry_seconds":45,"quote_direct":false,"quote_image":true,
         "room_isolation":true,"room_recovery_seconds":15,"recovery_pages":3,"feed_dedup_seconds":30,
         "natural_chat":true,"topic_interest":"","interest_bonus":12,"quiet_bonus":8,
-        "quiet_minutes":30,"answered_penalty":20})
+        "quiet_minutes":30,"answered_penalty":20,
+        "continuity_guard":true,"continuity_seconds":120,"semantic_followup":true,"casual_brevity":true,"recall_retries":2,"recall_retry_ms":80,"image_context_limit":3,"vision_fast":true,"vision_fast_tokens":64,"vision_priority":true,"vision_wait_seconds":45,"vision_slow_seconds":10,"missed_alerts":true,"reply_alert_seconds":45})
 }
 
 // Bound decoder memory and CPU separately from the model worker. Only
@@ -139,6 +140,17 @@ fn resolve(config: &Value, p: &Value) -> R<Value> {
     if let Some(v) = p.get("image_timeout_seconds") {
         set["timeout_seconds"] = v.clone();
     }
+    set["local_slot"] = json!(text(p, "image_engine") == "local_vlm");
+    set["vision_fast"] = json!(
+        set["local_slot"] == true
+            && p["vision_fast"] != false
+            && text(p, "image_prompt").trim().is_empty()
+    );
+    set["vision_fast_tokens"] = json!(p["vision_fast_tokens"]
+        .as_u64()
+        .unwrap_or(64)
+        .clamp(32, 160));
+    set["vision_priority"] = json!(p["vision_priority"] != false);
     if !text(p, "image_prompt").trim().is_empty() {
         set["prompt"] = p["image_prompt"].clone();
     }
@@ -170,6 +182,20 @@ pub(crate) fn runtime_key(k: &str) -> bool {
             | "quiet_bonus"
             | "quiet_minutes"
             | "answered_penalty"
+            | "continuity_guard"
+            | "continuity_seconds"
+            | "semantic_followup"
+            | "casual_brevity"
+            | "recall_retries"
+            | "recall_retry_ms"
+            | "image_context_limit"
+            | "vision_fast"
+            | "vision_fast_tokens"
+            | "vision_priority"
+            | "vision_wait_seconds"
+            | "vision_slow_seconds"
+            | "missed_alerts"
+            | "reply_alert_seconds"
     ) || ["image_", "recall_", "async_", "recovery_"]
         .iter()
         .any(|p| k.starts_with(p))

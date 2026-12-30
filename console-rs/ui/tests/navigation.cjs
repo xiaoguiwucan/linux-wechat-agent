@@ -189,7 +189,7 @@ async function main() {
         const expected = runtimeSettings.get(chat) || {}
         return json({
           chat,
-          version: '0.18.0 · 离线示例',
+          version: '0.19.0 · 离线示例',
           mode: 'auto',
           expected,
           settings: {
@@ -464,7 +464,7 @@ async function main() {
     assert.ok(!(await capture.isChecked()))
     for (const width of [320, 360, 768, 1130, 1440]) {
       await page.setViewportSize({ width, height: 800 })
-      for (const name of ['接话习惯', '原图与视觉', '长期记忆', '多群调度', '在线与补收', '诊断总览']) {
+      for (const name of ['连续对话', '接话习惯', '原图与视觉', '长期记忆', '多群调度', '在线与补收', '诊断总览']) {
         await click(name)
         const sw = await page.evaluate(() => document.documentElement.scrollWidth)
         assert.ok(sw <= width + 1, name + ' overflows ' + width + ' => ' + sw)
@@ -613,10 +613,71 @@ async function main() {
     await click('撤销')
     assert.equal(await num('重试有效期').inputValue(), '120')
     console.log('PASS  16 项独立参数、跨页校验、恢复默认值、切群保护和未提交重试设置')
+    await click('连续对话')
+    assert.ok(await sw('连续对话保护').isChecked())
+    const newSwitches = ['连续对话保护', '语义判断短追问', '自然短答', '记录疑似漏回']
+    for (const label of newSwitches) await sw(label).uncheck()
+    await setRange('连续对话保护时间', 10, 300, 120, 75)
+    await setRange('回复超时提醒', 5, 180, 45, 80)
+    await setRange('慢识别提醒', 2, 60, 10, 15)
+    await click('调整识别速度 →')
+    await sw('看图提问优先').uncheck()
+    await sw('简单图片快速识别').uncheck()
+    await setRange('快速识别输出上限', 32, 160, 64, 56)
+    await setRange('看图回复等待上限', 5, 90, 45, 60)
+    await page.getByText(/等待上限已达到/).waitFor()
+    await num('看图回复等待上限').fill('99')
+    await click('引擎与提示词')
+    await click('前往原图与视觉修正')
+    await page.waitForFunction(() => document.activeElement?.id === 'dx-vision_wait_seconds')
+    await num('看图回复等待上限').fill('35')
+    await click('长期记忆')
+    await setRange('记忆读取重试次数', 0, 3, 2, 0)
+    await setRange('记忆重试间隔', 20, 300, 80, 120)
+    await setRange('近期图片数量', 1, 8, 3, 5)
+    await save.click()
+    await page.waitForFunction(() => document.querySelector('.dx footer')?.innerText.includes('乙群'))
+    assert.deepEqual(patch.settings, {
+      continuity_guard: false,
+      semantic_followup: false,
+      casual_brevity: false,
+      missed_alerts: false,
+      continuity_seconds: 75,
+      reply_alert_seconds: 80,
+      vision_slow_seconds: 15,
+      vision_fast: false,
+      vision_priority: false,
+      vision_fast_tokens: 56,
+      vision_wait_seconds: 35,
+      recall_retries: 0,
+      recall_retry_ms: 120,
+      image_context_limit: 5,
+    })
+    await page.getByLabel('诊断群组').selectOption('甲群')
+    await page.waitForFunction(() => document.querySelector('.dx footer')?.innerText.includes('甲群'))
+    assert.equal(await num('近期图片数量').inputValue(), '3')
+    await click('连续对话')
+    for (const label of newSwitches) assert.ok(await sw(label).isChecked())
+    assert.equal(await num('连续对话保护时间').inputValue(), '120')
+    await preview('ui19-continuity', page.locator('.dx'))
+    await click('原图与视觉')
+    await click('速度与优先级')
+    assert.ok(await sw('简单图片快速识别').isChecked())
+    assert.ok(await sw('看图提问优先').isChecked())
+    await preview('ui19-vision', page.locator('.dx'))
+    await page.getByLabel('诊断群组').selectOption('乙群')
+    await page.waitForFunction(() => document.querySelector('.dx footer')?.innerText.includes('乙群'))
+    assert.equal(await num('看图回复等待上限').inputValue(), '35')
+    await click('连续对话')
+    assert.equal(await num('连续对话保护时间').inputValue(), '75')
+    console.log('PASS  连续对话、视觉速度、记忆读取与诊断提醒共 14 项设置，分群保存并跨分区定位校验')
     await click('消息处理追踪')
     const board = page.locator('.trace-page')
     const list = board.getByRole('list', { name: '事件列表' })
     const timeline = board.getByRole('list', { name: '同一追踪的阶段' })
+    await list.getByText('投递前发现草稿，已停止').waitFor()
+    assert.equal(await list.locator('li').count(), 3, 'no trace id must remain ungrouped')
+    await click('逐条事件')
     await list.getByText('完成图片分析').waitFor()
     assert.equal(traceChats.at(-1), '乙群')
     assert.doesNotMatch(await board.innerText(), /仅甲群可见的阶段|正在打开独立群窗口/)
@@ -667,6 +728,67 @@ async function main() {
     await page.locator('.hist-actions').getByText('消息处理追踪').click()
     await list.getByText('仅甲群可见的阶段').waitFor()
     console.log('PASS  消息追踪入口、分群参数、范围限制、跨群隔离、耗时、刷新重试和手机布局')
+    const latest = [
+      { stage: 'delivery', status: 'ok', detail: '微信已回显原生引用和正文', elapsed_ms: 840,
+        meta: { confirmed_by: 'native_quote_echo', quote_target: '小林' } },
+      { stage: 'reply', status: 'ok', detail: '已生成看图回复', elapsed_ms: 1280 },
+      { stage: 'decision', status: 'ok', detail: '已确认同一成员的看图追问', elapsed_ms: 410,
+        meta: { lane: 'passive', followup: true, session_state: 'engaged', image_request: true,
+          session_reason: '同一位群友接着补发了图片。', reason: '沿用上一轮对话，等待本图分析结果。',
+          recall_count: 2, recall_sources: ['dialogue', 'image'], decision_seq: 112, score: 0, threshold: 38,
+          skill_id: 'image-understanding', skill_status: 'success' } },
+      { stage: 'audit', status: 'warn', code: 'vision_slow', detail: '图片识别耗时超过本群提醒时长', elapsed_ms: 11200 },
+      { stage: 'vision', status: 'ok', detail: '完成识别并写入记忆', elapsed_ms: 11200 },
+      { stage: 'merge', status: 'ok', detail: '已合并同一位群友的图文', elapsed_ms: 990 },
+      { stage: 'receive', status: 'ok', detail: '接收图文提问', elapsed_ms: 0 },
+      { stage: 'audit', status: 'warn', code: 'image_unanswered', detail: '图片未回复，请核对处理状态' },
+      { stage: 'audit', status: 'warn', code: 'followup_skipped', detail: '追问被跳过，请检查本轮判定' },
+      { stage: 'decision', status: 'skip', detail: '本轮未触发回复', meta: { reason: '未达到本群门槛' } },
+      { stage: 'audit', status: 'warn', code: 'recall_failed', detail: '未能读取本群记忆' },
+      { stage: 'recall', status: 'error', detail: '索引繁忙，本轮继续接话' },
+    ].map((row, i) => ({
+      id: 24 - i,
+      at: new Date(Date.parse('2026-12-29T07:17:00Z') - i * 2600).toISOString(),
+      chat: '乙群',
+      sender: '小林',
+      trace_id: i <= 6 ? 'round-5' : i < 10 ? 'round-4' : 'round-3',
+      elapsed_ms: 0,
+      ...row,
+    }))
+    allEvents.unshift(...latest)
+    await click('刷新追踪')
+    const facts = board.getByLabel('判断依据与回显')
+    await facts.getByText(/被动回复.*连续追问/).waitFor()
+    assert.match(await facts.innerText(), /0 \/ 38/)
+    assert.match(await facts.innerText(), /历史对话、图片描述/)
+    assert.match(await facts.innerText(), /引用已回显 · 小林/)
+    assert.match(await facts.innerText(), /15.6 秒/)
+    assert.equal(await timeline.locator('li').count(), 7)
+    assert.equal(await board.getByRole('link', { name: /第 112 次决策/ }).getAttribute('href'),
+      '#automation?chat=' + encodeURIComponent('乙群') + '&decision=112')
+    await preview('ui19-traces', board)
+    for (const width of [320, 390, 768, 1180, 1440]) {
+      await page.setViewportSize({ width, height: 980 })
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), 'trace details overflow ' + width)
+    }
+    await board.locator('.tr-detail summary').click()
+    assert.ok(!await timeline.isVisible())
+    await board.locator('.tr-detail summary').click()
+    await board.getByRole('button', {name: /疑似漏回.*1/}).click()
+    assert.equal(await list.locator('li').count(), 1, 'multiple audit flags for one trace count once')
+    assert.equal(await timeline.locator('li').count(), 3)
+    await board.getByRole('button', {name: /记忆异常.*1/}).click()
+    assert.equal(await timeline.locator('li').count(), 2)
+    await board.getByRole('button', {name: /识图偏慢.*1/}).click()
+    await board.getByText('检查本群设置').click()
+    await num('看图回复等待上限').waitFor()
+    assert.equal(await page.getByLabel('诊断群组').inputValue(), '乙群')
+    await click('连续对话')
+    await click('查看本群提醒 ↗')
+    await timeline.getByText('图片识别耗时超过本群提醒时长').waitFor()
+    assert.equal(await page.getByLabel('处理阶段').inputValue(), 'audit')
+    assert.equal(await list.locator('li').count(), 3)
+    console.log('PASS  追踪按群与编号合并，疑似漏回、慢识别、记忆提醒、微信引用与判定详情')
     assert.deepEqual(errors, [])
     console.log('PASS  慢网下即时导航、分区读取、写后失效、失败重试、同名群隔离、原图归属与提取结果')
   } finally {

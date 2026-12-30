@@ -3,6 +3,9 @@
 use super::*;
 use chrono::{DateTime, Utc};
 use std::time::Instant;
+mod retry;
+#[cfg(test)]
+use retry::read;
 
 static READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 #[cfg(test)]
@@ -32,6 +35,9 @@ struct Query {
     now: i64,
     days: i64,
     image_window: i64,
+    image_limit: usize,
+    visual_thread: bool,
+    visual_anchor: Option<String>,
     current_photo: Option<String>,
     photo_blocked: bool,
     paired: bool,
@@ -64,12 +70,16 @@ impl Query {
             &input["image_context"],
         );
         let photo_blocked = claim.is_err()
+            || input["image_context"]["blocked"] == true
             || (paired
                 && (cfg["image_casual"] == false || input["sender"] != cfg["recall_sender"]));
         Self {
             paired,
             photo_blocked,
             current_photo: claim.ok().flatten(),
+            visual_thread: false,
+            visual_anchor: None,
+            image_limit: cfg["image_context_limit"].as_u64().unwrap_or(3).clamp(1, 8) as usize,
             chat: sv(&cfg["recall_chat_id"]),
             sender: sv(&cfg["recall_sender"]),
             body: clip(body, 256),
@@ -89,6 +99,12 @@ impl Query {
             min_score: cfg["recall_min_score_pct"].as_u64().unwrap_or(25),
             limit: cfg["recall_limit"].as_u64().unwrap_or(6).clamp(1, 12) as usize,
         }
+    }
+    fn focus(&self) -> bool {
+        self.paired
+            || self.visual_thread
+            || image_followup(&self.body)
+            || crate::photos::previous_reference(&self.body)
     }
     fn valid_time(&self, at: i64) -> bool {
         at > 0 && (self.now - self.days * DAY..=self.now).contains(&at)
@@ -138,49 +154,101 @@ pub(crate) async fn recall(cfg: &mut Value, input: &Value, d: &Value) -> Value {
     let Some(body) = crate::conversation::recall_query(cfg, input, d) else {
         return report("skipped", "简短问候无需历史记录", vec![]);
     };
-    let q = Query::new(cfg, input, &body, Utc::now().timestamp());
-    if q.chat.is_empty() || q.sender.is_empty() {
+    let mut q = Query::new(cfg, input, &body, Utc::now().timestamp());
+    let title = sv(&input["chat"]);
+    let workspace = crate::maintenance::is_workspace(&q.chat);
+    if q.chat.is_empty()
+        || q.sender.is_empty()
+        || (workspace
+            && (title.is_empty()
+                || crate::maintenance::workspace_id(&title) != q.chat
+                || input["sender"] != q.sender))
+    {
         return report("skipped", "尚未绑定唯一群组和发言人", vec![]);
     }
     if q.sources.is_empty() {
         return report("skipped", "本群未选择记忆来源", vec![]);
     }
-    let Ok(permit) = READERS.try_acquire() else {
-        return report("unavailable", "记忆检索繁忙，本轮继续接话", vec![]);
-    };
-    let worker = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        read(&crate::runtime(), &q)
-    });
-    match tokio::time::timeout(Duration::from_millis(450), worker).await {
-        Ok(Ok(Ok((context, items)))) if !items.is_empty() => {
-            cfg["memory_context"] = json!(context);
-            cfg["recall_ranked"] = json!(true);
-            report("hit", "已核对本群历史来源并按相关度排序", items)
+    // Reuse a specific previous row only if there is no fresh attachment.
+    // A title/author match alone cannot move a chained question to a later photo.
+    if !q.paired && d["visual_thread"] == true && input["interrupted"] != true {
+        q.visual_thread = true;
+        q.visual_anchor = d["visual_anchor"].as_str().map(str::to_owned);
+        if let Some(uid) = d["visual_row_uid"].as_str().filter(|s| !s.is_empty()) {
+            let context = json!({"uid":uid,"sender":q.sender});
+            if !matches!(crate::photos::followup_claim(&title,&q.sender,&context),
+                Ok(Some(id)) if q.current_photo.as_ref()==Some(&id))
+            {
+                q.photo_blocked = true;
+            }
         }
-        Ok(Ok(Ok(_))) => report("empty", "没有符合身份、时效和相关度要求的历史证据", vec![]),
-        Err(_) => report("unavailable", "记忆检索超时，本轮继续接话", vec![]),
-        _ => report(
-            "unavailable",
-            "群消息或记忆索引暂时不可读，本轮继续接话",
-            vec![],
-        ),
     }
+    let expected = q.current_photo.clone();
+    let focused = q.focus();
+    let (count, result) = retry::run(
+        crate::runtime(),
+        q,
+        cfg["recall_retries"].as_u64().unwrap_or(2),
+        cfg["recall_retry_ms"].as_u64().unwrap_or(80),
+    )
+    .await;
+    let (context, mut reply) = match result {
+        Ok(out) => {
+            // A new image can arrive between the first claim and a retry.
+            if focused
+                && out.items.iter().any(|v| v["kind"] == "image")
+                && crate::photos::followup_claim(
+                    &title,
+                    &sv(&input["sender"]),
+                    &input["image_context"],
+                ) != Ok(expected)
+            {
+                return report("skipped", "图片在核对期间已变化，未使用旧图", vec![]);
+            }
+            let mut reply = if out.items.is_empty() {
+                report("empty", "没有符合身份、时效和相关度要求的历史证据", vec![])
+            } else {
+                report(
+                    "hit",
+                    if count == 0 {
+                        "已核对本群历史来源并按相关度排序"
+                    } else {
+                        "重试后已核对本群历史来源"
+                    },
+                    out.items,
+                )
+            };
+            if let Some(w) = out.warning {
+                reply["warning"] = json!(w.reason());
+                reply["error_code"] = json!(w.code);
+                reply["error_stage"] = json!(w.stage);
+                crate::trace::emit(
+                    &title,
+                    &sv(&input["sender"]),
+                    "recall",
+                    "wait",
+                    &w.reason(),
+                    start.elapsed().as_millis() as u64,
+                );
+            }
+            (out.context, reply)
+        }
+        Err(e) => {
+            let mut reply = report("unavailable", &e.reason(), vec![]);
+            reply["error_code"] = json!(e.code);
+            reply["error_stage"] = json!(e.stage);
+            (String::new(), reply)
+        }
+    };
+    reply["retry_count"] = json!(count);
+    if reply["status"] == "hit" {
+        cfg["memory_context"] = json!(context);
+        cfg["recall_ranked"] = json!(true);
+    }
+    reply
 }
 
 type ResultList = rusqlite::Result<(String, Vec<Value>)>;
-fn read(root: &std::path::Path, q: &Query) -> ResultList {
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let mut ai = Connection::open_with_flags(root.join("ai-memory/ai_memory.sqlite"), flags)?;
-    let mut store =
-        Connection::open_with_flags(crate::maintenance::source_path(root, &q.chat), flags)?;
-    for db in [&ai, &store] {
-        db.busy_timeout(Duration::from_millis(80))?;
-    }
-    let a = ai.transaction()?;
-    let s = store.transaction()?;
-    retrieve(&a, &s, q)
-}
 
 struct Candidate {
     kind: &'static str,
@@ -241,28 +309,65 @@ fn image_followup(body: &str) -> bool {
         .iter()
         .any(|cue| text.contains(cue))
 }
-fn nearby_photo(store: &Connection, q: &Query) -> rusqlite::Result<Option<String>> {
-    if !crate::maintenance::is_workspace(&q.chat)
-        || !q.sources.contains("image")
-        || q.photo_blocked
-        || !(q.paired || image_followup(&q.body))
-    {
-        return Ok(None);
-    }
-    // Only a currently paired message can disambiguate two nearby
-    // photos. An unqualified follow-up still requires a unique candidate.
-    let paired = q.current_photo.as_deref().filter(|_| q.paired);
-    let id:Option<String>=store.query_row(
-        "SELECT CASE WHEN COUNT(*)=1 THEN MAX(message_uid) END FROM messages
-        WHERE chat_username=?1 AND sender_display_name=?2 AND type_label='image'
-        AND source_message_db='wechat_capture' AND create_time BETWEEN ?3 AND ?4 AND (?5 IS NULL OR message_uid=?5)",
-        params![q.chat, q.sender, q.now - q.image_window, q.now,paired],
-        |r| r.get(0),
-    )?;
-    Ok(id.filter(|uid| q.current_photo.as_ref().is_none_or(|v| v == uid)))
+#[cfg(test)]
+fn retrieve(ai: &Connection, store: &Connection, q: &Query) -> ResultList {
+    retrieve_checked(ai, store, q, &mut retry::ReadState::new())
 }
 
-fn retrieve(ai: &Connection, store: &Connection, q: &Query) -> ResultList {
+fn retrieve_checked(
+    ai: &Connection,
+    store: &Connection,
+    q: &Query,
+    state: &mut retry::ReadState,
+) -> ResultList {
+    // A precise visual reference has its own small verified query. It
+    // must not depend on a text index rebuild or leak other matching images.
+    if q.focus() && q.sources.contains("image") && crate::maintenance::is_workspace(&q.chat) {
+        state.stage = "图片记忆";
+        if q.photo_blocked {
+            return Ok((String::new(), vec![]));
+        }
+        let caption = crate::photos::PhotoScope {
+            chat: &q.chat,
+            sender: &q.sender,
+            body: &q.body,
+            expected: q.current_photo.as_deref(),
+            anchor: q.visual_anchor.as_deref(),
+            range: q.now - q.image_window..=q.now,
+            limit: q.image_limit,
+            paired: q.paired,
+        }
+        .caption(store, ai)?;
+        if let Some(v) = caption {
+            let text = match v.offset {
+                1 => format!("相对最新图的前一张，{}", v.summary),
+                2 => format!("倒数第三张，{}", v.summary),
+                n if n > 2 => format!("倒数第{}张，{}", n + 1, v.summary),
+                _ => v.summary,
+            };
+            let item = Candidate {
+                kind: "image",
+                id: v.id.clone(),
+                text,
+                at: v.at,
+                confidence: None,
+                semantic: 0.,
+                reviewed: false,
+            };
+            let (context, mut items) = rank_with_photo(q, vec![item], Some(&v.id));
+            if let Some(row) = items.first_mut() {
+                row["image_offset"] = json!(v.offset);
+                row["age_seconds"] = json!(q.now - v.at);
+            }
+            return Ok((context, items));
+        }
+        // Do not substitute unrelated descriptions when the matching
+        // original is pending, ambiguous or no longer in the time window.
+        if q.paired || q.visual_thread || crate::photos::previous_reference(&q.body) {
+            return Ok((String::new(), vec![]));
+        }
+    }
+    state.stage = "群消息库";
     let Some(schema) = source(store) else {
         return Err(rusqlite::Error::InvalidQuery);
     };
@@ -294,6 +399,7 @@ fn retrieve(ai: &Connection, store: &Connection, q: &Query) -> ResultList {
     // An edit, deletion or disable must also suppress the old raw passage.
     // This remains true when only raw dialogue retrieval has been enabled.
     let mut last_review = 0;
+    state.stage = "记忆复核记录";
     let mut reviews = ai.prepare(
         "SELECT before_json,coalesce(unixepoch(created_at),0) FROM ai_memory_review_events
         WHERE kind IN ('fact','person') AND action IN ('update','delete','disable')
@@ -306,6 +412,7 @@ fn retrieve(ai: &Connection, store: &Connection, q: &Query) -> ResultList {
         blocked.extend(ids(&sv(&before["source_message_uids"])));
     }
     let mut seen = HashSet::new();
+    state.stage = "事实记忆";
     let mut facts = ai.prepare(
         "SELECT fact_id,predicate,object,category,confidence,status,
         source_message_uids,reviewed_at IS NOT NULL FROM ai_facts
@@ -370,6 +477,7 @@ fn retrieve(ai: &Connection, store: &Connection, q: &Query) -> ResultList {
         });
     }
     if q.sources.contains("person") {
+        state.stage = "成员画像";
         let mut stmt = ai.prepare(
             "SELECT profile_id,traits_json,preferences_json,confidence,
             source_message_uids,evidence_json,reviewed_at IS NOT NULL
@@ -429,6 +537,7 @@ fn retrieve(ai: &Connection, store: &Connection, q: &Query) -> ResultList {
         }
     }
     if q.sources.contains("group") && group_recall(&q.body) {
+        state.stage = "群聊摘要";
         let mut stmt = ai.prepare(
             "SELECT summary,end_time,reviewed_at IS NOT NULL,coalesce(start_time,0) FROM ai_group_summaries
             WHERE chat_username=?1 AND status='active' AND message_count>0
@@ -462,9 +571,19 @@ fn retrieve(ai: &Connection, store: &Connection, q: &Query) -> ResultList {
             }
         }
     }
-    if q.sources.contains("image") {
+    if q.sources.contains("image") && !q.photo_blocked && !q.focus() {
+        state.stage = "图片记忆";
+        let mut verified = if crate::maintenance::is_workspace(&q.chat) {
+            Some(store.prepare(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE chat_username=?1 AND message_uid=?2
+                   AND sender_display_name=?3 AND source_message_db='wechat_capture'
+                   AND type_label='image' AND length(content_sha256)=64 AND content_sha256=?4)",
+            )?)
+        } else {
+            None
+        };
         let mut stmt = ai.prepare(
-            "SELECT message_uid,summary FROM image_understanding_cache
+            "SELECT message_uid,summary,media_sha256 FROM image_understanding_cache
             WHERE chat_username=?1 AND message_uid<>'' ORDER BY updated_at DESC LIMIT 200",
         )?;
         let mut rows = stmt.query([&q.chat])?;
@@ -472,9 +591,16 @@ fn retrieve(ai: &Connection, store: &Connection, q: &Query) -> ResultList {
         while let Some(r) = rows.next()? {
             let id = r.get::<_, String>(0)?;
             let text = r.get::<_, String>(1)?;
-            if crate::photos::stale_summary(&text) || !visited.insert(id.clone()) {
+            if crate::photos::stale_summary(&text) || visited.contains(&id) {
                 continue;
             }
+            if let Some(verify) = verified.as_mut() {
+                let sha = r.get::<_, String>(2)?;
+                if !verify.query_row(params![q.chat, id, q.sender, sha], |r| r.get::<_, bool>(0))? {
+                    continue;
+                }
+            }
+            visited.insert(id.clone());
             if let Some(m) = witness(&id, "image")? {
                 pool.push(Candidate {
                     kind: "image",
@@ -489,7 +615,21 @@ fn retrieve(ai: &Connection, store: &Connection, q: &Query) -> ResultList {
         }
     }
     if q.sources.contains("dialogue") {
-        let hits = crate::indexer::recall_dialogue(ai, &q.body, &q.chat, 48, q.days, &q.sender)?;
+        state.stage = "对话索引";
+        let hits =
+            match crate::indexer::recall_dialogue(ai, &q.body, &q.chat, 48, q.days, &q.sender) {
+                Ok(result) => result,
+                Err(e) => {
+                    let fault = retry::Failure::database(state.stage, &e);
+                    if matches!(fault.code, "busy" | "timeout" | "corrupt") {
+                        return Err(e);
+                    }
+                    // An optional unavailable index must not discard other
+                    // evidence or bypass corrections via unchecked raw text.
+                    state.warning = Some(fault);
+                    Value::Null
+                }
+            };
         for hit in arr(&hits["results"]) {
             let id = sv(&hit["chunk_uid"]);
             if blocked.contains(&id) {
@@ -508,8 +648,7 @@ fn retrieve(ai: &Connection, store: &Connection, q: &Query) -> ResultList {
             }
         }
     }
-    let nearby = nearby_photo(store, q)?;
-    Ok(rank_with_photo(q, pool, nearby.as_deref()))
+    Ok(rank_with_photo(q, pool, None))
 }
 
 fn canonical(text: &str) -> String {
@@ -700,7 +839,7 @@ mod tests {
         let chat = crate::maintenance::workspace_id("值班群");
         let source = Connection::open(crate::maintenance::source_path(root.path(), &chat)).unwrap();
         source.execute_batch("CREATE TABLE messages(message_uid TEXT PRIMARY KEY,chat_username TEXT,
-            sender_display_name TEXT,create_time INTEGER,message_content TEXT,type_label TEXT,source_message_db TEXT)").unwrap();
+            sender_display_name TEXT,create_time INTEGER,message_content TEXT,type_label TEXT,source_message_db TEXT,content_sha256 TEXT)").unwrap();
         let q = Query::new(
             &json!({"recall_chat_id":chat,"recall_sender":"张三"}),
             &json!({}),
@@ -712,7 +851,7 @@ mod tests {
     fn message(store: &Connection, q: &Query, id: &str, kind: &str, text: &str, seconds: i64) {
         store
             .execute(
-                "INSERT INTO messages VALUES(?1,?2,?3,?4,?5,?6,'workspace')",
+                "INSERT INTO messages VALUES(?1,?2,?3,?4,?5,?6,'workspace',hex(zeroblob(32)))",
                 params![id, q.chat, q.sender, q.now - seconds, text, kind],
             )
             .unwrap();
@@ -733,8 +872,8 @@ mod tests {
         q.body = "这是什么动物".into();
         q.sources.retain(|k| *k == "image");
         message(&source, &q, "first", "image", "[图片]", 60);
-        ai.execute("INSERT INTO image_understanding_cache(cache_key,message_uid,chat_username,summary,created_at,updated_at)
-             VALUES('first','first',?1,'户外有一只大狗','','')",[&q.chat]).unwrap();
+        ai.execute("INSERT INTO image_understanding_cache(cache_key,message_uid,chat_username,summary,created_at,updated_at,media_sha256)
+             VALUES('first','first',?1,'户外有一只大狗','','',hex(zeroblob(32)))",[&q.chat]).unwrap();
         assert!(retrieve(&ai, &source, &q).unwrap().1.is_empty());
         source
             .execute("UPDATE messages SET source_message_db='wechat_capture'", [])
@@ -783,8 +922,8 @@ mod tests {
         q.body = "刚才那只是什么".into();
         for (id, ts, desc) in [("first", 410, "第一张猫"), ("second", 300, "第二张狗")] {
             message(&source, &q, id, "image", "[图片]", ts);
-            ai.execute("INSERT INTO image_understanding_cache(cache_key,message_uid,chat_username,summary,created_at,updated_at)
-                 VALUES(?1,?1,?2,?3,'','')",params![id,q.chat,desc]).unwrap();
+            ai.execute("INSERT INTO image_understanding_cache(cache_key,message_uid,chat_username,summary,created_at,updated_at,media_sha256)
+                 VALUES(?1,?1,?2,?3,'','',hex(zeroblob(32)))",params![id,q.chat,desc]).unwrap();
         }
         source
             .execute("UPDATE messages SET source_message_db='wechat_capture'", [])
@@ -804,13 +943,213 @@ mod tests {
         assert!(retrieve(&ai, &source, &q).unwrap().1.is_empty());
     }
 
+    fn photo(
+        ai: &Connection,
+        source: &Connection,
+        q: &Query,
+        id: &str,
+        seconds: i64,
+        caption: &str,
+    ) {
+        message(source, q, id, "image", "[图片]", seconds);
+        source
+            .execute(
+                "UPDATE messages SET source_message_db='wechat_capture' WHERE message_uid=?1",
+                [id],
+            )
+            .unwrap();
+        ai.execute("INSERT INTO image_understanding_cache(cache_key,message_uid,chat_username,summary,created_at,updated_at,media_sha256)
+            VALUES(?1,?1,?2,?3,'','',hex(zeroblob(32)))",params![id,q.chat,caption]).unwrap();
+    }
+
+    #[test]
+    fn image_chain_tracks_same_sender_exact_summary_and_time_order() {
+        let (root, ai, source, mut q) = setup();
+        photo(&ai, &source, &q, "a", 200, "浅色小熊");
+        photo(&ai, &source, &q, "b", 35, "戴帽小猫");
+        q.sender = "同行者".into();
+        photo(&ai, &source, &q, "theirs", 20, "其他人发的灯");
+        q.sender = "张三".into();
+        q.current_photo = Some("b".into());
+        q.body = "他头上是啥".into();
+        let latest = read(root.path(), &q).unwrap();
+        assert!(
+            latest.0.contains("戴帽小猫")
+                && !latest.0.contains("小熊")
+                && !latest.0.contains("其他人")
+        );
+        assert_eq!(latest.1.len(), 1);
+        assert_eq!(latest.1[0]["image_offset"], 0);
+        q.body = "上一张呢".into();
+        let previous = read(root.path(), &q).unwrap();
+        assert!(previous.0.contains("浅色小熊") && !previous.0.contains("小猫"));
+        assert_eq!(previous.1[0]["image_offset"], 1);
+        q.visual_thread = true;
+        q.visual_anchor = Some(sv(&previous.1[0]["source_id"]));
+        q.body = "你确定吗".into();
+        assert_eq!(read(root.path(), &q).unwrap().0, previous.0);
+        q.body = "刚发这张图".into();
+        assert_eq!(read(root.path(), &q).unwrap().0, latest.0);
+        q.body = "看看上一张".into();
+        q.paired = true;
+        assert_eq!(read(root.path(), &q).unwrap().0, latest.0);
+        q.paired = false;
+        q.visual_anchor = Some(sv(&latest.1[0]["source_id"]));
+        assert_eq!(read(root.path(), &q).unwrap().0, previous.0);
+        q.image_limit = 1;
+        assert!(read(root.path(), &q).unwrap().1.is_empty());
+        q.image_limit = 3;
+        q.image_window = 90;
+        assert!(read(root.path(), &q).unwrap().1.is_empty());
+        q.body = "我说的是右下角".into();
+        q.visual_anchor = Some(sv(&previous.1[0]["source_id"]));
+        assert!(read(root.path(), &q).unwrap().1.is_empty());
+        q.image_window = 600;
+        q.visual_anchor = None;
+        ai.execute("UPDATE image_understanding_cache SET media_sha256=hex(randomblob(32)) WHERE message_uid='b'",[]).unwrap();
+        assert!(read(root.path(), &q).unwrap().1.is_empty());
+        ai.execute(
+            "DELETE FROM image_understanding_cache WHERE message_uid='b'",
+            [],
+        )
+        .unwrap();
+        assert!(read(root.path(), &q).unwrap().1.is_empty());
+        q.current_photo = Some("a".into());
+        assert!(read(root.path(), &q).unwrap().1.is_empty());
+        q.body = "第一张和第二张区别？".into();
+        assert!(read(root.path(), &q).unwrap().1.is_empty());
+    }
+
+    #[tokio::test]
+    async fn lock_retries_are_bounded_and_report_only_the_failed_stage() {
+        let (root, ai, _store, q) = setup();
+        ai.execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE;")
+            .unwrap();
+        // Windows may stall inside a lock probe before SQLite runs its
+        // busy callback. Give this test an independent deadline to verify
+        // the exact retry ceiling, then test the wall-clock cap below.
+        let (count, result) = retry::run_until(
+            root.path().to_owned(),
+            q,
+            2,
+            20,
+            Instant::now() + Duration::from_secs(6),
+        )
+        .await;
+        let error = result.err().unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(error.code, "busy");
+        assert_eq!(error.stage, "记忆库");
+        assert!(!error.reason().contains(root.path().to_str().unwrap()));
+        ai.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[tokio::test]
+    async fn deliberate_sqlite_contention_respects_wall_clock_budget() {
+        let (root, ai, _store, q) = setup();
+        ai.execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE;")
+            .unwrap();
+        let (count, result) = retry::run_until(
+            root.path().to_owned(),
+            q,
+            3,
+            300,
+            Instant::now() + Duration::from_millis(10),
+        )
+        .await;
+        assert_eq!(count, 0);
+        assert!(matches!(result.err().unwrap().code, "busy" | "timeout"));
+        ai.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[tokio::test]
+    async fn retry_zero_and_missing_schema_do_not_block_other_groups() {
+        let (root, _ai, store, q) = setup();
+        store
+            .execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE;")
+            .unwrap();
+        let (count, result) = retry::run_until(
+            root.path().to_owned(),
+            q,
+            0,
+            80,
+            Instant::now() + Duration::from_secs(3),
+        )
+        .await;
+        let error = result.err().unwrap();
+        assert_eq!((count, error.code, error.stage), (0, "busy", "群消息库"));
+        store.execute_batch("ROLLBACK").unwrap();
+        let (root, ai, _store, q) = setup();
+        ai.execute_batch("DROP TABLE ai_facts").unwrap();
+        let (count, result) = retry::run(root.path().to_owned(), q, 3, 80).await;
+        let error = result.err().unwrap();
+        assert_eq!((count, error.code, error.stage), (0, "schema", "事实记忆"));
+    }
+
+    #[test]
+    fn only_local_wal_sibling_enables_concurrent_read_during_write() {
+        let (root, ai, store, q) = setup();
+        index(&ai, &store, &q, "conv", 3);
+        let path = crate::maintenance::source_path(root.path(), &q.chat);
+        ai.execute_batch("PRAGMA journal_mode=DELETE").unwrap();
+        store.execute_batch("PRAGMA journal_mode=DELETE").unwrap();
+        prefer_local_wal(&ai, &path);
+        assert_eq!(
+            ai.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "delete"
+        );
+        store.execute_batch("PRAGMA journal_mode=WAL").unwrap();
+        prefer_local_wal(&ai, &path);
+        assert_eq!(
+            ai.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "wal"
+        );
+        ai.execute_batch("BEGIN EXCLUSIVE; DELETE FROM ai_vectors;")
+            .unwrap();
+        let (context, items) = read(root.path(), &q).unwrap();
+        assert!(context.contains("无糖") && items.len() == 1);
+        ai.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[tokio::test]
+    async fn optional_index_failure_keeps_separate_verified_vision_and_fact_evidence() {
+        let (root, mut ai, source, mut q) = setup();
+        index(&ai, &source, &q, "fact", 120);
+        let data = json!({"facts":[{"subject":"张三","predicate":"咖啡口味","object":"无糖","category":"preference","confidence":0.85,"source_message_uids":["fact"]}]});
+        persist(
+            &mut ai,
+            &q.chat,
+            "示例",
+            &data,
+            &load_messages(&source, &q.chat, 10).unwrap(),
+            "now",
+        )
+        .unwrap();
+        ai.execute_batch("DROP TABLE ai_vectors").unwrap();
+        let mut state = retry::ReadState::new();
+        assert!(retrieve_checked(&ai, &source, &q, &mut state)
+            .unwrap()
+            .0
+            .contains("无糖"));
+        assert_eq!(state.warning.unwrap().stage, "对话索引");
+        photo(&ai, &source, &q, "v", 2, "头像有帽子");
+        q.body = "他头上是啥".into();
+        let (count, result) = retry::run(root.path().to_owned(), q, 3, 20).await;
+        let result = result.unwrap();
+        assert_eq!(count, 0);
+        assert_eq!(result.warning, None);
+        assert!(result.context.contains("帽子") && !result.context.contains("无糖"));
+    }
+
     #[test]
     fn recall_rechecks_speaker_chat_current_message_and_captured_photos() {
         let (root, ai, source, mut q) = setup();
         for id in ["p", "foreign", "other", "manual", "stale"] {
             message(&source, &q, id, "image", "[图片]", 60);
-            ai.execute("INSERT INTO image_understanding_cache(cache_key,message_uid,chat_username,summary,created_at,updated_at)
-                VALUES(?1,?1,?2,?3,'','')",params![id,q.chat,format!("咖啡照片{id}")]).unwrap();
+            ai.execute("INSERT INTO image_understanding_cache(cache_key,message_uid,chat_username,summary,created_at,updated_at,media_sha256)
+                VALUES(?1,?1,?2,?3,'','',hex(zeroblob(32)))",params![id,q.chat,format!("咖啡照片{id}")]).unwrap();
         }
         source
             .execute_batch(

@@ -108,6 +108,19 @@ fn history_for(chat: &str, recent: &Value) -> Vec<Value> {
 }
 
 fn inherit_turn(row: &mut Value, src: &Value) {
+    for key in ["paired_image", "visual_row_uid"] {
+        if let Some(v) = src[key].as_str().filter(|s| {
+            s.len() == 67 && s.starts_with("rc_") && s[3..].bytes().all(|b| b.is_ascii_hexdigit())
+        }) {
+            row[key] = json!(v);
+        }
+    }
+    if let Some(id) = src["visual_anchor"]
+        .as_str()
+        .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        row["visual_anchor"] = json!(id);
+    }
     // History can also come from the simulator. Apply the same limits used by
     // the task extractor before the next turn reaches a model.
     for (k, n) in [("task_topic", 80), ("task_goal", 180)] {
@@ -134,6 +147,8 @@ fn inherit_turn(row: &mut Value, src: &Value) {
         "limited",
         "session_state",
         "help_request",
+        "image_request",
+        "visual_thread",
         "isolated_sender",
         "room_limited",
         "delivery",
@@ -310,6 +325,7 @@ pub async fn plan(
     let mut input = json!({"chat":chat,"text":body,"sender":sender,"self_mention":binding,
         "policy":policy,"image_context":newest["image_context"],"parts":newest["parts"],"merge_wait_ms":newest["merge_wait_ms"],
         "merge_reason":newest["merge_reason"],"merge_target_ms":newest["merge_target_ms"]});
+    input["image_request"] = json!(crate::multichat::photo_question(rule, newest));
     let mut scoped = cfg.clone();
     scope::enrich(&mut scoped, &config(s)?, chat, sender, binding, body)?;
     if scoped["sender_ambiguous"] == true && newest["parts"].as_array().is_some_and(|a| a.len() > 1)
@@ -326,6 +342,9 @@ pub async fn plan(
         threads::Source::Live { adjacent },
     );
     let mut output = conversation::classify(&s.models, &scoped, &input).await;
+    if input["image_request"] == true {
+        output["image_request"] = json!(true);
+    }
     if recheck && output["self_mention"] != true {
         output["decision"] = json!("silent");
         output["reason"] = json!("仅允许复核明确提及本人的消息");
@@ -353,7 +372,21 @@ pub async fn plan(
             Some(skill) => Ok(skill),
             None => {
                 output["recall"] = crate::memories::recall(&mut scoped, &input, &output).await;
-                compose(s, &scoped, &input, &output).await
+                output.as_object_mut().unwrap().remove("visual_anchor");
+                if let Some(items) = output["recall"]["items"].as_array() {
+                    let mut images = items.iter().filter(|v| v["kind"] == "image");
+                    if let Some(hit) = images.next().filter(|_| images.next().is_none()) {
+                        output["visual_anchor"] = hit["source_id"].clone();
+                    }
+                }
+                if input["image_context"].is_null()
+                    && (crate::photos::previous_reference(body) || output["visual_thread"] == true)
+                    && !output["visual_anchor"].is_string()
+                {
+                    Ok(json!({"reply":"这张我没对上，能再发一下吗？","send_delay_seconds":1.0}))
+                } else {
+                    compose(s, &scoped, &input, &output).await
+                }
             }
         };
         match response {
@@ -593,6 +626,11 @@ pub fn decision(v: &Value, chat: &str) -> Value {
         "skill_id",
         "skill_status",
         "skill_run_id",
+        "image_request",
+        "visual_thread",
+        "visual_row_uid",
+        "visual_anchor",
+        "continuity_kind",
         "recall",
         "semantic_candidate",
         "semantic_reason",

@@ -201,6 +201,59 @@ async fn await_photo(
     Ok(result)
 }
 
+// A question may clear the ordinary debounce timer while the sender is
+// picking an attachment. Only extend this wait after a confirmed same-user
+// exchange. Never delay a follow-up about an already anchored picture.
+fn awaiting_attachment(rule: &Rule, turn: &Turn, recent: &Value) -> bool {
+    let question = &turn.newest;
+    let body = text(question, "text");
+    if rule.mode != "auto"
+        || rule.strategy != "persona"
+        || direct(rule, question)
+        || rule.policy["continuity_guard"] == false
+        || rule.policy["image_capture"] != true
+        || rule.policy["image_analyze"] != true
+        || rule.policy["image_casual"] == false
+        || rule.policy["session_enabled"] == false
+        || rule.policy["merge_enabled"] == false
+        || rule.policy["cross_topic"] == false
+        || question["multiple_turns"] == true
+        || !question["image_context"].is_null()
+        || !question["quoted_target"].is_null()
+        || body.contains('@')
+        || !crate::multichat::asks_about_picture(body)
+        || crate::photos::previous_reference(body)
+    {
+        return false;
+    }
+    let mut rows = recent["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["chat"] == rule.chat && matches!(text(r, "kind"), "received" | "sent"));
+    let (Some(answer), Some(previous)) = (rows.next(), rows.next()) else {
+        return false;
+    };
+    let window = rule.policy["continuity_seconds"]
+        .as_i64()
+        .unwrap_or(120)
+        .min(rule.policy["followup_seconds"].as_i64().unwrap_or(0))
+        .min(rule.policy["session_seconds"].as_i64().unwrap_or(180));
+    let Ok(at) = chrono::DateTime::parse_from_rfc3339(text(answer, "time")) else {
+        return false;
+    };
+    answer["kind"] == "sent"
+        && previous["kind"] == "received"
+        && previous["delivery"] == "confirmed"
+        && answer["reply_to"].is_i64()
+        && answer["reply_to"] == previous["id"]
+        && !text(previous, "sender").is_empty()
+        && previous["sender"] == question["sender"]
+        && text(previous, "paired_image").is_empty()
+        && previous["visual_thread"] != true
+        && window > 0
+        && (0..=window).contains(&(chrono::Utc::now().timestamp() - at.timestamp()))
+}
 pub(super) async fn plan(
     s: &Arc<App>,
     rule: &Rule,
@@ -209,6 +262,34 @@ pub(super) async fn plan(
     epoch: u64,
     source: Source<'_>,
 ) -> R<(Value, Option<(Value, Turn)>)> {
+    if !source.recheck && awaiting_attachment(rule, turn, source.recent) {
+        let budget = image_budget(rule, turn, source.received);
+        if !budget.is_zero() {
+            let found = if at_cutoff(frame, turn) {
+                paired(rule, frame, frame, turn).map(|v| (frame.clone(), v))
+            } else {
+                await_photo(s, rule, frame, turn, epoch, budget).await?
+            };
+            if let Some((live, attached)) = found {
+                let d = jobs::plan(
+                    s,
+                    rule,
+                    epoch,
+                    policy::plan(
+                        s,
+                        rule,
+                        &attached.newest,
+                        source.recent,
+                        source.counts,
+                        false,
+                        &attached.transcript,
+                    ),
+                )
+                .await?;
+                return Ok((d, Some((live, attached))));
+            }
+        }
+    }
     let waiting = wait_for_image(rule, frame, turn);
     let mut newest = turn.newest.clone();
     if waiting {

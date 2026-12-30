@@ -148,6 +148,14 @@ pub(super) fn instruction(cfg: &Value, input: &Value, d: &Value) -> String {
     if enabled(cfg, "avoid_service_tone", true) {
         line.push_str("像平等的群友接话，省略客服式开场、自我介绍、敬语套话和邀约式结尾。不要反复叫名字或用固定的招呼。上下文已知的信息不用重复问，缺条件时只问缺的那一项，别加“发我就能帮你算”之类的尾巴。");
     }
+    if enabled(cfg, "casual_brevity", true) && !detailed && !offer {
+        line.push_str("短问只接一句有用的话，不重复对方的问题和上一轮的结论。顺着对方的语气聊，不硬加感叹、玩笑或反问。");
+        if d["visual_thread"] == true || d["image_request"] == true {
+            line.push_str("像一起看图那样说。只点出最显眼或被问到的细节，不逐项描述背景。看不出名字、出处或画面之外的事就直说拿不准。");
+        } else if d["continuity_kind"] == "answer" {
+            line.push_str("对方已经答了你刚才的问题，沿用这个答案往下说，不重复问。");
+        }
+    }
     if small_talk(cfg, input, d) {
         line.push_str("对方在随口寒暄，只说当下有没有空，简短自然。省略对方言、拟人动作、工作职责、等人聊天的表演性描写。");
     } else if short_salutation(cfg, input, d) {
@@ -213,7 +221,7 @@ pub(super) fn quick_greeting(cfg: &Value, input: &Value, d: &Value) -> Option<St
 }
 
 fn short_salutation(cfg: &Value, input: &Value, d: &Value) -> bool {
-    if !text(d, "task_goal").is_empty() || d["help_request"] == true {
+    if !text(d, "task_goal").is_empty() || d["help_request"] == true || d["visual_thread"] == true {
         return false;
     }
     let line = language::writer_text(cfg, input, d);

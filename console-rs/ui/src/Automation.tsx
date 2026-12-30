@@ -1058,7 +1058,9 @@ function deskTarget() {
   if (hash !== '#automation' && !hash.startsWith('#automation?')) return null
   const query = new URLSearchParams(hash.slice('#automation'.length))
   const view = deskPages.find(([id]) => id === query.get('view'))?.[0] ?? 'overview'
-  return { chat: query.get('chat') || '', view }
+  const seq = Number(query.get('decision'))
+  const decision = view === 'overview' && Number.isSafeInteger(seq) && seq > 0 ? String(seq) : undefined
+  return { chat: query.get('chat') || '', view, decision }
 }
 
 function syncDeskTarget(chat: string, view: DeskView) {
@@ -1077,6 +1079,7 @@ export function Automation({ live, overview, onChange, notify }: Props) {
   const [indexError, setIndexError] = useState('')
   const [selected, setSelected] = useState('')
   const [view, setView] = useState<DeskView>('overview')
+  const [traceTarget, setTraceTarget] = useState<{ chat: string; decision: string }>()
   const [requested, setRequested] = useState(() =>
     window.location.hash.startsWith('#automation?') ? deskTarget() : null,
   )
@@ -1239,8 +1242,10 @@ export function Automation({ live, overview, onChange, notify }: Props) {
       syncDeskTarget(saved.chat, view)
       return false
     }
-    if (!requested)
+    if (!requested) {
+      setTraceTarget(undefined)
       syncDeskTarget(rule.chat, rule.strategy === 'simple' && view !== 'records' ? 'overview' : view)
+    }
     if (roster.current) roster.current.open = false
     dialog.current?.close()
     setSelected(rule.chat)
@@ -1268,6 +1273,7 @@ export function Automation({ live, overview, onChange, notify }: Props) {
       return
     }
     if (match && match.chat !== edit.chat && !selectRule(match)) return
+    setTraceTarget(match && requested.decision ? { chat: match.chat, decision: requested.decision } : undefined)
     const rule = match && match.chat !== edit.chat ? match : !dirty ? remote : edit
     if (requested.view === 'simulate' && rule.strategy !== 'persona') {
       notify('接话模拟需要先选择「人格与评分」。')
@@ -1716,7 +1722,8 @@ export function Automation({ live, overview, onChange, notify }: Props) {
               ))}
             </div>
             <SessionPanel
-              key={edit.chat}
+              key={JSON.stringify([edit.chat, traceTarget?.decision])}
+              decision={traceTarget?.chat === edit.chat ? traceTarget.decision : undefined}
               feed={feed}
               describe={(d) => reasons[d.reason] || d.reason || '未记录判定原因'}
               jump={(id) => moveTo(id === 'au-scenarios' ? 'simulate' : 'settings', id)}

@@ -273,19 +273,31 @@ const roundKey = (d: Decision) =>
   d.seq != null ? String(d.seq) : JSON.stringify([d.time, d.sender, d.message])
 
 export function SessionPanel({
+  decision,
   feed,
   describe,
   jump,
 }: {
+  decision?: string
   feed: FeedState
   describe: (row: Decision) => string
   jump: (id: 'au-rhythm' | 'au-scenarios' | 'au-people') => void
 }) {
   const { chat, items, error, retry, queue } = feed
   const item = queue?.item
-  const [pin, setPin] = useState<string>()
+  const [pin, setPin] = useState<string | undefined>(decision)
   const timeline = useRef<HTMLOListElement>(null)
-  const rounds = items?.slice(0, 12) ?? []
+  const rounds = items?.slice(0, decision ? 60 : 12) ?? []
+  const tracePending = decision && pin === decision
+  const missing = tracePending && items && !items.some((d) => d.seq != null && String(d.seq) === decision)
+  const navigated = useRef(false)
+  useEffect(() => {
+    if (!tracePending || !items || navigated.current || missing) return
+    const el = timeline.current?.querySelector('button[aria-pressed="true"]')
+    if (!el) return
+    el.scrollIntoView({ block: 'nearest'})
+    navigated.current = true
+  }, [tracePending, items, missing])
   const index = pin
     ? Math.max(
         0,
@@ -334,6 +346,11 @@ export function SessionPanel({
         </div>
       ) : !items ? (
         <p className="as-empty">正在读取会话…</p>
+      ) : missing ? (
+        <div className="as-notice" role="status">
+          近期判定中未找到第 {decision} 次决策。
+          <button type="button" onClick={() => setPin(undefined)}>查看最新判定</button>
+        </div>
       ) : !current ? (
         <p className="as-empty">本群还没有判定。收到新消息后，这里会展示接话路径。可先模拟不同场景。</p>
       ) : (
@@ -389,7 +406,7 @@ export function SessionPanel({
           <div className="as-picked">
             <div className="as-caption">
               <span>
-                {index === 0 ? '最新判定' : '第 ' + (index + 1) + ' 轮'} ·{' '}
+                {tracePending ? '第 ' + decision + ' 次决策' : index === 0 ? '最新判定' : '第 ' + (index + 1) + ' 轮'} ·{' '}
                 {stamp(current.time) !== '—' ? timeLabel(current.time) : '时间未记录'}
               </span>
               <span>回复路径</span>

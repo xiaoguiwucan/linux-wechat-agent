@@ -15,6 +15,46 @@ fn active() -> Value {
     json!({"lane":"active","decision":"reply"})
 }
 
+#[tokio::test]
+async fn interleaved_photos_use_only_the_speakers_confirmed_thread_and_a_native_quote() {
+    let model = crate::models::Models::offline(std::path::PathBuf::new());
+    let make = |name: &str, id: i64, tag: &str, age: u64| {
+        let mut question = q(name, "看看这是啥", age + 4);
+        question["id"] = json!(id);
+        question["delivery"] = json!("confirmed");
+        question["decision"] = json!("reply");
+        question["session_state"] = json!("engaged");
+        question["lane"] = json!("passive");
+        question["paired_image"] = json!(format!("rc_{}", tag.repeat(64)));
+        let mut echo = a("这是张游戏截图", age);
+        echo["reply_to"] = json!(id);
+        echo["lane"] = json!("passive");
+        [question, echo]
+    };
+    let [first, reply] = make("青鸟", 1, "a", 14);
+    let [second, reply2] = make("白鹭", 2, "b", 6);
+    let rows = [first, reply, second, reply2];
+    let mut cfg = json!({"parallel_limit":2,"image_capture":true,"image_analyze":true});
+    for (who, tag, native) in [
+        ("青鸟", "a", true),
+        ("白鹭", "b", false),
+        ("旁观", "", true),
+    ] {
+        let mut i = input(who, "他头上是啥");
+        prepare(&mut cfg, &mut i, &rows, Source::Live { adjacent: !native });
+        let mut d = crate::conversation::classify(&model, &cfg, &i).await;
+        apply(&cfg, &i, &mut d);
+        if tag.is_empty() {
+            assert_ne!(d["lane"], "passive");
+            assert!(d["visual_row_uid"].is_null());
+        } else {
+            assert_eq!(d["lane"], "passive", "{d}");
+            assert_eq!(d["visual_row_uid"], format!("rc_{}", tag.repeat(64)));
+            assert_eq!(d["require_quote"], native);
+        }
+    }
+}
+
 async fn pair(store: &Store, name: &str, trigger: &str, answer: &str) {
     let chat = "测试群".to_owned();
     store

@@ -147,3 +147,46 @@ fn the_first_poll_just_outside_the_merge_timer_can_already_have_the_image() {
     turn.newest["merge_wait_ms"] = json!(30001);
     assert_eq!(image_budget(&rule, &turn, Instant::now()), Duration::ZERO);
 }
+
+#[test]
+fn delayed_unmentioned_photo_requires_an_unbroken_receipt_and_named_speaker() {
+    let (mut r, _, mut turn, _) = sample();
+    r.policy["followup_seconds"] = json!(180);
+    let now = chrono::Utc::now().to_rfc3339();
+    let recent = json!({"items":[{"chat":r.chat,"kind":"sent","time":now,"reply_to":5},
+        {"chat":r.chat,"kind":"received","id":5,"sender":"方方","delivery":"confirmed"}]});
+    turn.newest["text"] = json!("看看这个是啥");
+    assert!(awaiting_attachment(&r, &turn, &recent));
+    for (key, val) in [
+        ("sender", json!("另一位")),
+        ("delivery", json!("uncertain")),
+        ("id", json!(4)),
+        ("paired_image", json!("first")),
+    ] {
+        let mut changed = recent.clone();
+        changed["items"][1][key] = val;
+        assert!(!awaiting_attachment(&r, &turn, &changed));
+    }
+    turn.newest["text"] = json!("明天几点出发？");
+    assert!(!awaiting_attachment(&r, &turn, &recent));
+    turn.newest["text"] = json!("看看这是啥");
+    r.policy["continuity_guard"] = json!(false);
+    assert!(!awaiting_attachment(&r, &turn, &recent));
+}
+
+#[test]
+fn explicit_mention_about_an_existing_picture_does_not_wait_for_new_media() {
+    let (rule, mut frame, mut turn, _) = sample();
+    for (body, wait) in [
+        ("@蒲草 上一张图片里写了什么？", false),
+        ("@蒲草 刚才那张图里写的是哪几个字？", false),
+        ("@蒲草 看看刚发的图片", false),
+        ("@蒲草 帮我看看这张图", true),
+    ] {
+        frame["messages"][1]["text"] = json!(body);
+        turn.newest["text"] = json!(body);
+        turn.newest["parts"] = json!([body]);
+        assert!(direct(&rule, &turn.newest));
+        assert_eq!(wait_for_image(&rule, &frame, &turn), wait, "{body}");
+    }
+}

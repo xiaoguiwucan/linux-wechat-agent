@@ -123,7 +123,16 @@ pub fn validate_policy(value: &Value) -> R<()> {
         let valid = match key.as_str() {
             "image_capture" | "image_analyze" | "image_casual" | "window_monitor"
             | "trace_enabled" | "quote_direct" | "quote_image" | "room_isolation"
-            | "natural_chat" => v.is_boolean(),
+            | "natural_chat" | "continuity_guard" | "semantic_followup" | "casual_brevity"
+            | "vision_fast" | "vision_priority" | "missed_alerts" => v.is_boolean(),
+            "continuity_seconds" => v.as_u64().is_some_and(|n| (10..=300).contains(&n)),
+            "recall_retries" => v.as_u64().is_some_and(|n| n <= 3),
+            "recall_retry_ms" => v.as_u64().is_some_and(|n| (20..=300).contains(&n)),
+            "image_context_limit" => v.as_u64().is_some_and(|n| (1..=8).contains(&n)),
+            "vision_fast_tokens" => v.as_u64().is_some_and(|n| (32..=160).contains(&n)),
+            "vision_wait_seconds" => v.as_u64().is_some_and(|n| (5..=90).contains(&n)),
+            "vision_slow_seconds" => v.as_u64().is_some_and(|n| (2..=60).contains(&n)),
+            "reply_alert_seconds" => v.as_u64().is_some_and(|n| (5..=180).contains(&n)),
             "image_question_wait_ms" => v.as_u64().is_some_and(|n| (1000..=30000).contains(&n)),
             "image_late_seconds" | "room_recovery_seconds" => {
                 v.as_u64().is_some_and(|n| (5..=120).contains(&n))
@@ -504,10 +513,10 @@ impl Store {
                      AND json_extract(d.detail,'$.delivery')='pending')",params![id,chat],|r|r.get::<_,bool>(0))?;
                 // A manual native quote may have answered this question
                 // while an automatic worker was waiting for its photo.
-                if mode=="auto" && lane=="direct" && tx.query_row(
+                if mode=="auto" && tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM direct_inbounds b WHERE b.request_id=?1
-                         AND (NOT ?2 OR EXISTS(SELECT 1 FROM sent_links WHERE record_seq=b.record_seq)))",
-                    params![id,direct],|r|r.get::<_,bool>(0))? {
+                         AND ((?3 AND NOT ?2) OR EXISTS(SELECT 1 FROM sent_links WHERE record_seq=b.record_seq)))",
+                    params![id,direct,lane=="direct"],|r|r.get::<_,bool>(0))? {
                     return Ok(false);
                 }
                 let inserted = tx.execute(
@@ -640,7 +649,7 @@ impl Store {
     }
     // A decision is linked to the exact inbound row and, separately, to
     // the delivery receipt. An old decision can never claim a newer send.
-    pub async fn log_decision(&self, chat: String, mut detail: Value) -> R<()> {
+    pub async fn log_decision(&self, chat: String, mut detail: Value) -> R<i64> {
         self.run(move |c| {
             let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let id=detail.as_object_mut().and_then(|d|d.remove("request_id"));
@@ -658,7 +667,8 @@ impl Store {
                 tx.execute("UPDATE decision_links SET record_seq=NULL WHERE record_seq=?1",[inbound])?;
             }
             tx.execute("INSERT INTO decision_links(decision_seq,record_seq,request_id) VALUES(?1,?2,?3)",params![decision_seq,seq,id])?;
-            tx.commit()
+            tx.commit()?;
+            Ok(decision_seq)
         }).await
     }
 
@@ -758,7 +768,7 @@ impl Store {
                 });
                 if let Some(raw)=r.get::<_,Option<String>>(6)?{
                     if let Ok(detail)=serde_json::from_str::<Value>(&raw){
-                        for key in ["lane","decision","addressee","topic","session_state","limited","parts","paired_image","help_request","task_topic","task_goal","task_constraints","delivery","isolated_sender","room_limited"] {
+                        for key in ["lane","decision","addressee","topic","session_state","limited","parts","paired_image","visual_thread","image_request","visual_row_uid","visual_anchor","help_request","task_topic","task_goal","task_constraints","delivery","isolated_sender","room_limited"] {
                             if let Some(value)=detail.get(key){row[key]=value.clone();}
                         }
                     }

@@ -73,6 +73,10 @@ fn stable_id(parts: &[&str]) -> String {
     format!("{:x}", hash.finalize())
 }
 
+pub(crate) fn photo_source_id(chat: &str, uid: &str) -> String {
+    stable_id(&[chat, "image", uid])[..16].to_owned()
+}
+
 fn ai_path() -> PathBuf {
     crate::runtime().join("ai-memory").join("ai_memory.sqlite")
 }
@@ -129,7 +133,34 @@ fn open() -> Result<Connection, String> {
 
 /// 启动时调用，创建/升级记忆库结构。
 pub fn init() -> Result<(), String> {
-    open().map(|_| ())
+    let db = open()?;
+    // The local projection and the AI index are shared by the workspace and
+    // the indexer. Follow the sibling database only where WAL already works.
+    // A legacy mount or a concurrent migration may require the old journal.
+    if std::env::var("WORKSPACE_READ_ONLY_TEST").as_deref() != Ok("1") {
+        prefer_local_wal(&db, &crate::runtime().join(crate::maintenance::WORKSPACE));
+    }
+    Ok(())
+}
+
+fn prefer_local_wal(db: &Connection, sibling: &std::path::Path) {
+    let mode = |conn: &Connection| {
+        conn.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))
+    };
+    if !mode(db).is_ok_and(|v| v.eq_ignore_ascii_case("delete")) {
+        return;
+    }
+    let Ok(projection) = Connection::open_with_flags(sibling, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return;
+    };
+    if mode(&projection).is_ok_and(|v| v.eq_ignore_ascii_case("wal"))
+        && !db
+            .query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0))
+            .is_ok_and(|v| v.eq_ignore_ascii_case("wal"))
+    {
+        tracing::warn!("记忆库保留原日志模式，读取冲突时按群设置重试");
+    }
 }
 
 fn rows(c: &Connection, sql: &str, p: &[SqlV]) -> Result<Vec<Row>, String> {

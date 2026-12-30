@@ -275,7 +275,7 @@ pub(crate) fn recall_query(cfg: &Value, input: &Value, d: &Value) -> Option<Stri
     if body.trim().is_empty()
         || body == "[群友刚点名叫你]"
         || language::greeting(&body)
-        || language::social_question(&body)
+        || (d["visual_thread"] != true && language::social_question(&body))
     {
         None
     } else {
@@ -342,7 +342,7 @@ pub(super) fn writer_input(cfg: &Value, input: &Value, d: &Value, seed: &[u8; 16
     }
     let greeting = language::greeting(body) || body == "[群友刚点名叫你]";
     let memory = if greeting
-        || language::social_question(body)
+        || (d["visual_thread"] != true && language::social_question(body))
         || (d["self_mention"] == true
             && d["topic"] == "new"
             && cfg["recall_ranked"] != true

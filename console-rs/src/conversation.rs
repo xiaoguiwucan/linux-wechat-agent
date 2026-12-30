@@ -1,6 +1,7 @@
 //! Native conversation policy. A decision never performs a desktop action.
 //! Rate limits, eligibility and the final desktop check belong to the caller.
 //! Only a verified exact self mention can select the direct lane.
+mod continuity;
 mod language;
 mod natural;
 mod participation;
@@ -8,6 +9,8 @@ pub(crate) use participation::signals;
 mod session;
 mod task;
 pub(crate) use task::departure::commute;
+#[cfg(test)]
+mod continuity_tests;
 #[cfg(test)]
 mod tests;
 mod voice;
@@ -276,6 +279,10 @@ fn apply_verdict(
     if v.addressee == "other" || v.addressee == "unclear" {
         session::mark(result, "interrupted", "语义判断没有确认本次对话对象");
         result["reason"] = json!("对话对象是其他成员或不明确");
+    } else if result["semantic_reason"] == continuity::SEMANTIC
+        && (!allow_followup || v.addressee != "assistant" || v.topic != "same")
+    {
+        result["reason"] = json!("未能确认仍在承接同一对话，本次不插话");
     } else if result["semantic_reason"] == CAPABILITY
         && (!allow_followup || v.addressee != "assistant" || v.topic == "unclear")
     {
@@ -368,7 +375,9 @@ fn local(cfg: &Value, input: &Value) -> Value {
     if call == Call::None && (cfg["enabled"] == false || cfg["auto_reply_enabled"] == false) {
         return stop(out, "仅回应明确称呼助手的消息");
     }
-    if language::unsupported(body) && call != Call::Direct {
+    let paired = continuity::paired(cfg, input);
+    out["image_request"] = json!(paired);
+    if language::unsupported(body, paired) && call != Call::Direct {
         return stop(out, "需要专用技能，普通文字接话不执行该操作");
     }
     if call != Call::Direct
@@ -382,6 +391,7 @@ fn local(cfg: &Value, input: &Value) -> Value {
     let current = task::Input::read(cfg, input, call);
     let turn = Session::from_input(cfg, input, &current);
     turn.describe(&mut out);
+    let cue = continuity::probe(cfg, input, turn.link, body, &mut out);
     let overlap = turn.overlap(body);
     let (score, hits) = score(cfg, body, call, rows, age, overlap);
     out["score"] = json!(score);
@@ -445,6 +455,32 @@ fn local(cfg: &Value, input: &Value) -> Value {
         session::mark(&mut out, "closed", "收到确认、致谢或告别，不再延长对话");
         return stop(out, "简短确认或对话已结束");
     }
+    if input["image_context"].is_object()
+        && !paired
+        && (input["image_context"]["blocked"] == true
+            || input["image_context"]["sender"] != input["sender"])
+    {
+        session::mark(
+            &mut out,
+            "interrupted",
+            "不能将图片唯一归给这位群友，未使用其他图片",
+        );
+        return stop(out, "图片归属不明确，不接管图文对话");
+    }
+    // An explicit request about this sender's new photo can change the
+    // subject without losing the recipient. Never grant direct priority.
+    if cue == Some("image") {
+        let reason = "刚回复过同一位群友，已核对本轮图文，等待本图结果再答";
+        out["source"] = json!("followup");
+        out["lane"] = json!("passive");
+        out["decision"] = json!("reply");
+        out["addressee"] = json!("assistant");
+        out["followup"] = json!(true);
+        out["topic"] = json!("new");
+        out["continuity_kind"] = json!("image");
+        session::mark(&mut out, "engaged", reason);
+        return stop(out, reason);
+    }
     let greeting = language::greeting(body);
     let task_transition = turn.transition && current.goal.is_some() && turn.task.is_none();
     let rel = if task_transition {
@@ -452,12 +488,15 @@ fn local(cfg: &Value, input: &Value) -> Value {
     } else {
         turn.relation(cfg, body)
     };
-    let rel = if rel != Relation::Same
-        && !task_transition
-        && turn.link == Link::Answered
-        && !current.public
-        && !language::public_help(body)
-        && crate::photos::visual_followup(cfg, input)
+    let rel = if matches!(cue, Some("visual" | "correction" | "answer"))
+        || (rel != Relation::Same
+            && !task_transition
+            && turn.link == Link::Answered
+            && !current.public
+            && !language::public_help(body)
+            && !input["image_context"].is_object()
+            && continuity::asks_about_photo(body)
+            && crate::photos::visual_followup(cfg, input))
     {
         Relation::Same
     } else {
@@ -494,7 +533,17 @@ fn local(cfg: &Value, input: &Value) -> Value {
         out["decision"] = json!("reply");
         out["addressee"] = json!("assistant");
         out["followup"] = json!(true);
-        let (state, reason) = if task_transition {
+        let (state, reason) = if let Some(kind @ ("visual" | "correction" | "answer")) = cue {
+            out["continuity_kind"] = json!(kind);
+            (
+                "engaged",
+                match kind {
+                    "visual" => "同一成员追问上一张图片，按本群原图标识核对",
+                    "answer" => "同一成员正在回答刚才的问题",
+                    _ => "同一成员补充或纠正刚才的条件",
+                },
+            )
+        } else if task_transition {
             ("engaged", "同一成员在已确认的对话中提出了具体任务")
         } else if turn.link == Link::PendingAssistant {
             ("pending", "同一成员在等待答复时补充了条件")
@@ -582,6 +631,17 @@ fn local(cfg: &Value, input: &Value) -> Value {
     {
         out["semantic_candidate"] = json!(true);
         out["semantic_reason"] = json!(task::IMPLICIT);
+    } else if cue == Some("semantic")
+        && !replies
+        && !help
+        && !pending_help
+        && !current.public
+        && score < number(cfg, "semantic_low", 20) as i64
+    {
+        out["continuity_kind"] = json!("semantic");
+        out["semantic_candidate"] = json!(true);
+        out["semantic_reason"] = json!(continuity::SEMANTIC);
+        return stop(out, continuity::SEMANTIC);
     } else if cfg["semantic"] == true
         && (number(cfg, "semantic_low", 20) as i64..=number(cfg, "semantic_high", 64) as i64)
             .contains(&score)
@@ -607,14 +667,17 @@ pub(crate) async fn classify(models: &Models, cfg: &Value, input: &Value) -> Val
     let prompt = voice::router_input(cfg, input);
     let implicit = decision["semantic_reason"] == task::IMPLICIT;
     let capability = decision["semantic_reason"] == CAPABILITY;
+    let continuity = decision["semantic_reason"] == continuity::SEMANTIC;
     let mut system = if implicit {
         format!("{ROUTER}{TASK_ROUTER}")
     } else if capability {
         format!("{ROUTER}{CAPABILITY_ROUTER}")
+    } else if continuity {
+        format!("{ROUTER}{}", continuity::ROUTER)
     } else {
         ROUTER.to_owned()
     };
-    if cfg["natural_chat"] == true && decision["lane"] == "active" {
+    if cfg["natural_chat"] == true && decision["lane"] == "active" && !continuity {
         system.push_str(" 面向全群公开问经验、工具选型或具体做法时，有简短可用的帮助才接话。两人互相接梗、晒进度、单纯感叹或已解决的问题不抢话。");
         if input["answered_nearby"] == true {
             system.push_str(
@@ -639,6 +702,7 @@ pub(crate) async fn classify(models: &Models, cfg: &Value, input: &Value) -> Val
     .and_then(|v| verdict(text(&v, "text")));
     let eligible = implicit
         || capability
+        || continuity
         || (decision["topic"] == "unclear"
             && decision["help_request"] != true
             && matches!(

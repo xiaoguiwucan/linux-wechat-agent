@@ -227,42 +227,42 @@ pub(super) fn ending(body: &str) -> bool {
         })
 }
 
-pub(super) fn unsupported(body: &str) -> bool {
-    matches!(
-        body,
-        "[图片]"
-            | "[文件]"
-            | "[视频]"
-            | "[语音]"
-            | "[动画表情]"
-            | "[表情]"
-            | "[Image]"
-            | "[Voice]"
-            | "[Video]"
-            | "[Sticker]"
-    ) || contains(
-        &body.to_lowercase(),
-        &[
-            "http://",
-            "https://",
-            "识图",
-            "群聊日报",
-            "群日报",
-            "总结今天的群聊",
-            "帮我发一张",
-            "帮我发文件",
-            "发个表情包",
-            "请转发",
-            "帮我转发",
-            "帮我提醒",
-            "帮我艾特",
-            "联网搜",
-            "联网查",
-            "搜一下",
-            "上网查",
-            "看这张图",
-        ],
-    )
+pub(super) fn unsupported(body: &str, paired: bool) -> bool {
+    (!paired && contains(body, &["识图", "看这张图"]))
+        || matches!(
+            body,
+            "[图片]"
+                | "[文件]"
+                | "[视频]"
+                | "[语音]"
+                | "[动画表情]"
+                | "[表情]"
+                | "[Image]"
+                | "[Voice]"
+                | "[Video]"
+                | "[Sticker]"
+        )
+        || contains(
+            &body.to_lowercase(),
+            &[
+                "http://",
+                "https://",
+                "群聊日报",
+                "群日报",
+                "总结今天的群聊",
+                "帮我发一张",
+                "帮我发文件",
+                "发个表情包",
+                "请转发",
+                "帮我转发",
+                "帮我提醒",
+                "帮我艾特",
+                "联网搜",
+                "联网查",
+                "搜一下",
+                "上网查",
+            ],
+        )
 }
 
 pub(super) fn question(body: &str) -> bool {

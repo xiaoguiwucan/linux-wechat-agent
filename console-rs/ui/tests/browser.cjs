@@ -1095,6 +1095,10 @@ async function browserTest() {
       quote_image: false, quote_direct: true, feed_dedup_seconds: 18, natural_chat: false,
       topic_interest: '', interest_bonus: 4, quiet_minutes: 30, quiet_bonus: 0, answered_penalty: 18,
       room_isolation: false, room_recovery_seconds: 15, recovery_pages: 1,
+      continuity_guard: false, continuity_seconds: 60, semantic_followup: false, casual_brevity: false,
+      vision_fast: false, vision_fast_tokens: 48, vision_priority: false, vision_wait_seconds: 31,
+      vision_slow_seconds: 16, missed_alerts: false, reply_alert_seconds: 24,
+      recall_retries: 0, recall_retry_ms: 30, image_context_limit: 4,
     }
     managed.set(other, { ...managed.get(other), policy: { ...personal, ...runtime } })
     await page.reload()
@@ -1642,6 +1646,21 @@ async function browserTest() {
     const readLink = (name, view = 'overview') =>
       page.goto(origin + '/#automation?' + new URLSearchParams({ chat: name, view }))
     const countBeforeLinks = [rules.length, sends.length, simulations.length]
+    const inspectDecision = (name, decision) =>
+      page.goto(origin + '/#automation?' + new URLSearchParams({ chat: name, decision }))
+    await inspectDecision(other, '124')
+    await panel.getByText(/第 124 次决策/).waitFor()
+    await panel.getByText('群聊繁忙，延长主动回复间隔。').waitFor()
+    assert.equal(await rounds.nth(1).getAttribute('aria-pressed'), 'true')
+    await inspectDecision(other, '221')
+    await panel.getByText(/近期判定中未找到第 221 次决策/).waitFor()
+    assert.ok(!await pathView.isVisible())
+    await panel.getByText('查看最新判定').click()
+    assert.equal(await rounds.nth(0).getAttribute('aria-pressed'), 'true')
+    await inspectDecision(primary, '124')
+    await panel.getByText(/近期判定中未找到第 124 次决策/).waitFor()
+    assert.doesNotMatch(await panel.innerText(), /外群原话|群聊繁忙，延长主动回复间隔/)
+    assert.deepEqual([rules.length, sends.length, simulations.length], countBeforeLinks)
     await readLink(primary, 'records')
     await state.getByText(new RegExp(primary)).waitFor()
     await page.locator('.au-drafts').waitFor()

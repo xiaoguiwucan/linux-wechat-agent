@@ -1,4 +1,5 @@
 //! Bounded diagnostics. No transcript, photo, model payload or access token is recorded.
+pub(crate) mod audit;
 use crate::store::Rule;
 use serde_json::{json, Value};
 use std::{
@@ -12,6 +13,8 @@ struct Log {
     seq: u64,
     rows: VecDeque<Value>,
     off: HashSet<String>,
+    quiet: HashSet<String>,
+    slow: BTreeMap<String, u64>,
     windows: BTreeMap<String, Value>,
     recent: BTreeMap<(String, String), (String, Instant)>,
 }
@@ -27,6 +30,24 @@ pub(crate) fn policies(rules: &[Rule]) {
         .iter()
         .filter(|r| r.policy["trace_enabled"] == false || r.mode == "off")
         .map(|r| r.chat.clone())
+        .collect();
+    l.quiet = rules
+        .iter()
+        .filter(|r| r.policy["missed_alerts"] == false)
+        .map(|r| r.chat.clone())
+        .collect();
+    l.slow = rules
+        .iter()
+        .map(|r| {
+            (
+                r.chat.clone(),
+                r.policy["vision_slow_seconds"]
+                    .as_u64()
+                    .unwrap_or(10)
+                    .clamp(2, 60)
+                    * 1000,
+            )
+        })
         .collect();
     let off = l.off.clone();
     l.rows.retain(|v| {
@@ -62,8 +83,26 @@ pub(crate) fn emit(
     detail: &str,
     elapsed_ms: u64,
 ) {
+    record(chat, sender, stage, status, detail, elapsed_ms, Value::Null);
+    if stage == "vision"
+        && status == "ok"
+        && detail == "图片分析完成并写入记忆"
+        && elapsed_ms >= lock().slow.get(chat).copied().unwrap_or(10000)
+    {
+        audit::warn(chat, sender, "vision_slow", elapsed_ms);
+    }
+}
+fn record(
+    chat: &str,
+    sender: &str,
+    stage: &str,
+    status: &str,
+    detail: &str,
+    elapsed_ms: u64,
+    meta: Value,
+) {
     let mut l = lock();
-    if chat.is_empty() || l.off.contains(chat) {
+    if chat.is_empty() || l.off.contains(chat) || (stage == "audit" && l.quiet.contains(chat)) {
         return;
     }
     let key = (chat.to_owned(), sender.to_owned());
@@ -86,8 +125,13 @@ pub(crate) fn emit(
         .filter(|v| !v.is_empty())
         .or_else(|| l.recent.get(&key).map(|p| p.0.clone()))
         .unwrap_or_default();
-    let row = json!({"id":id,"at":chrono::Utc::now().to_rfc3339(),"chat":chat,"sender":sender,"stage":stage,
+    let mut row = json!({"id":id,"at":chrono::Utc::now().to_rfc3339(),"chat":chat,"sender":sender,"stage":stage,
         "status":status,"detail":detail.chars().take(180).collect::<String>(),"elapsed_ms":elapsed_ms,"trace_id":trace_id});
+    if stage == "audit" {
+        row["code"] = meta["code"].clone();
+    } else if meta.is_object() {
+        row["meta"] = meta;
+    }
     l.rows.push_front(row);
     l.rows.truncate(1200);
 }

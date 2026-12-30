@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import {
   Activity,
+  BellRing,
+  MessageCircleMore,
   Bot,
   BrainCircuit,
   Camera,
@@ -26,7 +28,7 @@ import { Recovery, useRecovery, phaseName } from './Recovery'
 
 type Field = boolean | string | number
 type Options = Record<string, Field>
-type Rule = { chat: string; mode: string }
+type Rule = { chat: string; mode: string; policy?: Options }
 type Skill = { skill_id: string; name: string; readiness?: Readiness }
 type State = {
   chat: string
@@ -77,6 +79,10 @@ type State = {
       status: string
       reason: string
       elapsed_ms: number
+      retry_count?: number
+      error_code?: string
+      error_stage?: string
+      warning?: string
       items?: { kind: string; score_pct: number; age_days: number; source_id: string }[]
     }
   }
@@ -106,8 +112,30 @@ const runtimeDefaults: Options = {
   quiet_bonus: 8,
   quiet_minutes: 30,
   answered_penalty: 20,
+  continuity_guard: true,
+  continuity_seconds: 120,
+  semantic_followup: true,
+  casual_brevity: true,
+  recall_retries: 2,
+  recall_retry_ms: 80,
+  image_context_limit: 3,
+  vision_fast: true,
+  vision_fast_tokens: 64,
+  vision_priority: true,
+  vision_wait_seconds: 45,
+  vision_slow_seconds: 10,
+  missed_alerts: true,
+  reply_alert_seconds: 45,
 }
 const preciseFields = {
+  continuity_seconds: ['连续对话保护时间', 10, 300, '秒', 'continuity', '从上次确认送达起，优先判断同一人的追问。'],
+  reply_alert_seconds: ['回复超时提醒', 5, 180, '秒', 'continuity', '明确 @ 后迟迟没有确认送达时，提示核对。'],
+  vision_slow_seconds: ['慢识别提醒', 2, 60, '秒', 'continuity', '图片分析达到这一时长，提示检查模型耗时。'],
+  vision_wait_seconds: ['看图回复等待上限', 5, 90, '秒', 'vision', '给需要看图的回复留出识别时间。'],
+  vision_fast_tokens: ['快速识别输出上限', 32, 160, '令牌', 'vision', '较短的描述可减少推理用时。'],
+  recall_retries: ['记忆读取重试次数', 0, 3, '次', 'recall', '只对暂时性失败重试。0 表示关闭重试。'],
+  recall_retry_ms: ['记忆重试间隔', 20, 300, '毫秒', 'recall', '读取遇阻后，稍等再试。'],
+  image_context_limit: ['近期图片数量', 1, 8, '张', 'recall', '追问时，在本群同一成员的近几张图中查找。'],
   image_max_edge: ['分析图最长边', 384, 2048, '像素', 'vision', '缩放分析用的副本，保留原图。'],
   image_capture_retries: ['原图重试次数', 0, 5, '次', 'vision', '设为 0 时只尝试一次。'],
   image_merge_ms: ['图文合并等待', 500, 10000, '毫秒', 'vision', '先发图时，等同一人补充文字。'],
@@ -134,6 +162,7 @@ const preciseFields = {
 type PreciseField = keyof typeof preciseFields
 const tabs = [
   ['overview', '诊断总览', Activity],
+  ['continuity', '连续对话', MessageCircleMore],
   ['habits', '接话习惯', MessagesSquare],
   ['vision', '原图与视觉', ScanEye],
   ['recall', '长期记忆', BrainCircuit],
@@ -155,6 +184,17 @@ const sources: Record<string, string> = {
   event: '事件',
   group: '群摘要',
   image: '图片描述',
+}
+const recallErrors: Record<string, string> = {
+  busy: '索引繁忙',
+  missing: '索引未就绪',
+  schema: '索引结构异常',
+  data: '索引内容异常',
+  corrupt: '索引损坏',
+  timeout: '读取超时',
+  worker: '读取任务中断',
+  capacity: '并发已满',
+  unreadable: '暂时无法读取',
 }
 const options = [
   'recall_dialogue',
@@ -195,6 +235,9 @@ function Indicator({
 export function Diagnostics({ notify }: { notify: Notify }) {
   const target = new URLSearchParams(location.hash.split('?')[1])
   const [tab, setTab] = useState<string>(tabs.find((t) => t[0] === target.get('tab'))?.[0] || 'overview')
+  const [visionSection, setVisionSection] = useState<'pair' | 'speed' | 'model'>(
+    target.get('section') === 'speed' ? 'speed' : target.get('section') === 'model' ? 'model' : 'pair',
+  )
   const [rules, setRules] = useState<Rule[]>()
   const [chat, setChat] = useState(target.get('chat') || '')
   const [data, setData] = useState<State>()
@@ -258,6 +301,12 @@ export function Diagnostics({ notify }: { notify: Notify }) {
     Object.entries(draft).filter(([k, v]) => (data?.settings[k] ?? runtimeDefaults[k]) !== v),
   )
   const value = (key: string) => draft[key] ?? runtimeDefaults[key]
+  const rule = rules?.find((r) => r.chat === chat)?.policy
+  const seconds = Math.min(
+    Number(value('continuity_seconds')),
+    Number(rule?.session_seconds ?? Infinity),
+    Number(rule?.followup_seconds ?? Infinity),
+  )
   const topics = String(value('topic_interest'))
   const topicLength = Array.from(topics).length
   const invalidTopic = topicLength > 160 || topics.includes('\0')
@@ -312,7 +361,14 @@ export function Diagnostics({ notify }: { notify: Notify }) {
   const go = (hash: string) => {
     if (leave()) location.hash = hash
   }
-  const move = (id: string) => setTab(id)
+  const move = (id: string) => {
+    if (id === 'vision') setVisionSection('pair')
+    setTab(id)
+  }
+  const adjustSpeed = () => {
+    setTab('vision')
+    setVisionSection('speed')
+  }
   const run = async (action: 'save' | 'test') => {
     if (!data || busy || data.chat !== chat || invalid) return
     if (
@@ -417,6 +473,11 @@ export function Diagnostics({ notify }: { notify: Notify }) {
       </div>
     )
   }
+  const visionSections = [
+    ['pair', '收图与追问'],
+    ['speed', '速度与优先级'],
+    ['model', '引擎与提示词'],
+  ] as const
   const a = data?.monitor.async
   const m = data?.recall?.evidence
   const ph = data?.photos
@@ -450,7 +511,13 @@ export function Diagnostics({ notify }: { notify: Notify }) {
       <strong>最近一次召回 · 第 {data?.recall?.seq} 次决策</strong>
       <small>
         {m.reason} · {m.elapsed_ms} 毫秒
+        {m.retry_count ? ' · 已重试 ' + m.retry_count + ' 次' : ''}
       </small>
+      {(m.error_code || m.warning) && (
+        <small data-tone="warn">
+          {[m.error_stage, m.error_code && (recallErrors[m.error_code] || '读取异常'), m.warning].filter(Boolean).join(' · ')}
+        </small>
+      )}
       <div>
         {m.items?.map((x, i) => (
           <span key={i}>
@@ -602,6 +669,13 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                       onClick={() => go(link)}
                     />
                     <Indicator
+                      title="连续对话"
+                      icon={MessageCircleMore}
+                      state={value('continuity_guard') ? '保护 ' + value('continuity_seconds') + ' 秒' : '保护已关'}
+                      desc={value('missed_alerts') ? '同人追问、语义判断和漏回提醒' : '同人追问与语义判断 · 漏回提醒已关'}
+                      onClick={() => move('continuity')}
+                    />
+                    <Indicator
                       title="接话习惯"
                       icon={MessagesSquare}
                       state={value('natural_chat') ? '自然参与' : '原有评分'}
@@ -678,7 +752,7 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                         '近 ' + draft.recall_days + ' 天 · 每次最多 ' + draft.recall_limit + ' 条'
                       }
                       tone={
-                        m?.status === 'unavailable' ? 'warn' : m?.count && draft.recall_enabled ? 'good' : ''
+                        m?.status === 'unavailable' || m?.warning ? 'warn' : m?.count && draft.recall_enabled ? 'good' : ''
                       }
                       onClick={() => move('recall')}
                     />
@@ -751,6 +825,70 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                       </div>
                     )}
                   </Recovery>
+                )}
+                {tab === 'continuity' && (
+                  <div className="dx-columns dx-continuity">
+                    <div>
+                      <h3>
+                        <MessageCircleMore size={17} />
+                        跟进同一位群友
+                      </h3>
+                      {toggle('continuity_guard', '连续对话保护', '刚回复过的群友接着提问或发图时，优先核对上下文。')}
+                      {precise('continuity_seconds')}
+                      {toggle(
+                        'semantic_followup',
+                        '语义判断短追问',
+                        rule?.semantic === false || !value('continuity_guard')
+                          ? '请同时开启连续对话保护和本群语义判断。'
+                          : '需开启本群语义判断。即使主动接话分数偏低，也可让模型判断对方在问谁。',
+                      )}
+                      {toggle('casual_brevity', '自然短答', '开启「自然语气」后，短问短答，优先回应新补充的条件。')}
+                      <div className="dx-note">
+                        <ShieldCheck size={16} />
+                        <small>
+                          {value('continuity_guard')
+                            ? rule?.session_enabled === false || seconds === 0
+                              ? '本群连续会话或追问已关闭，请先在自动接话中启用。'
+                              : '需开启同人会话。保护时间不超过本群追问和会话保留时长。' +
+                                (seconds > 0 && seconds < Number(value('continuity_seconds')) ? '目前最多 ' + seconds + ' 秒。' : '')
+                            : '保护已关闭，保留当前时长。明确 @ 本人仍优先回复。'}
+                        </small>
+                      </div>
+                      <div className="dx-links">
+                        <button type="button" onClick={() => go(link)}>检查本群语义与频率设置 ↗</button>
+                      </div>
+                    </div>
+                    <div>
+                      <h3>
+                        <BellRing size={17} />
+                        异常提醒
+                      </h3>
+                      {toggle(
+                        'missed_alerts',
+                        '记录疑似漏回和异常提醒',
+                        '在追踪中标记疑似漏回、慢识别、记忆和投递异常，提醒不会重发。',
+                      )}
+                      <div className="dx-fields">
+                        {precise('reply_alert_seconds')}
+                        {precise('vision_slow_seconds')}
+                      </div>
+                      {value('trace_enabled') === false && (
+                        <div className="dx-error">本群未记录追踪。在「多群调度」开启后才能查看新提醒。</div>
+                      )}
+                      <div className="dx-note">
+                        <Activity size={16} />
+                        <small>
+                          例如对方刚问完问题，又发了一张图并说“这个呢”。在追踪中可核对是否识别为追问、是否读取本图，以及微信是否回显。
+                        </small>
+                      </div>
+                      <div className="dx-links">
+                        <button type="button" onClick={adjustSpeed}>调整识别速度 →</button>
+                        <button type="button" onClick={() => go('traces?chat=' + encodeURIComponent(chat) + '&filter=audit')}>
+                          查看本群提醒 ↗
+                        </button>
+                      </div>
+                    </div>
+                  </div>
                 )}
                 {tab === 'habits' && (
                   <div className="dx-columns dx-habits">
@@ -834,88 +972,159 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                 )}
                 {tab === 'vision' && (
                   <>
-                    <div className="dx-columns">
-                      <div>
-                        <h3>
-                          <Camera size={17} />
-                          接收与分析
-                        </h3>
-                        {toggle(
-                          'image_capture',
-                          '自动获取微信原图',
-                          '仅处理新到达且发言人可确认的群图片。暂停接话后停止采集。',
-                        )}
-                        {toggle('image_analyze', '自动分析本群照片', '已保存的图片也可在照片库手动分析。')}
-                        {toggle(
-                          'image_casual',
-                          '自然看图回复',
-                          '按群聊语气回应图片，群里的接话规则仍然生效。',
-                        )}
-                        <label className="dx-select">
-                          分析引擎
-                          <select
-                            value={String(draft.image_engine)}
-                            onChange={(e) => set('image_engine', e.target.value)}
-                          >
-                            <option value="local_vlm">本地视觉模型</option>
-                            <option value="ocr">本地 OCR · 仅文字</option>
-                            <option value="custom">自定义视觉模型 · 使用图片理解配置</option>
-                          </select>
-                        </label>
-                        <small>
-                          {draft.image_engine === 'custom'
-                            ? '原图可能发往外部模型，请核对技能管理中的地址与权限。'
-                            : draft.image_engine === 'ocr'
-                              ? '只识别中英文文字，不理解场景。'
-                              : '原图交给本地模型。启用记忆后，相关文字描述可能用于对话模型。'}
-                        </small>
-                        {!data.vision.automatic && (
-                          <p className="dx-error">请在技能管理中开启图片理解与自动处理。</p>
-                        )}
+                    <div className="dx-switcher" role="group" aria-label="图片设置分区">
+                      {visionSections.map(([id, name]) => (
+                        <button
+                          type="button"
+                          key={id}
+                          aria-pressed={id === visionSection}
+                          onClick={() => setVisionSection(id)}
+                        >
+                          {name}
+                        </button>
+                      ))}
+                    </div>
+                    {visionSection === 'pair' && (
+                      <div className="dx-columns">
+                        <div>
+                          <h3>
+                            <Camera size={17} />
+                            接收与分析
+                          </h3>
+                          {toggle(
+                            'image_capture',
+                            '自动获取微信原图',
+                            '仅处理新到达且发言人可确认的群图片。暂停接话后停止采集。',
+                          )}
+                          {toggle('image_analyze', '自动分析本群照片', '已保存的图片也可在照片库手动分析。')}
+                          {toggle(
+                            'image_casual',
+                            '自然看图回复',
+                            '按群聊语气回应图片，群里的接话规则仍然生效。',
+                          )}
+                          <div className="dx-fields">
+                            {precise('image_max_edge')}
+                            {precise('image_capture_retries')}
+                          </div>
+                        </div>
+                        <div>
+                          <h3>
+                            <Images size={17} />
+                            图片处理与追问
+                          </h3>
+                          <div className="dx-fields">
+                            {precise('image_question_wait_ms')}
+                            {precise('image_late_seconds')}
+                            {precise('image_merge_ms')}
+                            {precise('image_followup_seconds')}
+                          </div>
+                          <div className="dx-links">
+                            <button type="button" onClick={() => move('recall')}>调整近期图片数量 →</button>
+                            <button type="button" onClick={() => move('continuity')}>设置连续对话保护 →</button>
+                          </div>
+                        </div>
                       </div>
-                      <div>
-                        <h3>
-                          <ScanEye size={17} />
-                          分析边界
-                        </h3>
-                        <div className="dx-fields">
-                          {number('image_max_mb', '原图上限', 1, 8, 'MB')}
-                          {number('image_window_seconds', '同一人关联时长', 30, 300, '秒')}
-                          {draft.image_engine !== 'ocr' && (
-                            <>
-                              {number('image_timeout_seconds', '推理超时', 10, 120, '秒')}
-                              {number('image_max_tokens', '输出上限', 64, 512, '令牌')}
-                            </>
+                    )}
+                    {visionSection === 'speed' && (
+                      <div className="dx-columns">
+                        <div>
+                          <h3>
+                            <Gauge size={17} />
+                            快速识别
+                          </h3>
+                          {toggle('vision_fast', '简单图片快速识别', '让本地视觉模型为简单图片生成简短描述。')}
+                          {precise('vision_fast_tokens')}
+                          <div className="dx-note">
+                            <ScanEye size={16} />
+                            <small>
+                              {draft.image_engine !== 'local_vlm'
+                                ? '此选项仅适用于本地视觉模型。切换引擎后仍会保留设置。'
+                                : String(draft.image_prompt || '').trim()
+                                  ? '本群设置了识图要求，优先使用自定义提示。清空识图要求后才能使用快速识别。'
+                                  : '输出上限影响生成时长。需要阅读小字或复杂内容时，建议保留充足的输出空间。'}
+                            </small>
+                          </div>
+                        </div>
+                        <div>
+                          <h3>
+                            <Workflow size={17} />
+                            处理顺序
+                          </h3>
+                          {toggle('vision_priority', '看图提问优先', '本地视觉队列优先处理明确的看图请求，不中断正在识别的图片。')}
+                          {precise('vision_wait_seconds')}
+                          <small>
+                            {draft.image_engine !== 'ocr' && '推理超时 ' + draft.image_timeout_seconds + ' 秒 · '}
+                            本群生成时限 {draft.async_plan_timeout_seconds} 秒
+                          </small>
+                          {Number(value('vision_wait_seconds')) >= Number(draft.async_plan_timeout_seconds) && (
+                            <p className="dx-error">等待上限已达到本群生成时限，请给生成回复留出时间。</p>
+                          )}
+                          <div className="dx-links">
+                            <button type="button" onClick={() => move('queue')}>调整本群生成时限 →</button>
+                            <button type="button" onClick={() => move('continuity')}>设置慢识别提醒 →</button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                    {visionSection === 'model' && (
+                      <div className="dx-columns">
+                        <div>
+                          <h3>
+                            <ScanEye size={17} />
+                            模型选择
+                          </h3>
+                          <label className="dx-select">
+                            分析引擎
+                            <select
+                              value={String(draft.image_engine)}
+                              onChange={(e) => set('image_engine', e.target.value)}
+                            >
+                              <option value="local_vlm">本地视觉模型</option>
+                              <option value="ocr">本地 OCR · 仅文字</option>
+                              <option value="custom">自定义视觉模型 · 使用图片理解配置</option>
+                            </select>
+                          </label>
+                          <small>
+                            {draft.image_engine === 'custom'
+                              ? '原图可能发往外部模型，请核对技能管理中的地址与权限。'
+                              : draft.image_engine === 'ocr'
+                                ? '只识别中英文文字，不理解场景。'
+                                : '原图交给本地模型。启用记忆后，相关文字描述可能用于对话模型。'}
+                          </small>
+                          {!data.vision.automatic && (
+                            <p className="dx-error">请在技能管理中开启图片理解与自动处理。</p>
                           )}
                         </div>
-                        {draft.image_engine !== 'ocr' && (
-                          <label className="dx-select">
-                            本群识图要求
-                            <textarea
-                              value={String(draft.image_prompt)}
-                              rows={3}
-                              maxLength={500}
-                              onChange={(e) => set('image_prompt', e.target.value)}
-                              placeholder="留空使用引擎默认提示，例如优先提取时间、地点与票价"
-                            />
-                          </label>
-                        )}
+                        <div>
+                          <h3>
+                            <ScanEye size={17} />
+                            分析边界
+                          </h3>
+                          <div className="dx-fields">
+                            {number('image_max_mb', '原图上限', 1, 8, 'MB')}
+                            {number('image_window_seconds', '同一人关联时长', 30, 300, '秒')}
+                            {draft.image_engine !== 'ocr' && (
+                              <>
+                                {number('image_timeout_seconds', '推理超时', 10, 120, '秒')}
+                                {number('image_max_tokens', '输出上限', 64, 512, '令牌')}
+                              </>
+                            )}
+                          </div>
+                          {draft.image_engine !== 'ocr' && (
+                            <label className="dx-select">
+                              本群识图要求
+                              <textarea
+                                value={String(draft.image_prompt)}
+                                rows={3}
+                                maxLength={500}
+                                onChange={(e) => set('image_prompt', e.target.value)}
+                                placeholder="留空使用引擎默认提示，例如优先提取时间、地点与票价"
+                              />
+                            </label>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                    <div className="dx-picture">
-                      <h3>
-                        <Images size={17} />
-                        图片处理与追问
-                      </h3>
-                      <div className="dx-fields">
-                        {precise('image_question_wait_ms')}
-                        {precise('image_late_seconds')}
-                        {precise('image_merge_ms')}
-                        {precise('image_followup_seconds')}
-                        {precise('image_max_edge')}
-                        {precise('image_capture_retries')}
-                      </div>
-                    </div>
+                    )}
                     {draft.image_engine !== 'ocr' && visionTest}
                   </>
                 )}
@@ -935,6 +1144,14 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                         <div className="dx-fields">
                           {options.map((k, i) => toggle(k, Object.values(sources)[i]))}
                         </div>
+                        <h3 className="dx-subtitle">
+                          <Images size={17} />
+                          看图追问
+                        </h3>
+                        {precise('image_context_limit')}
+                        {(!draft.recall_enabled || !draft.recall_images || !draft.image_capture || !draft.image_analyze || !value('image_casual')) && (
+                          <small>图片追问需要本群长期记忆、图片描述以及原图采集、自动分析和自然看图回复共同开启。</small>
+                        )}
                       </div>
                       <div>
                         <h3>
@@ -952,6 +1169,14 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                           置信度用于事实、事件和成员画像。半衰期越短，越偏向近期内容。启用后，超过 30
                           天的回溯范围会相应延长本群消息副本保存期，已清理的消息无法恢复。
                         </small>
+                        <h3 className="dx-subtitle">
+                          <RefreshCw size={17} />
+                          读取异常
+                        </h3>
+                        <div className="dx-fields">
+                          {precise('recall_retries')}
+                          {precise('recall_retry_ms')}
+                        </div>
                       </div>
                     </div>
                     {evidence}
@@ -1054,7 +1279,8 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                     <button
                       type="button"
                       onClick={() => {
-                        move(invalid.tab)
+                        if (['vision_wait_seconds', 'vision_fast_tokens'].includes(invalid.field)) adjustSpeed()
+                        else move(invalid.tab)
                         requestAnimationFrame(() => document.getElementById('dx-' + invalid.field)?.focus())
                       }}
                     >
