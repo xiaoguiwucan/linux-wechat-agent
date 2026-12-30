@@ -25,6 +25,15 @@ use tokio::{sync::RwLock, time::sleep};
 pub(crate) use tree::{image_hint, redact_quote_text, session_hint, Hint};
 use tree::{Echo, Frame, Window};
 
+// The sidebar of a folded share can be much longer than the visible row.
+// Only the freshly projected tail can attest this alternate representation.
+pub(crate) fn hint_matches_body(row: &Value, body: &str) -> bool {
+    if row["share_kind"].is_string() {
+        return row["share_preview_hash"] == crate::store::hash(body);
+    }
+    row["text"] == body
+}
+
 pub(crate) enum PhotoSource<'a> {
     Latest { stamp: &'a str, anchor: &'a str },
     History(&'a Value),
@@ -61,6 +70,7 @@ struct Endpoint {
     user: String,
     password: String,
     probes: receipt::Probes,
+    folded: quote::FoldedProofs,
 }
 
 impl Endpoint {
@@ -117,6 +127,7 @@ impl Endpoint {
             user,
             password,
             probes: receipt::Probes::default(),
+            folded: quote::FoldedProofs::default(),
         })
     }
 
@@ -466,14 +477,27 @@ impl Desktop {
         }
         let _write = self.lock.write().await;
         let client = self.endpoint()?;
+        let mut frame = client.focused_frame(name).await?;
+        let photo = quote
+            .filter(|q| matches!(q.text.as_str(), "[图片]" | "[Image]"))
+            .map(|q| {
+                frame
+                    .image_quote_proof(q)
+                    .map(|proof| (q, proof))
+                    .ok_or(AMBIGUOUS_QUOTE)
+            })
+            .transpose()?;
         let check_chat = |f: &Frame| -> Result<(), String> {
             f.require_group(name)?;
-            if crate::workspace::revision(&f.summary()) != expected_revision {
+            if crate::workspace::revision(&f.summary()) != expected_revision
+                || photo
+                    .as_ref()
+                    .is_some_and(|(q, proof)| f.image_quote_proof(q).as_ref() != Some(proof))
+            {
                 return Err("群成员或消息已变化，未提交消息，请核对会话和草稿".into());
             }
             Ok(())
         };
-        let mut frame = client.focused_frame(name).await?;
         check_chat(&frame)?;
         frame.require_empty()?;
         let pin = frame.window.clone();
@@ -497,7 +521,7 @@ impl Desktop {
         check_chat(&before)?;
         if let Some(q) = quote {
             before.check_body(body)?;
-            if !before.quote_matches(q) {
+            if !before.quote_matches(q) || before.card_text() != frame.card_text() {
                 return Err("微信引用在输入期间已变化，保留草稿未发送".into());
             }
         } else {

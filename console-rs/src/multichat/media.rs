@@ -170,6 +170,7 @@ pub(crate) fn image_question_wait(rule: &Rule, body: &str) -> Option<Duration> {
 pub(super) struct Images {
     window: Option<u64>,
     offsets: Vec<usize>,
+    pub(super) single_uid: Option<String>,
 }
 impl Images {
     pub(super) fn is_empty(&self) -> bool {
@@ -177,6 +178,10 @@ impl Images {
     }
     pub(super) fn advance(&mut self, frame: &Value, added: usize) {
         let window = frame["window_id"].as_u64();
+        if self.window != window || added != 0 {
+            // A subsequent message always gets normal merge precedence.
+            self.single_uid = None;
+        }
         if self.window != window {
             self.offsets.clear();
         }
@@ -356,7 +361,96 @@ pub(super) fn corroborate(
     Some(copy)
 }
 
-pub(super) fn observe(slot: &mut Chat, rule: &Rule, frame: &Value, now: Instant) {
+fn single_id(rule: &Rule, frame: &Value) -> Option<String> {
+    let rows = frame["messages"].as_array()?;
+    let row = rows.last()?;
+    let i = rows.len() - 1;
+    let sender = text(row, "sender");
+    if rule.mode != "auto"
+        || rule.strategy != "persona"
+        || !matches!(text(&rule.policy, "topic_mode"), "auto" | "observe")
+        || rule.policy["topic_image_enabled"] == false
+        || rule.policy["image_capture"] != true
+        // Older groups inherit analysis from the global vision settings.
+        // The policy layer rechecks the merged value before any model call.
+        || rule.policy["image_analyze"] == false
+        || rule.policy["quote_mode"] == "off"
+        || rule.policy["natural_chat"] == false
+        || rule.policy["semantic"] == false
+        || rule.policy["atmosphere_enabled"] == false
+        || !usable(frame)
+        || frame["active"] != rule.chat
+        || frame["desktop_read_only"] == true
+        || row["kind"] != "image"
+        || row["image_candidate"] != true
+        || !matches!(text(row, "text"), "[图片]" | "[Image]")
+        || row["own"] == true
+        || !row["quoted_target"].is_null()
+        || !row["quote_text"].is_null()
+        || !row["quoted_image_sha"].is_null()
+        || !recent_clock(text(row, "time"))
+        || matches!(sender, "" | "我" | "自己" | "Me" | "You")
+        || sender.eq_ignore_ascii_case(&rule.self_name)
+        || crate::scope::ambiguous_for_merge(&rule.chat, sender)
+        || frame["verified_authors"]
+            .get(i.to_string())
+            .is_some_and(|who| who != sender)
+        || crate::photos::image_witness(frame, i).is_some_and(|who| who != sender)
+        || i > 0 && image(&rows[i - 1])
+    {
+        return None;
+    }
+    crate::recovery::image_uid(frame, i)
+}
+
+pub(super) fn single_turn(
+    pending: &Pending,
+    rule: &Rule,
+    frame: &Value,
+    now: Instant,
+    rate: usize,
+) -> Option<Turn> {
+    let uid = pending.images.single_uid.as_ref()?;
+    let elapsed = pending.batch.age(now);
+    if !pending.image_tail
+        || !pending.live
+        || pending.batch.priority()
+        || pending.batch.observed_rows() != 1
+        || elapsed < interval(rule)
+        || pending.images.window != frame["window_id"].as_u64()
+        || pending.members != frame["members"].as_u64()
+        || !matches_image(frame, &pending.hint)
+        || single_id(rule, frame).as_ref() != Some(uid)
+    {
+        return None;
+    }
+    let mut transcript = frame["messages"].as_array()?.clone();
+    let anchor = transcript.len().checked_sub(1)?;
+    let row = transcript.last_mut()?;
+    let sender = &pending.hint.sender;
+    row["parts"] = json!([row["text"]]);
+    row["standalone_image"] = json!(true);
+    row["interleaved_batch"] = json!(true);
+    row["merge_wait_ms"] = json!(elapsed.as_millis() as u64);
+    row["recent_per_minute"] = json!(rate);
+    row["merge_reason"] = json!("图文合并等待结束，仅判断这一张新图");
+    row["image_context"] = json!({"index":anchor,"position":"single","single":true,"uid":uid,
+        "clock":row["time"],"sender":sender,"verified":true,
+        "pending":crate::photos::capture_pending(&rule.chat,sender)});
+    Some(Turn {
+        newest: row.clone(),
+        transcript,
+        anchor,
+    })
+}
+
+pub(super) fn observe(
+    slot: &mut Chat,
+    rule: &Rule,
+    frame: &Value,
+    now: Instant,
+    appended_one: bool,
+) {
     slot.intervals.boundary();
     if !slot.active || slot.image_added == 0 {
         return;
@@ -400,6 +494,7 @@ pub(super) fn observe(slot: &mut Chat, rule: &Rule, frame: &Value, now: Instant)
         return;
     }
     let added = std::mem::take(&mut slot.image_added);
+    let standalone = appended_one && added == 1 && slot.pending.is_none() && slot.ahead.is_empty();
     let rows = frame["messages"].as_array().unwrap();
     let enriched = corroborate(rule, frame, rows, added, slot);
     slot.ahead.clear();
@@ -425,6 +520,17 @@ pub(super) fn observe(slot: &mut Chat, rule: &Rule, frame: &Value, now: Instant)
         .batch
         .observe_image(rule, enriched.as_deref().unwrap_or(rows), added, now)
     {
+        if standalone && !quoted {
+            if let Some(uid) = single_id(rule, frame) {
+                pending.images.record(frame, 1);
+                pending.images.single_uid = Some(uid);
+                pending.batch.wait_for_caption(interval(rule));
+                pending.members = members;
+                slot.status = "等待新图片的文字补充";
+                slot.pending = Some(pending);
+                return;
+            }
+        }
         if added > 1 {
             crate::trace::emit(
                 &rule.chat,
@@ -605,6 +711,7 @@ fn rebind(
     let original = Images {
         window: frame["window_id"].as_u64(),
         offsets: vec![rows.len() - index - 1],
+        single_uid: None,
     };
     let Some(mut value) = with_witness(rule, frame, turn, &original, |_, _| author) else {
         return false;

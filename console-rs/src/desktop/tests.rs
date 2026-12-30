@@ -14,6 +14,7 @@ mod followup_timing;
 mod multichat;
 mod photo_evidence;
 mod roster;
+mod shares;
 
 fn desktop() -> Value {
     json!({"wm":true, "windows":[{
@@ -689,6 +690,7 @@ struct Fake {
     after_return: std::collections::VecDeque<Option<Value>>,
     menu: Option<String>,
     selected_quote: Option<String>,
+    native_excerpt: Option<String>,
     crop_quote: bool,
     wrong_author: bool,
     corrupt_echo: bool,
@@ -770,10 +772,18 @@ async fn action(State(shared): State<Shared>, Json(action): Json<Value>) -> Json
             } else {
                 "甲"
             };
-            state.menu = Some(format!("引用 {name} 的消息 : {raw}"));
+            let excerpt = state.native_excerpt.as_deref().unwrap_or(raw);
+            state.menu = Some(format!("引用 {name} 的消息 : {excerpt}"));
         }
         Some("click") if state.menu.is_some() => {
-            assert_eq!(action["arguments"]["at"], json!([404, 310]));
+            if state.tree["tree"]["children"][4]["children"][4]["name"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("[链接]"))
+            {
+                assert_eq!(action["arguments"]["at"], json!([447, 524]));
+            } else {
+                assert_eq!(action["arguments"]["at"], json!([404, 310]));
+            }
             let label = state.menu.take().unwrap();
             state.selected_quote = Some(label.clone());
             if state.crop_quote {
@@ -835,6 +845,10 @@ async fn local() -> (Desktop, Shared) {
             post(|State(s): State<Shared>, Json(q): Json<Value>| async move {
                 assert_eq!(q["kind"], "quote");
                 assert!(s.lock().unwrap().menu.is_some());
+                if q["article"] == true {
+                    assert_eq!(q["anchor"], json!([366, 378]));
+                    return Json(shares::article_menu(&q));
+                }
                 Json(json!({"ok":true,"count":1,"x":404,"y":310}))
             }),
         )

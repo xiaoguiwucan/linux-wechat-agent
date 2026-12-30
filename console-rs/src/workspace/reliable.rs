@@ -10,7 +10,8 @@ pub(super) fn direct(rule: &Rule, newest: &Value) -> bool {
     } else {
         &rule.self_name
     };
-    rule.mode == "auto"
+    !newest["share_kind"].is_string()
+        && rule.mode == "auto"
         && rule.strategy == "persona"
         && (crate::conversation::bound_mention(text(newest, "text"), binding)
             || crate::conversation::quotes_self(newest, &rule.self_name))

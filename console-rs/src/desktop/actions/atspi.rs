@@ -56,7 +56,7 @@ impl Rect {
 struct QuoteMenu {
     popup: Rect,
     item: Rect,
-    copy: Rect,
+    secondary: Rect,
 }
 
 // GEnumValue starts with the signed integer value, then name and nick.
@@ -248,7 +248,7 @@ impl Reader {
 
     // A detached chat and its popup are sibling AT-SPI surfaces. The item
     // has to belong to the popup, which can extend beyond the chat frame.
-    fn quote_point(&self, pid: u32, rect: Rect) -> R<QuoteMenu> {
+    fn quote_point(&self, pid: u32, rect: Rect, article: bool) -> R<QuoteMenu> {
         let mut frame = None;
         let mut menu = None;
         for n in self.children(self.application(pid)?)? {
@@ -266,25 +266,30 @@ impl Reader {
         let m = menu.ok_or("popup")?;
         let r = self.rect(m)?;
         let mut quote = None;
-        let mut copy = None;
+        let mut secondary = None;
         for i in self.children(m)? {
             if !self.showing(i, true)? || self.label(i, true)? != "menu item" {
                 continue;
             }
             match self.label(i, false)?.as_str() {
-                "复制" | "Copy" if copy.replace(i).is_some() => return Err("ambiguous"),
+                // Article cards expose 收藏 but no 复制. This never permits
+                // ordinary text or image lookups to use another menu row.
+                "收藏" if article && secondary.replace(i).is_some() => return Err("ambiguous"),
+                "复制" | "Copy" if !article && secondary.replace(i).is_some() => {
+                    return Err("ambiguous")
+                }
                 "引用" | "Quote" if quote.replace(i).is_some() => return Err("ambiguous"),
                 _ => {}
             }
         }
         let node = quote.ok_or("not_found")?;
-        let copy_node = copy.ok_or("not_found")?;
-        let copy = self.rect(copy_node)?;
+        let other = secondary.ok_or("not_found")?;
+        let secondary = self.rect(other)?;
         let item = self.rect(node)?;
-        if !copy.inside(r)
+        if !secondary.inside(r)
             || !item.inside(r)
             || !self.showing(node, true)?
-            || !self.showing(copy_node, true)?
+            || !self.showing(other, true)?
             || !self.showing(m, false)?
             || !self.showing(f, false)?
             || self.rect(m)? != r
@@ -295,7 +300,7 @@ impl Reader {
         Ok(QuoteMenu {
             popup: r,
             item,
-            copy,
+            secondary,
         })
     }
     fn group_point(&self, pid: u32, rect: Rect, kind: &str) -> R<[i64; 2]> {
@@ -512,14 +517,17 @@ pub(super) fn quote_lookup(raw: &str) -> R<Value> {
         result
     } else {
         let reader = Reader::new()?;
-        let menu = reader.quote_point(pid, bounds)?;
-        if reader.quote_point(pid, bounds)? != menu {
+        let article = q["article"] == true;
+        let menu = reader.quote_point(pid, bounds, article)?;
+        if reader.quote_point(pid, bounds, article)? != menu {
             return Err("stale");
         }
         let [cx, cy] = menu.item.center();
-        json!({"kind":"quote","ok":true,"count":1,"x":cx,"y":cy,
+        let mut result = json!({"kind":"quote","ok":true,"count":1,"x":cx,"y":cy,
         "pid":pid,"rect":bounds.bounds(),"anchor":[ax,ay],"popup":menu.popup.bounds(),
-        "item":menu.item.bounds(),"copy":menu.copy.bounds()})
+        "item":menu.item.bounds()});
+        result[if article { "favorite" } else { "copy" }] = json!(menu.secondary.bounds());
+        result
     };
     Frame::verified_quote_popup(&q, &out).ok_or("stale")?;
     Ok(out)

@@ -417,17 +417,21 @@
   font-weight: 600;
 }
 .dx-habits .dx-tip {
-  margin: 10px 0 20px;
+  margin: 10px 0;
 }
 .dx-habits {
   grid-template-areas:
     'preferences topic'
+    'preferences quotes'
     'preferences replies';
-  grid-template-rows: auto 1fr;
+  grid-template-rows: auto auto 1fr;
   row-gap: 18px;
 }
 .dx-participation {
   grid-area: preferences;
+}
+.dx-quotes {
+  grid-area: quotes;
 }
 .dx-reply {
   grid-area: replies;
@@ -456,10 +460,28 @@
   font-weight: 600;
   text-decoration: underline;
 }
+.dx-topic .dx-toggle {
+  min-height: 40px;
+  gap: 5px;
+  padding: 6px 0;
+}
+.dx-topic-sources {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: 18px;
+  margin-bottom: 7px;
+}
+.dx-topic-sources .dx-toggle {
+  font-size: 13px;
+  font-weight: 500;
+}
 .dx-topic-limits {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
+}
+.dx-topic-criteria {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 .dx-topic-limits .dx-precise {
   grid-template-columns: minmax(0, 1fr);
@@ -480,9 +502,17 @@
   display: block;
   margin-left: 0;
 }
+@media (min-width: 1101px) {
+  .dx-habits.dx-following {
+    grid-template-areas:
+      'preferences topic'
+      'quotes replies';
+    grid-template-rows: auto auto;
+  }
+}
 @media (max-width: 1100px) {
   .dx-habits {
-    grid-template-areas: 'topic' 'preferences' 'replies';
+    grid-template-areas: 'topic' 'preferences' 'quotes' 'replies';
     grid-template-rows: auto;
   }
 }

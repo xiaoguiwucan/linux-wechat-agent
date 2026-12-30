@@ -378,6 +378,8 @@ pub(super) fn apply(cfg: &Value, input: &Value, out: &mut Value) {
         (true, "本群并行对话已满，暂不向新成员主动接话")
     } else if share {
         (true, "近期发言占比达到本群上限，暂不主动接话")
+    } else if mode == "pair" && out["topic_join"] == true && cfg["topic_pair_enabled"] != false {
+        (false, "双人聊天只参与适合公开交流的话题")
     } else if mode == "pair" && !public {
         (true, "两位群友正在交谈，暂不插话")
     } else if mode == "busy" && !public {

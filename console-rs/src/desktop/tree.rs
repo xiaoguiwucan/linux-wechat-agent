@@ -15,6 +15,8 @@ mod photo_evidence;
 mod quote_controls;
 #[path = "roster_controls.rs"]
 mod roster_controls;
+#[path = "shares.rs"]
+mod shares;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Rect {
@@ -469,6 +471,8 @@ pub(super) struct Session {
 #[derive(Serialize)]
 struct Message {
     sender: String,
+    #[serde(flatten)]
+    share: Option<shares::Share>,
     #[serde(skip_serializing_if = "Option::is_none")]
     quoted_target: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -786,6 +790,7 @@ fn messages(
         }
         let short = item["bounds"]["h"].as_i64().is_some_and(|h| h <= 50);
         let raw = text;
+        let share = group.then(|| shares::Share::from_item(item)).flatten();
         let (text, quoted_target, quote_text) = quotation(raw)
             .map_or((text, None, None), |(body, target, snippet)| {
                 (body, Some(target.to_owned()), Some(snippet.to_owned()))
@@ -862,6 +867,11 @@ fn messages(
         };
         at_bottom = true;
         rows.push(Message {
+            text: share
+                .as_ref()
+                .map_or(text, shares::Share::line)
+                .replace("\r\n", "\n"),
+            share,
             image_candidate: photo_row.as_ref().map(|_| true),
             quoted_image_sha,
             photo_row,
@@ -869,7 +879,6 @@ fn messages(
             quote_text,
             sender: String::new(),
             self_mention: String::new(),
-            text: text.replace("\r\n", "\n"),
             kind,
             own: None,
             time: time.clone(),
@@ -885,7 +894,18 @@ fn messages(
         } else {
             preview
         };
-        if last.kind != "system" && single_line(&last.text) && single_line(preview) {
+        if let Some(card) = &mut last.share {
+            if let Some((sender, body, _, _)) =
+                preview_fields(&session.preview).filter(|_| at_bottom && single_line(preview))
+            {
+                if card.bind_preview(body) {
+                    last.sender = sender.into();
+                    if !session.time.is_empty() {
+                        last.time.clone_from(&session.time);
+                    }
+                }
+            }
+        } else if last.kind != "system" && single_line(&last.text) && single_line(preview) {
             let prefix = preview.strip_suffix(&last.text).unwrap_or("").trim_end();
             if let Some(sender) = prefix.strip_suffix([':', '：']).map(str::trim) {
                 if at_bottom && valid_sender(sender) {

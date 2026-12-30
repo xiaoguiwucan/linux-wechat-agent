@@ -189,7 +189,7 @@ async function main() {
         const expected = runtimeSettings.get(chat) || {}
         return json({
           chat,
-          version: '0.22.0 · 离线示例',
+          version: '0.23.0 · 离线示例',
           mode: 'auto',
           expected,
           settings: {
@@ -213,6 +213,7 @@ async function main() {
                   recovery_pages: 3,
                   feed_dedup_seconds: 30,
                   natural_chat: true,
+                  topic_hourly_limit: 6, // old saved limit, shown as five
                   topic_interest: '',
                   interest_bonus: 12,
                   quiet_bonus: 8,
@@ -551,13 +552,31 @@ async function main() {
     const topicGroup = topicPanel.getByRole('group', { name: '跟话题', exact: true })
     const topicChoice = (name) => topicGroup.getByRole('button', { name, exact: true })
     const topicStatus = topicPanel.locator('.dx-topic-status')
+    const sources = topicPanel.getByRole('group', { name: '跟话题的消息类型' })
+    const source = (name) => sources.getByRole('switch', { name, exact: true })
+    const pair = sw('参与两位群友的公开讨论')
     assert.equal(await topicChoice('关闭').getAttribute('aria-pressed'), 'true')
     assert.equal(await num('跟话题间隔').count(), 0)
+    assert.equal(await sources.count(), 0)
+    assert.equal(await pair.count(), 0)
     await topicChoice('仅观察').click()
     await topicPanel.getByText(/只记录哪些闲聊/).waitFor()
     assert.match(await topicStatus.innerText(), /氛围判断、语义判断、微信原生引用/)
+    assert.match(await topicPanel.innerText(), /必须用微信原生引用/)
+    assert.match(await topicPanel.innerText(), /已核实的内容.*折叠预览/)
+    assert.ok(await pair.isChecked())
+    await pair.uncheck()
+    for (const name of ['文字', '图片', '文章', '折叠消息']) {
+      assert.ok(await source(name).isChecked())
+      await source(name).uncheck()
+    }
+    assert.match(await topicStatus.innerText(), /至少一种消息类型/)
+    await source('文字').check()
+    assert.doesNotMatch(await topicStatus.innerText(), /至少一种消息类型/)
+    await setRange('话题回看时长', 60, 900, 300, 420)
+    await setRange('最低置信度', 50, 95, 75, 89)
     await setRange('跟话题间隔', 5, 60, 10, 15)
-    await setRange('每小时上限', 1, 6, 5, 3)
+    await setRange('每小时上限', 1, 5, 5, 3)
     await setRange('同话题间隔', 10, 120, 30, 45)
     for (const width of [320, 390, 1130, 1440]) {
       await page.setViewportSize({ width, height: 1450 })
@@ -604,6 +623,12 @@ async function main() {
         topic_gap_minutes: 15,
         topic_hourly_limit: 3,
         topic_repeat_minutes: 45,
+        topic_window_seconds: 420,
+        topic_confidence_pct: 89,
+        topic_pair_enabled: false,
+        topic_image_enabled: false,
+        topic_article_enabled: false,
+        topic_folded_enabled: false,
         topic_interest: words,
         interest_bonus: 16,
         answered_penalty: 35,
@@ -625,7 +650,13 @@ async function main() {
     assert.match(await topicStatus.innerText(), /均已开启/)
     assert.match(await topicPanel.innerText(), /每小时最多 2 次/)
     assert.match(await topicPanel.innerText(), /不会定时主动发言/)
+    assert.match(await topicPanel.innerText(), /没人发新消息/)
+    assert.ok(await pair.isChecked())
+    assert.ok(await source('图片').isChecked())
+    assert.equal(await num('话题回看时长').inputValue(), '300')
+    assert.equal(await num('最低置信度').inputValue(), '75')
     assert.equal(await num('每小时上限').inputValue(), '5')
+    await preview('habits-following', page.locator('.dx-habits'))
     await click('撤销')
     assert.equal(await num('安静加分').inputValue(), '8')
     await preview('habits-desktop', page.locator('.dx'))
@@ -639,6 +670,10 @@ async function main() {
     assert.ok(!(await sw('自然参与群聊').isChecked()))
     assert.equal(await topicChoice('仅观察').getAttribute('aria-pressed'), 'true')
     assert.equal(await num('每小时上限').inputValue(), '3')
+    assert.equal(await num('话题回看时长').inputValue(), '420')
+    assert.equal(await num('最低置信度').inputValue(), '89')
+    assert.ok(!(await pair.isChecked()))
+    assert.ok(!(await source('折叠消息').isChecked()))
     assert.match(await topicStatus.innerText(), /自然参与群聊/)
     const saveTopicMode = async (choice, mode) => {
       await topicChoice(choice).click()
@@ -652,13 +687,19 @@ async function main() {
       assert.equal(await topicChoice(choice).getAttribute('aria-pressed'), 'true')
     }
     await saveTopicMode('低频接话', 'auto')
+    await source('图片').check()
+    await pair.check()
+    await num('最低置信度').fill('49')
     await num('同话题间隔').fill('9')
     assert.ok(await save.isDisabled())
     await saveTopicMode('关闭', 'off')
     await topicChoice('仅观察').click()
     assert.equal(await num('同话题间隔').inputValue(), '45')
+    assert.equal(await num('最低置信度').inputValue(), '89')
+    assert.ok(!(await source('图片').isChecked()))
+    assert.ok(!(await pair.isChecked()))
     await click('撤销')
-    console.log('PASS  跟话题三种模式、分群限额、引用与语义前置条件、关闭后保留已存参数')
+    console.log('PASS  跟话题三种模式、消息类型、两人讨论、回看与置信度、旧限额、引用与分群保存')
     await num('重试有效期').fill('')
     assert.ok(await save.isDisabled())
     await click('撤销')

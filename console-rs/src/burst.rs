@@ -239,6 +239,9 @@ impl Proof {
         if v["kind"] != "text" {
             return Err("末条不是文字，未找到可核对的提问");
         }
+        if v["share_kind"].is_string() && !v["share_preview_hash"].is_string() {
+            return Err("分享卡片未能与会话预览核对");
+        }
         if body.trim().is_empty() {
             return Err("消息正文为空");
         }
@@ -247,7 +250,8 @@ impl Proof {
         } else {
             &rule.self_name
         };
-        let direct = !binding.is_empty()
+        let direct = !v["share_kind"].is_string()
+            && !binding.is_empty()
             && (crate::conversation::bound_mention(body, binding)
                 || crate::conversation::quotes_self(v, &rule.self_name));
         if !direct && !quote_for_me(v, binding) {
@@ -419,6 +423,11 @@ impl Batch {
             self.reason = "等待同一位群友补充图片".into();
         }
     }
+    pub(crate) fn wait_for_caption(&mut self, delay: Duration) {
+        self.wait = delay;
+        self.options.maximum = self.options.maximum.max(delay);
+        self.reason = "等待新图片的文字补充".into();
+    }
     pub(crate) fn remaining(&self, now: Instant) -> Duration {
         if self.interrupted || self.evidence.len() >= self.options.count {
             return Duration::ZERO;
@@ -463,11 +472,14 @@ impl Batch {
             .as_ref()
             .map(|item| item.binding.as_str())
             .unwrap_or(&rule.self_name);
-        let direct = priority
-            || explicit
-                .as_ref()
-                .is_some_and(|p| p.direct && p.sender == hint.sender && p.body == hint.body)
-            || (!binding.is_empty() && crate::conversation::bound_mention(&hint.body, binding));
+        let share = rows.last().is_some_and(|v| v["share_kind"].is_string());
+        let direct = !share
+            && (priority
+                || explicit
+                    .as_ref()
+                    .is_some_and(|p| p.direct && p.sender == hint.sender && p.body == hint.body)
+                || (!binding.is_empty()
+                    && crate::conversation::bound_mention(&hint.body, binding)));
         let mut proof = Proof::from_hint(hint, binding, direct);
         if let Some(row) = rows.last().filter(|v| v["text"] == hint.body) {
             proof.quote = quote(row);
@@ -565,7 +577,7 @@ impl Batch {
             .and_then(Option::as_ref)
             .is_some_and(|p| {
                 tail["sender"] == p.sender
-                    && tail["text"] == p.body
+                    && crate::desktop::hint_matches_body(tail, &p.body)
                     && tail["own"] != true
                     && tail["kind"] == "text"
             });
@@ -648,11 +660,14 @@ impl Batch {
                 && crate::scope::ambiguous_for_merge(&rule.chat, speaker);
             let group = proofs[first..]
                 .iter()
+                .zip(&span[first..])
                 .take(if ambiguous { 1 } else { self.options.count })
-                .take_while(|p| {
-                    p.as_ref()
-                        .is_some_and(|p| &p.sender == speaker && p.quote.is_none())
-                });
+                .take_while(|(p, row)| {
+                    !row["share_kind"].is_string()
+                        && p.as_ref()
+                            .is_some_and(|p| &p.sender == speaker && p.quote.is_none())
+                })
+                .map(|(p, _)| p);
             let target = first
                 + group
                     .enumerate()
@@ -661,6 +676,8 @@ impl Batch {
             let chosen = proofs[target].as_ref()?;
             let same = |idx: usize| {
                 !ambiguous
+                    && !span[target]["share_kind"].is_string()
+                    && !span[idx]["share_kind"].is_string()
                     && chosen.quote.is_none()
                     && proofs[idx].as_ref().is_some_and(|p| {
                         p.sender == chosen.sender

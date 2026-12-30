@@ -146,8 +146,15 @@ pub fn validate_policy(value: &Value) -> R<()> {
             "feed_dedup_seconds" => v.as_u64().is_some_and(|n| (3..=90).contains(&n)),
             "topic_mode" => matches!(v.as_str(), Some("off" | "observe" | "auto")),
             "topic_gap_minutes" => v.as_u64().is_some_and(|n| (5..=60).contains(&n)),
-            "topic_hourly_limit" => v.as_u64().is_some_and(|n| (1..=6).contains(&n)),
+            "topic_hourly_limit" => v.as_u64().is_some_and(|n| (1..=5).contains(&n)),
             "topic_repeat_minutes" => v.as_u64().is_some_and(|n| (10..=120).contains(&n)),
+            "topic_window_seconds" => v.as_u64().is_some_and(|n| (60..=900).contains(&n)),
+            "topic_confidence_pct" => v.as_u64().is_some_and(|n| (50..=95).contains(&n)),
+            "topic_pair_enabled"
+            | "topic_text_enabled"
+            | "topic_image_enabled"
+            | "topic_article_enabled"
+            | "topic_folded_enabled" => v.is_boolean(),
             "topic_interest" => v
                 .as_str()
                 .is_some_and(|s| s.chars().count() <= 160 && !s.contains('\0')),
@@ -426,7 +433,7 @@ impl Store {
                 .optional()
             })
             .await?;
-        let rules: Vec<Rule> = match raw {
+        let mut rules: Vec<Rule> = match raw {
             Some((k, v)) if k == "rules" => {
                 serde_json::from_str(&v).map_err(|_| "群规则格式错误")?
             }
@@ -434,7 +441,12 @@ impl Store {
             None => vec![],
         };
         let mut names = std::collections::HashSet::new();
-        for rule in &rules {
+        for rule in &mut rules {
+            // v0.22 allowed six joins. Normalize only stored values, before
+            // validation, so one old room cannot disable every other room.
+            if rule.policy["topic_hourly_limit"] == 6 {
+                rule.policy["topic_hourly_limit"] = json!(5);
+            }
             rule.validate()?;
             if !names.insert(&rule.chat) {
                 return Err("发现重复的群规则，请检查配置".into());
@@ -809,6 +821,17 @@ impl Store {
                                 row[key] = Value::Bool(value);
                             }
                         }
+                        // Only carry public, verified material into a later
+                        // room discussion. Keep the native trigger text intact.
+                        if row["topic_public"] == true && row["kind"] == "received" {
+                            for (key, max) in [("topic_kind", 24), ("topic_evidence", 4000)] {
+                                if let Some(s) = detail[key].as_str()
+                                    .filter(|s| !s.trim().is_empty() && s.chars().count() <= max)
+                                {
+                                    row[key] = Value::String(s.to_owned());
+                                }
+                            }
+                        }
                     }
                 }
                 if let Some(lane)=r.get::<_,Option<String>>(7)?{row["lane"]=json!(lane);}
@@ -1053,6 +1076,41 @@ mod tests {
         assert!(s.rules().await.unwrap().is_empty());
         assert_eq!(s.rule().await.unwrap().mode, "off");
     }
+    #[tokio::test]
+    async fn topic_legacy_cap_is_reduced_per_group_and_only_on_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::init(dir.path().into()).unwrap();
+        let old = Rule {
+            chat: "甲群".into(),
+            policy: json!({"topic_mode":"auto","topic_hourly_limit":6,"topic_repeat_minutes":45}),
+            ..default_rule()
+        };
+        let other = Rule {
+            chat: "乙群".into(),
+            policy: json!({"topic_mode":"observe","topic_hourly_limit":1,"topic_pair_enabled":false}),
+            ..default_rule()
+        };
+        store
+            .open()
+            .unwrap()
+            .execute(
+                "INSERT INTO config(k,v) VALUES ('rules',?1)",
+                [json!([old, other]).to_string()],
+            )
+            .unwrap();
+        let mut migrated = store.rules().await.unwrap();
+        assert_eq!(migrated[0].policy["topic_hourly_limit"], 5);
+        assert_eq!(migrated[0].policy["topic_repeat_minutes"], 45);
+        assert_eq!(migrated[1].policy, other.policy);
+        assert!(store.save(&old).await.is_err());
+        migrated[0].policy["topic_window_seconds"] = json!(900);
+        migrated[0].policy["topic_confidence_pct"] = json!(80);
+        migrated[0].policy["topic_image_enabled"] = json!(false);
+        store.save_rules(&migrated).await.unwrap();
+        let reopened = Store::init(dir.path().into()).unwrap();
+        assert_eq!(json!(reopened.rules().await.unwrap()), json!(migrated));
+    }
+
     #[tokio::test]
     async fn history_and_rules() {
         let d = tempfile::tempdir().unwrap();

@@ -61,6 +61,7 @@ impl Previous {
             // Media attachment sets interleaved_batch to require a native
             // quote even on a single, verified speaker. The one-turn and
             // exact-tail checks above exclude genuinely interleaved jobs.
+            || v["standalone_image"]==true || v["share_kind"].is_string()
             || (v["interleaved_batch"] == true && v["image_context"]["single"] != true)
         {
             return None;

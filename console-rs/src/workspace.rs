@@ -22,12 +22,16 @@ pub fn revision(frame: &Value) -> String {
     let mut msg = vec![];
     if let Some(rows) = frame["messages"].as_array() {
         for row in rows.iter().rev().take(3) {
-            msg.push((
+            let mut item = vec![
                 text(row, "sender"),
                 text(row, "text"),
                 text(row, "quoted_target"),
                 text(row, "quote_text"),
-            ));
+            ];
+            if let Some(digest) = row["share_hash"].as_str() {
+                item.push(digest);
+            }
+            msg.push(item);
         }
     }
     hash(&json!([frame["window_id"], frame["active"], frame["members"], msg]).to_string())
@@ -56,14 +60,18 @@ fn visible_history(frame: &Value) -> String {
         .into_iter()
         .flatten()
         .map(|m| {
-            (
+            let mut item = vec![
                 &m["kind"],
                 &m["sender"],
                 &m["text"],
                 &m["own"],
                 &m["quoted_target"],
                 &m["quote_text"],
-            )
+            ];
+            if m["share_hash"].is_string() {
+                item.push(&m["share_hash"]);
+            }
+            item
         })
         .collect::<Vec<_>>();
     hash(&json!(rows).to_string())
@@ -126,6 +134,7 @@ fn appended_to(original: &Value, live: &Value, anchor: usize) -> bool {
             && old[skip..].iter().zip(now).all(|(before, after)| {
                 before["text"] == after["text"]
                 && before["kind"] == after["kind"]
+                && before["share_hash"] == after["share_hash"]
                 && before["quoted_target"] == after["quoted_target"]
                 && before["quote_text"] == after["quote_text"]
                 && before["own"] == after["own"]
@@ -136,6 +145,37 @@ fn appended_to(original: &Value, live: &Value, anchor: usize) -> bool {
             })
     });
     overlaps.next().is_some() && overlaps.next().is_none()
+}
+
+// The last photo can have the same generic native label as an older
+// upload. Pin its receipt to the original row and sender, not that label.
+fn matches_topic_image(frame: &Value, ctx: &Value, q: &Quote) -> bool {
+    let Some(rows) = frame["messages"].as_array() else {
+        return false;
+    };
+    let Some((last, before)) = rows.split_last() else {
+        return false;
+    };
+    let index = before.len();
+    ctx["verified"] == true
+        && ctx["single"] == true
+        && ctx["position"] == "single"
+        && ctx["blocked"] != true
+        && ctx["index"] == index
+        && ctx["sender"] == q.sender
+        && last["kind"] == "image"
+        && last["image_candidate"] == true
+        && last["sender"] == q.sender
+        && !q.sender.trim().is_empty()
+        && last["text"] == q.text
+        && matches!(q.text.as_str(), "[图片]" | "[Image]")
+        && last["own"] != true
+        && last["quoted_target"].is_null()
+        && last["quote_text"].is_null()
+        && before.last().is_none_or(|v| {
+            v["kind"] != "image" && v["image_candidate"] != true && v["text"] != q.text
+        })
+        && crate::recovery::image_uid(frame, index).is_some_and(|id| ctx["uid"] == id)
 }
 
 async fn deliver_checked(
@@ -224,6 +264,7 @@ async fn deliver_checked(
             if current["sender"] != expected["sender"]
                 || current["kind"] != expected["kind"]
                 || current["text"] != expected["text"]
+                || current["share_hash"] != expected["share_hash"]
                 || (current["own"] == true && expected["own"] != true)
                 || frame["editable"] != true
                 || frame["draft"] != false
@@ -241,6 +282,12 @@ async fn deliver_checked(
             policy::available(&settings)?;
             if settings != input["checked_config"] {
                 return Err("人格或接话设置已更改，已保留草稿".into());
+            }
+            if settings["topic_mode"] == "auto"
+                && input["lane"] == "active"
+                && (input["quote"].is_null() || s.store.active_slots_full(name).await?)
+            {
+                return Err("本群主动接话需引用且每小时最多 5 次".into());
             }
             if input["topic_join"] == true {
                 if !input["quote"].is_object()
@@ -282,16 +329,25 @@ async fn deliver_checked(
         // Reject an ambiguous target before reserving a delivery. It is
         // not an attempt, and must not consume the next speaker's identical
         // short answer. The desktop will independently recheck the card.
-        let mut rows = frame["messages"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|row| row["kind"] == "text" && row["text"] == q.text);
-        let matched = rows.next().is_some_and(|r| {
-            r["own"] != true && (text(r, "sender").is_empty() || r["sender"] == q.sender)
-        });
-        if !matched || rows.next().is_some() {
-            return Err(crate::desktop::AMBIGUOUS_QUOTE.into());
+        if mode == "auto"
+            && input["topic_join"] == true
+            && input["observed_tail"]["kind"] == "image"
+        {
+            if !matches_topic_image(&frame, &input["topic_image"], &q) {
+                return Err(crate::desktop::AMBIGUOUS_QUOTE.into());
+            }
+        } else {
+            let mut rows = frame["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|row| row["kind"] == "text" && row["text"] == q.text);
+            let matched = rows.next().is_some_and(|r| {
+                r["own"] != true && (text(r, "sender").is_empty() || r["sender"] == q.sender)
+            });
+            if !matched || rows.next().is_some() {
+                return Err(crate::desktop::AMBIGUOUS_QUOTE.into());
+            }
         }
         Some(q)
     };
@@ -1023,6 +1079,7 @@ fn still_visible(
     if !remaining.iter().zip(&old[dropped..]).all(|(a, b)| {
         a["text"] == b["text"]
             && a["kind"] == b["kind"]
+            && a["share_hash"] == b["share_hash"]
             && a["quoted_target"] == b["quoted_target"]
             && a["quote_text"] == b["quote_text"]
             && (a["sender"] == b["sender"] || (!echoes.is_empty() && text(a, "sender").is_empty()))
@@ -1088,7 +1145,12 @@ async fn reply_one(
             && !rule.self_name.is_empty()
             && sender.eq_ignore_ascii_case(&rule.self_name))
         || newest["own"] == true
-        || newest["kind"] != "text"
+        || !(newest["kind"] == "text"
+            || (rule.strategy == "persona"
+                && rule.mode == "auto"
+                && newest["kind"] == "image"
+                && newest["standalone_image"] == true
+                && newest["image_context"]["verified"] == true))
     {
         return Ok(None);
     }
@@ -1374,7 +1436,7 @@ async fn reply_one(
             let input=json!({"request_id":request_id,"chat":chat,"revision":revision(frame),"observed_tail":observed_tail,"quote":quote,
                 "observed_rows":visible_history(frame),"observed_window":frame["window_id"],"epoch":epoch,
                 "trace_id":newest["trace_id"],"reply_sender":sender,
-                "topic_join":result["topic_join"]==true,"topic_trigger":if result["topic_join"]==true{body}else{""},
+                "topic_image":newest["image_context"],"topic_join":result["topic_join"]==true,"topic_trigger":if result["topic_join"]==true{policy::topic::trigger(&result,body)}else{""},
                 "rule":rule,"confirmed":true,"text":answer,"checked_config":checked_config,"lane":lane,
                 "skill_id":out["skill_id"],"skill_signature":out["skill_signature"]});
             // An independently witnessed text append may still permit the
@@ -1444,6 +1506,47 @@ pub async fn watcher(s: Arc<App>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn different_shared_cards_cannot_reuse_a_revision_or_a_queued_reply() {
+        let f = json!({"active":"演练","members":6,"window_id":13,"messages":[{"kind":"text","text":"同标题","share_hash":"A"}]});
+        let mut g = f.clone();
+        g["messages"][0]["share_hash"] = json!("B");
+        assert_ne!(revision(&f), revision(&g));
+        assert_ne!(visible_history(&f), visible_history(&g));
+        g["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"text":"下一条","kind":"text"}));
+        assert!(!appended_to(&f, &g, 0));
+    }
+    #[test]
+    fn topic_photo_accepts_only_the_bound_non_adjacent_tail() {
+        let photo = json!({"kind":"image","image_candidate":true,"sender":"甲","text":"[图片]"});
+        let f = json!({"active":"演练","messages":[photo,{"text":"前文","kind":"text"},photo]});
+        let q = Quote {
+            sender: "甲".into(),
+            text: "[图片]".into(),
+        };
+        let uid = crate::recovery::image_uid(&f, 2).unwrap();
+        let ctx = json!({"position":"single","verified":true,"single":true,"sender":"甲","index":2,"uid":uid});
+        assert!(matches_topic_image(&f, &ctx, &q));
+        for (k, v) in [
+            ("uid", json!("other")),
+            ("sender", json!("乙")),
+            ("index", json!(0)),
+            ("blocked", json!(true)),
+        ] {
+            let mut c = ctx.clone();
+            c[k] = v;
+            assert!(!matches_topic_image(&f, &c, &q));
+        }
+        let mut g = f.clone();
+        g["messages"][1] = photo;
+        assert!(!matches_topic_image(&g, &ctx, &q));
+        g = f;
+        g["messages"][2]["sender"] = json!("乙");
+        assert!(!matches_topic_image(&g, &ctx, &q));
+    }
     #[test]
     fn explicit_mention_recheck_is_bound_to_recent_sender_and_row() {
         let msg = json!({"text":"@模拟账号\u{2005}在吗","sender":"小禾"});

@@ -1,6 +1,136 @@
 use super::*;
 
 const Q: &str = "@演示助手\u{2005}这是啥？";
+#[test]
+fn single_new_image_waits_for_caption_and_binds_the_exact_original_once() {
+    let start = Instant::now();
+    for mode in ["observe", "auto"] {
+        let mut r = rule("等候图片文字");
+        r.policy["topic_mode"] = json!(mode);
+        if mode == "auto" {
+            r.policy["image_analyze"] = json!(true);
+        }
+        let rules = std::slice::from_ref(&r);
+        let mut w = Scheduler::default();
+        w.observe(&frame(&r.chat, "甲", &["先前文字"]), rules);
+        w.clock = Some(start);
+        let mut photo = frame(&r.chat, "乙", &["先前文字", "[图片]"]);
+        photo["messages"][1]["image_candidate"] = json!(true);
+        w.observe(&photo, rules);
+        w.clock = Some(start + Duration::from_millis(3499));
+        w.observe(&photo, rules);
+        assert!(w.choose(rules, &BTreeMap::new()).is_none());
+        let mut with_text = w.clone();
+        let mut follow = frame(&r.chat, "乙", &["先前文字", "[图片]", Q]);
+        follow["messages"][1]["image_candidate"] = json!(true);
+        follow["messages"][1]["sender"] = json!("乙");
+        with_text.observe(&follow, rules);
+        let turns = resolve(&mut with_text, &r, &follow);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].newest["text"], Q);
+        assert_eq!(turns[0].newest["image_context"]["position"], "before");
+        assert!(turns[0].newest["standalone_image"].is_null());
+        w.clock = Some(start + Duration::from_millis(3500));
+        assert_eq!(w.choose(rules, &BTreeMap::new()), Some(0));
+        let p = w.confirm(&photo, &r.chat).unwrap();
+        let t = media::single_turn(&p, &r, &photo, w.now(), 1).unwrap();
+        assert_eq!(t.newest["standalone_image"], true);
+        assert_eq!(t.newest["kind"], "image");
+        assert_eq!(t.newest["parts"], json!(["[图片]"]));
+        assert_eq!(
+            t.newest["image_context"]["uid"],
+            crate::recovery::image_uid(&photo, 1).unwrap()
+        );
+        assert_eq!(t.newest["image_context"]["sender"], "乙");
+        assert_eq!(t.newest["image_context"]["verified"], true);
+        for (path, v) in [
+            ("/messages/0/text", json!("先前文字变化")),
+            ("/messages/1/sender", json!("其他人")),
+            ("/messages/1/image_candidate", json!(false)),
+            ("/window_id", json!(99)),
+            ("/members", json!(999)),
+        ] {
+            let mut changed = photo.clone();
+            *changed.pointer_mut(path).unwrap() = v;
+            assert!(
+                media::single_turn(&p, &r, &changed, w.now(), 1).is_none(),
+                "{path}"
+            );
+        }
+        for (key, v) in [
+            ("topic_mode", json!("off")),
+            ("topic_image_enabled", json!(false)),
+            ("quote_mode", json!("off")),
+            ("image_analyze", json!(false)),
+        ] {
+            let mut disabled = r.clone();
+            disabled.policy[key] = v;
+            assert!(
+                media::single_turn(&p, &disabled, &photo, w.now(), 1).is_none(),
+                "{key}"
+            );
+        }
+        w.observe(&photo, rules);
+        assert!(w.choose(rules, &BTreeMap::new()).is_none());
+    }
+}
+
+#[test]
+fn confirmed_folded_preview_resolves_as_one_share_and_never_as_a_mention() {
+    let r = rule("折叠转发确定性");
+    let rules = std::slice::from_ref(&r);
+    let mut w = Scheduler::default();
+    w.observe(&frame(&r.chat, "甲", &["旧消息"]), rules);
+    let short = "示例文字复制...更多";
+    let preview = "示例文字复制打开抖音，@演示助手\u{2005} 仅在分享中出现";
+    let mut msg = frame(&r.chat, "乙", &["旧消息", short]);
+    msg["sessions"][0]["preview"] = json!(format!("乙: {preview}"));
+    msg["messages"][1]["share_kind"] = json!("folded");
+    msg["messages"][1]["share_preview_hash"] = json!(crate::store::hash(preview));
+    msg["messages"][1]["share_body"] = json!(preview);
+    w.observe(&msg, rules);
+    assert!(!w.chats[&r.chat].pending.as_ref().unwrap().batch.priority());
+    let turns = resolve(&mut w, &r, &msg);
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].newest["text"], short);
+    assert_eq!(turns[0].newest["share_body"], preview);
+    assert_eq!(turns[0].newest["sender"], "乙");
+    assert!(turns[0].newest["self_mention"].is_null());
+}
+#[test]
+fn adjacent_shares_never_absorb_ordinary_text_or_a_direct_question() {
+    let r = rule("文字和卡片的分界");
+    let rules = std::slice::from_ref(&r);
+    let title = "[链接]向日葵什么时候开花";
+    for body in ["春天到了", Q] {
+        for first in [true, false] {
+            let (a, b) = if first { (title, body) } else { (body, title) };
+            let mut w = Scheduler::default();
+            w.observe(&frame(&r.chat, "甲", &["上一条"]), rules);
+            let mut start = frame(&r.chat, "乙", &["上一条", a]);
+            let mut end = frame(&r.chat, "乙", &["上一条", a, b]);
+            if first {
+                start["messages"][1]["share_kind"] = json!("article");
+                start["messages"][1]["share_preview_hash"] = json!(crate::store::hash(title));
+            }
+            let share = &mut end["messages"][if first { 1 } else { 2 }];
+            share["share_kind"] = json!("article");
+            if !first {
+                share["share_preview_hash"] = json!(crate::store::hash(title));
+            }
+            w.observe(&start, rules);
+            w.observe(&end, rules);
+            let turns = resolve(&mut w, &r, &end);
+            assert!(turns.iter().any(|t| t.newest["text"] == body
+                && t.newest["share_kind"].is_null()
+                && t.newest["parts"] == json!([body])));
+            assert!(turns
+                .iter()
+                .all(|t| t.newest["parts"].as_array().unwrap().len() == 1));
+        }
+    }
+}
+
 fn rule(name: &str) -> Rule {
     Rule {
         chat: name.into(),

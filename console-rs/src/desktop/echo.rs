@@ -22,6 +22,7 @@ impl Message {
             && now.image_candidate == Some(true)
             && self.text.trim_matches(['[', ']']) == now.text.trim_matches(['[', ']']);
         (same_image || self.text == now.text && self.kind == now.kind)
+            && self.share.as_ref().map(|s| &s.raw) == now.share.as_ref().map(|s| &s.raw)
             && self.quoted_target == now.quoted_target
             && self.quote_text == now.quote_text
             && self.own == now.own
@@ -146,7 +147,10 @@ impl Frame {
         {
             return Echo::Conflict;
         }
-        if !echo.echo_quote_matches(quote) {
+        if !quote.map_or_else(
+            || echo.echo_quote_matches(None),
+            |q| before.exact_echo(echo, q),
+        ) {
             // The body and its native quote can be published in successive
             // frames. An absent quotation alone is not a positive receipt.
             if quote.is_some() && echo.quoted_target.is_none() && echo.quote_text.is_none() {

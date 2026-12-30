@@ -80,6 +80,9 @@ fn restricted_lane(cfg: &Value, lane: &str, counts: (i64, i64, i64)) -> Option<&
             &json!({"min_interval_seconds":cfg["passive_min_interval_seconds"],"hourly_limit":cfg["passive_hourly_limit"],"streak_limit":cfg["passive_streak_limit"]}),
             counts,
         ),
+        "active" if cfg["topic_mode"] == "auto" && counts.1 >= 5 => {
+            Some("本群最近一小时已主动参与 5 次")
+        }
         _ => restricted(cfg, counts),
     }
 }
@@ -139,6 +142,15 @@ fn inherit_turn(row: &mut Value, src: &Value) {
             .collect::<Vec<_>>();
         values.reverse();
         row["task_constraints"] = json!(values);
+    }
+    if src["topic_public"] == true
+        && matches!(text(src, "topic_kind"), "article" | "folded" | "image")
+    {
+        row["topic_kind"] = src["topic_kind"].clone();
+        row["topic_evidence"] = json!(text(src, "topic_evidence")
+            .chars()
+            .take(720)
+            .collect::<String>());
     }
     for key in [
         "lane",
@@ -338,6 +350,35 @@ fn bind_native_quote(rule: &crate::store::Rule, newest: &Value, input: &mut Valu
     }
 }
 
+// A group member who merely shared an attachment should not be asked
+// to transcribe it if a background skill couldn't inspect it. Preserve
+// explicit requests, direct quotes, mentions and personal follow-ups.
+fn suppress_unsolicited_fallback(out: &mut Value) {
+    if out["lane"] == "active"
+        && out["decision"] == "reply"
+        && out["self_mention"] != true
+        && out["self_quote"] != true
+        && out["followup"] != true
+        && out["image_request"] != true
+        && out["help_request"] != true
+        && out["addressee"] != "assistant"
+        && matches!(
+            text(out, "skill_id"),
+            "image-understanding" | "official-account-reader"
+        )
+        && matches!(text(out, "skill_status"), "failed" | "skipped" | "disabled")
+    {
+        out["decision"] = json!("silent");
+        out["reply"] = json!("");
+        out["reason"] = json!("分享内容未核实，不主动要求群友补发");
+        out["session_state"] = json!("idle");
+        out["session_reason"] = json!("本次没有向原作者发起对话");
+        for key in ["session_ttl", "session_expires_at"] {
+            out.as_object_mut().unwrap().remove(key);
+        }
+    }
+}
+
 pub async fn plan(
     s: &App,
     rule: &crate::store::Rule,
@@ -383,6 +424,9 @@ pub async fn plan(
         threads::Source::Live { adjacent },
     );
     bind_native_quote(rule, newest, &mut input);
+    if !recheck && rule.mode == "auto" && newest["prior_request"].is_null() {
+        topic::prepare(&scoped, &mut input, newest, false).await;
+    }
     let mut output = conversation::classify(&s.models, &scoped, &input).await;
     if input["image_request"] == true {
         output["image_request"] = json!(true);
@@ -503,6 +547,7 @@ pub async fn plan(
             }
         }
     }
+    suppress_unsolicited_fallback(&mut output);
     output["checked_config"] = cfg;
     Ok(output)
 }
@@ -611,6 +656,7 @@ pub async fn simulate(s: &App, v: &Value) -> R<Value> {
         "merge_reason":merge_reason,"merge_target_ms":expected_wait,
         "self_mention":binding,"evaluate_only":v["semantic"]!=true,"classify_only":!preview});
     threads::prepare(&mut cfg, &mut input, &recent, source);
+    topic::prepare(&cfg, &mut input, v, true).await;
     let mut judged = conversation::classify(&s.models, &cfg, &input).await;
     topic::consider(
         s,
@@ -695,6 +741,8 @@ pub fn decision(v: &Value, chat: &str) -> Value {
         "self_quote",
         "topic_public",
         "topic_join",
+        "topic_kind",
+        "topic_evidence",
         "topic_candidate",
         "topic_limited",
         "topic_observed",
@@ -761,6 +809,28 @@ pub fn decision(v: &Value, chat: &str) -> Value {
 mod tests {
     use super::*;
 
+    #[test]
+    fn an_unrequested_failed_visual_skill_never_prompts_a_public_retry() {
+        let root = json!({"decision":"reply","lane":"active","skill_id":"image-understanding",
+            "skill_status":"failed","addressee":"unclear","session_state":"started","score":85,"reply":"请重新发一下"});
+        let mut v = root.clone();
+        suppress_unsolicited_fallback(&mut v);
+        assert_eq!(v["decision"], "silent");
+        assert_eq!(v["reply"], "");
+        assert_eq!(v["session_state"], "idle");
+        for (k, val) in [
+            ("self_mention", json!(true)),
+            ("self_quote", json!(true)),
+            ("image_request", json!(true)),
+            ("lane", json!("passive")),
+            ("skill_status", json!("success")),
+        ] {
+            let mut v = root.clone();
+            v[k] = val;
+            suppress_unsolicited_fallback(&mut v);
+            assert_eq!(v["decision"], "reply");
+        }
+    }
     #[tokio::test]
     async fn verified_quote_is_one_direct_turn_despite_another_thread_and_all_rate_limits() {
         let models = crate::models::Models::offline(std::path::PathBuf::new());

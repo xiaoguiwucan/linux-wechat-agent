@@ -4,7 +4,7 @@ use super::{pacing, text, threads, App};
 use crate::conversation::{offer, topic};
 use serde_json::{json, Value};
 
-fn enabled(cfg: &Value) -> bool {
+pub(super) fn enabled(cfg: &Value) -> bool {
     matches!(text(cfg, "topic_mode"), "auto" | "observe")
         && cfg["quote_mode"] != "off"
         && cfg["natural_chat"] == true
@@ -14,13 +14,143 @@ fn enabled(cfg: &Value) -> bool {
         && cfg["auto_reply_enabled"] == true
 }
 
+// Resolve only this inbound item. Never use another speaker's latest
+// upload, a guessed link destination or a previous article's body.
+async fn image_evidence(cfg: &Value, input: &Value) -> Result<String, String> {
+    let chat = text(input, "chat");
+    let sender = text(input, "sender");
+    let ctx = &input["image_context"];
+    if ctx["single"] != true
+        || ctx["verified"] != true
+        || ctx["sender"] != sender
+        || cfg["image_capture"] != true
+        || cfg["image_analyze"] != true
+    {
+        return Err("图片未绑定".into());
+    }
+    let mut policy = cfg.clone();
+    policy["image_context"] = ctx.clone();
+    let group = crate::scope::group_id(chat)?;
+    let settings = crate::vision::settings(chat, cfg)?;
+    let (_, data, uid) = crate::photos::recent_image(chat, sender, &policy).await?;
+    // The capture commit can precede registration of the gallery job.
+    // Let that job claim the row. Never pay for a second inference.
+    let mut hit = None;
+    for ms in [0, 120, 260, 520, 1000] {
+        if ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        }
+        crate::photos::confirm_context(chat, sender, ctx, &uid)?;
+        hit = crate::photos::cached_reply(&group, &uid, &settings, &data).await;
+        if hit.is_some() {
+            break;
+        }
+    }
+    let hit = hit.ok_or("未取得本图摘要")?;
+    crate::photos::confirm_context(chat, sender, ctx, &uid)?;
+    Ok(text(&hit, "description").to_string())
+}
+
+fn excerpt(kind: &str, row: &Value) -> String {
+    let raw = match kind {
+        "article" if !text(row, "share_title").trim().is_empty() => [
+            text(row, "share_title"),
+            text(row, "share_summary"),
+            text(row, "share_source"),
+        ]
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(" · "),
+        "folded" if row["share_verified"] == true && row["share_truncated"] != true => {
+            text(row, "share_body").to_string()
+        }
+        "image" => text(row, "topic_evidence").to_string(),
+        _ => return String::new(),
+    };
+    // Forwarded clips often append a URL, tracking code and an @-like
+    // token. None is part of what the model needs to understand.
+    let lower = raw.to_ascii_lowercase();
+    let stop = ["https://", "http://", "www."]
+        .iter()
+        .filter_map(|p| lower.find(p))
+        .min()
+        .unwrap_or(raw.len());
+    raw[..stop]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(720)
+        .collect()
+}
+
+pub(super) async fn prepare(cfg: &Value, input: &mut Value, row: &Value, simulated: bool) {
+    let kind = if row["standalone_image"] == true {
+        "image"
+    } else if simulated && row["share_kind"].is_null() {
+        text(row, "kind")
+    } else {
+        text(row, "share_kind")
+    };
+    if !matches!(kind, "article" | "image" | "folded") {
+        input["review_public"] = json!(enabled(cfg) && input["multiple_turns"] != true);
+        return;
+    }
+    input["topic_kind"] = json!(kind);
+    if !enabled(cfg)
+        || cfg[format!("topic_{kind}_enabled")] == false
+        || cfg["sender_ambiguous"] == true
+        || cfg["sender_allowed"] == false
+        || !input["quoted_target"].is_null()
+        || input["multiple_turns"] == true
+        || input["parts"].as_array().is_some_and(|p| p.len() > 1)
+    {
+        return;
+    }
+    let evidence = if kind == "image" && !simulated {
+        let started = std::time::Instant::now();
+        let hit = tokio::time::timeout(
+            std::time::Duration::from_secs(9),
+            image_evidence(cfg, input),
+        )
+        .await;
+        let description = hit.ok().and_then(Result::ok).unwrap_or_default();
+        let ok = !description.is_empty();
+        crate::trace::emit(
+            text(input, "chat"),
+            text(input, "sender"),
+            "vision",
+            if ok { "ok" } else { "skip" },
+            if ok {
+                "主动接话复用本图摘要"
+            } else {
+                "未获得已核实的本图摘要，跳过主动接话"
+            },
+            started.elapsed().as_millis() as u64,
+        );
+        excerpt(kind, &json!({"topic_evidence":description}))
+    } else {
+        excerpt(kind, row)
+    };
+    if !evidence.is_empty() {
+        input["topic_evidence"] = json!(evidence);
+    }
+}
+
+pub(crate) fn trigger<'a>(v: &'a Value, body: &'a str) -> &'a str {
+    v["topic_evidence"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(body)
+}
+
 pub(super) fn require_quote(cfg: &Value, decision: &mut Value) {
     if decision["topic_join"] == true
         || (enabled(cfg)
             && cfg["topic_mode"] == "auto"
             && decision["lane"] == "active"
-            && decision["decision"] == "reply"
-            && decision["image_request"] != true)
+            && decision["decision"] == "reply")
     {
         decision["require_quote"] = json!(true);
     }
@@ -28,7 +158,7 @@ pub(super) fn require_quote(cfg: &Value, decision: &mut Value) {
 
 fn blocked(cfg: &Value, body: &str, sent: &[(i64, String)]) -> Option<&'static str> {
     let gap = cfg["topic_gap_minutes"].as_i64().unwrap_or(10).clamp(5, 60) * 60;
-    let cap = cfg["topic_hourly_limit"].as_u64().unwrap_or(5).clamp(1, 6);
+    let cap = cfg["topic_hourly_limit"].as_u64().unwrap_or(5).clamp(1, 5);
     let repeat = cfg["topic_repeat_minutes"]
         .as_i64()
         .unwrap_or(30)
@@ -78,7 +208,7 @@ pub(super) async fn consider(
         || out["lane"] != "active"
         || out["decision"] != "silent"
         || input["multiple_turns"] == true
-        || input["image_context"].is_object()
+        || (input["image_context"].is_object() && input["topic_kind"] != "image")
         || !input["quoted_target"].is_null()
         || input["image_request"] == true
         || out["self_mention"] == true
@@ -94,12 +224,17 @@ pub(super) async fn consider(
         return;
     }
     out["topic_public"] = json!(true);
+    if input["topic_kind"].is_string() {
+        out["topic_kind"] = input["topic_kind"].clone();
+        out["topic_evidence"] = input["topic_evidence"].clone();
+    }
     let Some(candidate) = topic::candidate(cfg, input, out, history) else {
         return;
     };
     out["topic_candidate"] = candidate["kind"].clone();
     let mut probe = out.clone();
     probe["decision"] = json!("reply");
+    probe["topic_join"] = json!(true);
     probe["addressee"] = json!("group");
     pacing::apply(cfg, input, &mut probe, budget.counts, budget.traffic);
     threads::apply(cfg, input, &mut probe);
@@ -113,7 +248,7 @@ pub(super) async fn consider(
             out["reason"] = json!("暂时无法核对本群接话次数，保持安静");
             return;
         };
-        if let Some(reason) = blocked(cfg, text(input, "text"), &entries) {
+        if let Some(reason) = blocked(cfg, trigger(input, text(input, "text")), &entries) {
             out["reason"] = json!(reason);
             out["topic_limited"] = json!(true);
             return;
@@ -130,8 +265,18 @@ pub(super) async fn consider(
 fn apply(cfg: &Value, out: &mut Value, verdict: offer::Outcome, preview: bool) {
     out["source"] = json!("semantic");
     match verdict {
+        offer::Outcome::Declined { reason, confidence } => {
+            out["confidence"] = json!(confidence);
+            out["reason"] = json!(reason);
+            if reason == offer::DIRECTED {
+                out["topic_public"] = json!(false);
+                out["addressee"] = json!("other");
+                out.as_object_mut().unwrap().remove("topic_evidence");
+            }
+        }
         offer::Outcome::Silent => out["reason"] = json!("群友正在聊，没有合适的新内容可补充"),
-        offer::Outcome::Unavailable => out["reason"] = json!("未能确认适合跟话题，保持安静"),
+        offer::Outcome::Unavailable => out["reason"] = json!("跟话题模型返回格式异常，未发送"),
+        offer::Outcome::Failed(reason) => out["reason"] = json!(reason),
         offer::Outcome::Join {
             line,
             confidence,
@@ -195,6 +340,51 @@ mod tests {
         assert_eq!(d["topic_join"], true);
         assert_eq!(d["lane"], "active");
         assert_eq!(d["session_state"], "idle");
+    }
+    #[test]
+    fn share_evidence_excludes_raw_links_and_unverified_folds() {
+        let mut row = json!({"share_body":"昨日新书推介 https://example.invalid/a @登录名","share_truncated":false});
+        assert!(excerpt("folded", &row).is_empty());
+        row["share_verified"] = json!(true);
+        assert_eq!(excerpt("folded", &row), "昨日新书推介");
+        row["share_truncated"] = json!(true);
+        assert!(excerpt("folded", &row).is_empty());
+        assert_eq!(
+            excerpt(
+                "article",
+                &json!({"share_title":"小城","share_summary":"小桥流水","share_source":"杂志"})
+            ),
+            "小城 · 小桥流水 · 杂志"
+        );
+    }
+    #[test]
+    fn pair_permission_cannot_bypass_room_limits_or_promote_private_context() {
+        let cfg = json!({"topic_mode":"auto","topic_pair_enabled":true,"participation_pct":20});
+        let mut input = json!({"atmosphere":"pair","atmosphere_messages":5,"participation_pct":0});
+        let active =
+            json!({"decision":"reply","lane":"active","topic_join":true,"addressee":"group"});
+        let mut d = active.clone();
+        threads::apply(&cfg, &input, &mut d);
+        require_quote(&cfg, &mut d);
+        assert_eq!(d["decision"], "reply");
+        assert_eq!(d["require_quote"], true);
+        input["participation_pct"] = json!(20);
+        threads::apply(&cfg, &input, &mut d);
+        assert_eq!(d["decision"], "silent");
+        let mut d = json!({"topic_public":true,"topic_evidence":"仅供判断"});
+        apply(
+            &cfg,
+            &mut d,
+            offer::Outcome::Declined {
+                reason: offer::DIRECTED,
+                confidence: 0.98,
+            },
+            false,
+        );
+        assert_eq!(d["topic_public"], false);
+        assert!(d["topic_evidence"].is_null());
+        assert!(super::super::restricted_lane(&cfg, "active", (9999, 5, 0)).is_some());
+        assert!(super::super::restricted_lane(&cfg, "direct", (0, 90, 90)).is_none());
     }
     #[test]
     fn hourly_gap_and_repeat_are_separate_rolling_limits() {

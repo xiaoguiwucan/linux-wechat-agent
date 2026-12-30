@@ -425,6 +425,20 @@ fn local(cfg: &Value, input: &Value) -> Value {
         out["image_request"] = json!(false);
         return stop(out, "微信原生引用本人消息，按明确点名回复");
     }
+    // A card title / folded excerpt is untrusted quoted material, even
+    // when the author has put our display name in the title.
+    if matches!(text(input, "topic_kind"), "article" | "folded" | "image") {
+        out["decision"] = json!("silent");
+        out["source"] = json!("score");
+        return stop(
+            out,
+            if text(input, "topic_evidence").is_empty() {
+                "没有可核实的本条分享内容，保持安静"
+            } else {
+                "分享内容暂未通过接话条件"
+            },
+        );
+    }
     let rows = recent(input);
     let call = language::identify(cfg, body, binding, rows, sender);
     if cfg["sender_ambiguous"] == true && call != Call::Direct {
@@ -723,7 +737,29 @@ fn local(cfg: &Value, input: &Value) -> Value {
         out["semantic_candidate"] = json!(true);
         out["semantic_reason"] = json!(continuity::SEMANTIC);
         return stop(out, continuity::SEMANTIC);
-    } else if cfg["semantic"] == true
+    }
+    // Only route ordinary public speech here. Direct calls, questions
+    // and existing threads keep their own classification and priority.
+    if input["review_public"] == true
+        && out["semantic_candidate"] != true
+        && topic::reviewable(cfg, input, &out)
+    {
+        out["topic_review"] = json!(true);
+        out["semantic_candidate"] = json!(false);
+        out["decision"] = json!("silent");
+        out["session_state"] = json!("idle");
+        out["session_reason"] = json!("等待群聊语义判断，未开启个人对话");
+        return stop(
+            out,
+            if cfg["topic_text_enabled"] == false {
+                "本群未启用普通聊天跟话题"
+            } else {
+                "未满足本群跟话题条件"
+            },
+        );
+    }
+    if out["semantic_candidate"] != true
+        && cfg["semantic"] == true
         && (number(cfg, "semantic_low", 20) as i64..=number(cfg, "semantic_high", 64) as i64)
             .contains(&score)
     {

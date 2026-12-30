@@ -196,7 +196,7 @@ fn matches_tail(frame: &Value, hint: &Hint) -> bool {
         m["kind"] == "text"
             && m["own"] != true
             && text(m, "sender") == hint.sender
-            && text(m, "text") == hint.body
+            && crate::desktop::hint_matches_body(m, &hint.body)
     })
 }
 
@@ -536,6 +536,20 @@ impl Scheduler {
                 .filter(|at| now.saturating_duration_since(**at) < Duration::from_secs(60))
                 .count();
             let elapsed = pending.batch.age(now).as_millis() as u64;
+            if pending.images.single_uid.is_some() {
+                let Some(turn) = media::single_turn(&pending, rule, &selected, now, rate) else {
+                    return Ok(None);
+                };
+                crate::trace::emit(
+                    &rule.chat,
+                    &pending.hint.sender,
+                    "merge",
+                    "ok",
+                    "未收到配文，已核对本群新图片行，等待原图核验",
+                    elapsed,
+                );
+                return Ok(Some((rule.clone(), selected, vec![turn])));
+            }
             let Some(mut turn) = pending.batch.resolve(rows, rule, now, rate) else {
                 crate::trace::emit(
                     &rule.chat,
@@ -548,6 +562,49 @@ impl Scheduler {
                 return Ok(None);
             };
             media::annotate(rule, &selected, &mut turn, &pending.images);
+            if let [only] = turn.as_mut_slice() {
+                if only.newest["share_kind"] == "folded"
+                    && matches!(text(&rule.policy, "topic_mode"), "auto" | "observe")
+                    && rule.mode == "auto"
+                    && rule.policy["topic_folded_enabled"] != false
+                    && rule.policy["quote_mode"] != "off"
+                    && rule.policy["natural_chat"] != false
+                    && rule.policy["semantic"] != false
+                    && rule.policy["atmosphere_enabled"] != false
+                    && tail(&selected).is_some_and(|v| {
+                        v["share_hash"] == only.newest["share_hash"]
+                            && recent_clock(text(v, "time"))
+                    })
+                {
+                    let sender = text(&only.newest, "sender").to_owned();
+                    match desktop.expand_folded(&selected).await {
+                        Ok(body) => {
+                            only.newest["share_body"] = json!(body);
+                            only.newest["share_verified"] = json!(true);
+                            only.newest["share_truncated"] = json!(false);
+                            if let Some(last) = only.transcript.last_mut() {
+                                last.clone_from(&only.newest);
+                            }
+                            crate::trace::emit(
+                                &rule.chat,
+                                &sender,
+                                "receive",
+                                "ok",
+                                "微信原生引用已核对折叠消息作者和完整分享文字",
+                                0,
+                            );
+                        }
+                        Err(_) => crate::trace::emit(
+                            &rule.chat,
+                            &sender,
+                            "receive",
+                            "wait",
+                            "未能复核折叠全文，仅保留已核实预览，禁止按前缀发送",
+                            0,
+                        ),
+                    }
+                }
+            }
             turn
         } else {
             Vec::new()
@@ -859,7 +916,13 @@ impl Scheduler {
                 continue;
             }
             if slot.image.is_some() && rule.strategy == "persona" {
-                media::observe(slot, rule, frame, instant);
+                media::observe(
+                    slot,
+                    rule,
+                    frame,
+                    instant,
+                    known && same && !replacement && (added == 1 || (late && self.late_rows == 1)),
+                );
                 if foreground && slot.image_added == 0 {
                     self.late = 0;
                     self.late_rows = 0;
@@ -1113,6 +1176,8 @@ impl Scheduler {
                 if slot.pending.as_ref().is_some_and(|p| {
                     p.batch.priority() == priority
                         && p.batch.remaining(instant).is_zero()
+                        && (p.images.single_uid.is_none()
+                            || p.batch.age(instant) >= media::interval(&rules[index]))
                         && !(!p.images.is_empty()
                             && p.batch.age(instant) < media::interval(&rules[index])
                             && crate::photos::capture_pending(&rules[index].chat, ""))

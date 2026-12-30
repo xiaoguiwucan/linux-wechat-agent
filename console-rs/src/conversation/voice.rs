@@ -75,6 +75,9 @@ fn redact_line(s: &str, names: &[&str], len: usize) -> String {
 pub(super) fn topic_line(cfg: &Value, input: &Value, line: &str) -> String {
     redact_line(line, &redactions(cfg, input), 140)
 }
+pub(super) fn topic_evidence(cfg: &Value, input: &Value, line: &str) -> String {
+    redact_line(line, &redactions(cfg, input), 720)
+}
 pub(super) fn router_input(cfg: &Value, input: &Value) -> Value {
     let rows = member_history(input);
     let sender = text(input, "sender");

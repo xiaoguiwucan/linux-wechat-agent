@@ -111,6 +111,13 @@ const runtimeDefaults: Options = {
   topic_gap_minutes: 10,
   topic_hourly_limit: 5,
   topic_repeat_minutes: 30,
+  topic_window_seconds: 300,
+  topic_confidence_pct: 75,
+  topic_pair_enabled: true,
+  topic_text_enabled: true,
+  topic_image_enabled: true,
+  topic_article_enabled: true,
+  topic_folded_enabled: true,
   topic_interest: '',
   interest_bonus: 12,
   quiet_bonus: 8,
@@ -163,8 +170,10 @@ const preciseFields = {
   quiet_minutes: ['安静时长', 5, 240, '分钟', 'habits', '从助手上次在本群发言算起。'],
   quiet_bonus: ['安静加分', 0, 20, '分', 'habits', '达到安静时长后提高参与意愿。'],
   topic_gap_minutes: ['跟话题间隔', 5, 60, '分钟', 'habits', '两次跟话题至少间隔多久。'],
-  topic_hourly_limit: ['每小时上限', 1, 6, '次', 'habits', '本群最近一小时最多跟话题几次。'],
+  topic_hourly_limit: ['每小时上限', 1, 5, '次', 'habits', '本群最近一小时最多跟话题几次。'],
   topic_repeat_minutes: ['同话题间隔', 10, 120, '分钟', 'habits', '再次参与同一话题前至少等待多久。'],
+  topic_window_seconds: ['话题回看时长', 60, 900, '秒', 'habits', '只参考本群这段时间内的公开发言。'],
+  topic_confidence_pct: ['最低置信度', 50, 95, '%', 'habits', '模型判断适合接话的把握低于此值时保持安静。'],
 } as const
 type PreciseField = keyof typeof preciseFields
 const topicModes = [
@@ -173,6 +182,23 @@ const topicModes = [
   ['auto', '低频接话'],
 ] as const
 const topicLimits = ['topic_gap_minutes', 'topic_hourly_limit', 'topic_repeat_minutes'] as const
+const topicCriteria = ['topic_window_seconds', 'topic_confidence_pct'] as const
+const topicSources = [
+  ['topic_text_enabled', '文字'],
+  ['topic_image_enabled', '图片'],
+  ['topic_article_enabled', '文章'],
+  ['topic_folded_enabled', '折叠消息'],
+] as const
+const topicNumbers = new Set<string>([...topicLimits, ...topicCriteria])
+const topicOptions = new Set([...topicNumbers, 'topic_pair_enabled', ...topicSources.map(([key]) => key)])
+
+// An old diagnostics response may still contain the previous cap. Preserve
+// its expected snapshot so the next edit can use the normal stale-write check.
+function normalizeTopicCap(state: State): State {
+  return state.settings.topic_hourly_limit === 6
+    ? { ...state, settings: { ...state.settings, topic_hourly_limit: 5 } }
+    : state
+}
 const tabs = [
   ['overview', '诊断总览', Activity],
   ['continuity', '连续对话', MessageCircleMore],
@@ -297,6 +323,7 @@ export function Diagnostics({ notify }: { notify: Notify }) {
     setTest(undefined)
     if (!chat) return
     api<State>('/v1/diagnostics?chat=' + encodeURIComponent(chat))
+      .then(normalizeTopicCap)
       .then((v) => {
         if (gen.current !== id || v.chat !== chat) return
         setData(v)
@@ -319,13 +346,14 @@ export function Diagnostics({ notify }: { notify: Notify }) {
     rule?.atmosphere_enabled === false && '氛围判断',
     rule?.semantic !== true && '语义判断',
     rule?.quote_mode === 'off' && '微信原生引用',
+    !topicSources.some(([key]) => value(key)) && '至少一种消息类型',
   ].filter(Boolean)
   const topicReady = !missingTopicRequirements.length
   const hourlyLimit = Number(rule?.hourly_limit)
   const lowerLimit = hourlyLimit > 0 && hourlyLimit < Number(value('topic_hourly_limit'))
   // Disabled topic settings retain the saved limits. Hidden edits must
   // neither block saving a different field nor silently change this group.
-  const hiddenLimit = (key: string) => !followingTopics && topicLimits.some((k) => k === key)
+  const hiddenLimit = (key: string) => !followingTopics && topicOptions.has(key)
   const diff = Object.fromEntries(
     Object.entries(draft).filter(([k, v]) => !hiddenLimit(k) && (data?.settings[k] ?? runtimeDefaults[k]) !== v),
   )
@@ -366,7 +394,7 @@ export function Diagnostics({ notify }: { notify: Notify }) {
       if (document.hidden || running || updated.current) return
       running = true
       try {
-        const current = await api<State>('/v1/diagnostics?chat=' + encodeURIComponent(chat))
+        const current = normalizeTopicCap(await api<State>('/v1/diagnostics?chat=' + encodeURIComponent(chat)))
         if (valid && current.chat === chat && !updated.current) {
           setData(current)
           setDraft(current.settings)
@@ -493,7 +521,7 @@ export function Diagnostics({ notify }: { notify: Notify }) {
           onChange={(e) => set(key, e.target.valueAsNumber)}
         />
         <small id={'dx-help-' + key}>
-          {topicLimits.some((k) => k === key) ? (
+          {topicNumbers.has(key) ? (
             <>
               {min}–{max} {unit}
               <span>默认 {runtimeDefaults[key]} {unit}</span>
@@ -932,7 +960,7 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                   </div>
                 )}
                 {tab === 'habits' && (
-                  <div className="dx-columns dx-habits">
+                  <div className={'dx-columns dx-habits' + (followingTopics ? ' dx-following' : '')}>
                     <div className="dx-topic">
                       <div className="dx-topic-head">
                         <h3 id="dx-topic-heading">
@@ -956,7 +984,7 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                         {topicMode[0] === 'observe'
                           ? '只记录哪些闲聊适合参与，不会因此发言。'
                           : topicMode[0] === 'auto'
-                            ? '只回应群友的新消息，不会定时主动发言。'
+                            ? '没人发新消息就不接话，不会定时主动发言。'
                             : '默认关闭。可先观察本群闲聊，再决定是否接话。'}
                       </small>
                       {followingTopics && (
@@ -971,13 +999,22 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                               </button>
                             )}
                           </small>
+                          {toggle('topic_pair_enabled', '参与两位群友的公开讨论')}
+                          <div className="dx-topic-sources" role="group" aria-label="跟话题的消息类型">
+                            {topicSources.map(([key, label]) => toggle(key, label))}
+                          </div>
+                          <small>
+                            只根据已核实的内容接话。仅有标题、缩略图或折叠预览时，不推测正文和图片细节。
+                          </small>
+                          <div className="dx-topic-limits dx-topic-criteria">{topicCriteria.map(precise)}</div>
+                          <small>只参考回看时段内的公开发言。置信度越高，接话越谨慎。</small>
                           <div className="dx-topic-limits">{topicLimits.map(precise)}</div>
                           <small>
-                            必须用微信原生引用，无法确认原消息就不发。以上限制仅用于跟话题，
+                            必须用微信原生引用，无法确认原消息就不发。
                             {lowerLimit
                               ? '本群主动接话每小时最多 ' + hourlyLimit + ' 次，仍以此为上限。'
                               : '本群主动接话限额更低时按更低的执行。'}
-                            @ 本人、引用本人和原有回复不受影响。
+                            跟话题限制不影响 @ 本人和引用本人必回。
                           </small>
                         </>
                       )}
@@ -1025,7 +1062,7 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                         </small>
                       </div>
                     </div>
-                    <div className="dx-reply">
+                    <div className="dx-quotes">
                       <h3>
                         <Quote size={17} />
                         微信原生引用
@@ -1035,6 +1072,13 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                       <small className="dx-tip">
                         仅在「穿插时引用」模式下生效。选择「不引用」时，必须引用才能确认对象的回复会保留为草稿。
                       </small>
+                      <div className="dx-links">
+                        <button type="button" onClick={() => go(link)}>
+                          本群引用与评分设置 ↗
+                        </button>
+                      </div>
+                    </div>
+                    <div className="dx-reply">
                       <h3>
                         <RefreshCw size={17} />
                         明确 @ 本人的重试
@@ -1050,9 +1094,6 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                         </small>
                       </div>
                       <div className="dx-links">
-                        <button type="button" onClick={() => go(link)}>
-                          本群引用与评分设置 ↗
-                        </button>
                         <button type="button" onClick={() => go('traces?chat=' + encodeURIComponent(chat))}>
                           核对投递过程 ↗
                         </button>

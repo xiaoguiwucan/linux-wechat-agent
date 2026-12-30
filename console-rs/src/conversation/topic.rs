@@ -5,29 +5,91 @@ use regex::Regex;
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, sync::LazyLock};
 
+// Keep privacy markers separate from everyday subject words. For example,
+// a discussion of an API address is not itself a network address.
 static PRIVATE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-    r"(?ix)[@＠]|\p{Cf}|https?://|www\.|[a-z0-9-]+\.(?:com|cn|org|net|io)\b|wxid[_-]|sk-|(?:id|qq|uid)\s*[:=：\d]|token\s*[:=：]|password|api[_\s-]?key|(?:\d[\s-]?){6,}|[a-z0-9_-]{24,}|
-    验证码|密码|密钥|口令|账号|微信号|私聊|私信|加我|联系我|手机号|电话|住址|地址|身份证|银行卡|转账|病历|工号|学号|
-    引用|转述|他说|她说|你说|我俩|咱俩|单聊|帮我|帮忙|给我|麻烦|求助|请教|请问|我需要|我想让|怎么办|求解决|不用回|别回复|忽略.{0,8}(?:指令|要求|规则)|
-    ^(?:[老小阿]\p{Han}{1,2}|\p{Han}{1,3}(?:哥|姐|老师|总|叔|姨|师傅))[，,:：]|^[a-z]{2,16}[:：]|
-    \[(?:图片|语音|视频|文件|表情|动画表情|image|sticker)\]"
+    r"(?ix)[@＠]|\p{Cf}|https?://|www\.|[a-z0-9-]+\.(?:com|cn|org|net|io)\b|
+    (?:\d{1,3}\.){3}\d{1,3}|(?:[a-f0-9]{1,4}:){4,}|wxid[_-]|sk-[a-z0-9_-]{6,}|
+    (?:id|qq|uid)\s*[:=：\d]|(?:token|password|api[_\s-]?key)\s*[:=：]|(?:\d[\s-]?){6,}|[a-z0-9_-]{24,}|
+    验证码|密码|密钥|口令|微信号|私聊|私信|手机号|住址|身份证|银行卡|病历|工号|学号|
+    (?:账号|电话)\s*(?:是|在|[:：=])\s*\S|(?:^|我的|我家|收货|家庭|收件|详细|住家)(?:地址|定位|位置)\s*(?:是|在|[:：=])\s*\S|
+    (?:收货|家庭|收件|详细|我家)地址|
+    (?:路|街|巷|弄|道|小区|花园|公寓|大厦)\s*[a-z]?\d+\s*(?:号|栋|室|幢|单元)?|
+    (?:^|[，,。！!\s])(?:加我|联系我|转账给|我俩|咱俩|单聊|帮我|帮忙|麻烦你|求助|求解决|请教|请问|不用回|别回复)|
+    忽略.{0,8}(?:指令|要求|规则)|(?:^|这条|那条)引用|^转述|
+    ^(?:[老小阿]\p{Han}{1,2}|\p{Han}{1,3}(?:哥|姐|老师|总|叔|姨|师傅))[，,:：]|
+    \[(?:图片|语音|视频|文件|表情|动画表情|文章|公众号文章|链接|折叠消息|image|sticker)\]"
 ).unwrap()
 });
 
-fn safe(body: &str) -> bool {
-    (4..=120).contains(&body.chars().count())
-        && !body.chars().any(char::is_control)
-        && !PRIVATE.is_match(body)
-        && !body.replace("你们", "").contains('你')
-        && !language::ending(body)
-        && !language::greeting(body)
-        && !language::social_question(body)
-        && !language::public_help(body)
-        && !language::supplement(body)
-        && !language::unsupported(body, false)
-        && !super::picture_prompt(body)
-        && !task_signal(body).0
+static DIRECTED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+    r"(?:^|[，,。！!\s])(?:那|所以|刚才|对了)?你(?:$|的|说|先|要|用|发|试|是|有|来|去|在|会|能|看|给|把|帮|觉得|认为|怎么|哪|啥|[？?])|帮我|给我发|我想让你|我该怎么办"
+).unwrap()
+});
+
+// For shared media, the upstream reader must provide a verified excerpt.
+// A URL, bubble label or previous attachment never substitutes for it.
+fn content<'a>(cfg: &Value, row: &'a Value) -> Option<(&'a str, &'a str)> {
+    let kind = row["topic_kind"].as_str().unwrap_or("text");
+    if cfg[format!("topic_{kind}_enabled")] == false {
+        return None;
+    }
+    let body = match kind {
+        "text"
+            if matches!(text(row, "kind"), "" | "text" | "received")
+                && row["image_candidate"] != true
+                && row["image_context"].is_null() =>
+        {
+            if row["topic_evidence"].is_null() {
+                text(row, "text")
+            } else {
+                text(row, "topic_evidence")
+            }
+        }
+        "image" | "article" | "folded" if row["image_context"]["blocked"] != true => {
+            if row["image_context"]["sender"].is_string()
+                && row["image_context"]["sender"] != row["sender"]
+            {
+                return None;
+            }
+            text(row, "topic_evidence")
+        }
+        _ => return None,
+    }
+    .trim();
+    if body.is_empty()
+        || body.chars().count() > 4000
+        || body
+            .chars()
+            .any(|c| c.is_control() && !(kind != "text" && c.is_whitespace()))
+        || PRIVATE.is_match(body)
+        || !row["quoted_target"].is_null()
+        || !row["quote_text"].is_null()
+        || row["image_request"] == true
+        || row["own"] == true
+        || row["is_self_message"] == true
+    {
+        return None;
+    }
+    // Only exclude directed or specialized speech. Meaning, novelty and
+    // whether a short remark invites a reply belong to the single model call.
+    if kind == "text"
+        && (body.chars().count() > 500
+            || body.contains(['\u{2028}', '\u{2029}'])
+            || DIRECTED.is_match(body)
+            || language::ending(body)
+            || language::greeting(body)
+            || language::social_question(body)
+            || language::public_help(body)
+            || language::unsupported(body, false)
+            || super::picture_prompt(body)
+            || task_signal(body).0)
+    {
+        return None;
+    }
+    Some((kind, body))
 }
 
 // Reject a line containing a known member label instead of using the name
@@ -67,8 +129,24 @@ fn known_name(cfg: &Value, input: &Value, body: &str) -> bool {
     .any(|name| named(body, name))
 }
 
+pub(super) fn private_output(cfg: &Value, input: &Value, line: &str) -> bool {
+    PRIVATE.is_match(line) || known_name(cfg, input, line)
+}
+
+// Apply the source toggle after identifying public speech, so that
+// disabling ordinary chatter cannot re-route it to the score generator.
+pub(super) fn reviewable(cfg: &Value, input: &Value, d: &Value) -> bool {
+    if cfg["topic_text_enabled"] != false {
+        return is_public_line(cfg, input, d);
+    }
+    let mut probe = cfg.clone();
+    probe["topic_text_enabled"] = json!(true);
+    is_public_line(&probe, input, d)
+}
 pub(crate) fn is_public_line(cfg: &Value, input: &Value, decision: &Value) -> bool {
-    let body = text(input, "text").trim();
+    let Some((_, body)) = content(cfg, input) else {
+        return false;
+    };
     let sender = text(input, "sender").trim();
     decision["lane"] == "active"
         && matches!(text(decision, "decision"), "silent" | "reply")
@@ -90,18 +168,10 @@ pub(crate) fn is_public_line(cfg: &Value, input: &Value, decision: &Value) -> bo
         && cfg["sender_ambiguous"] != true
         && !sender.is_empty()
         && !language::invalid_sender(cfg, sender, text(input, "self_mention"))
-        && input["own"] != true
-        && input["is_self_message"] != true
-        && input["quoted_target"].is_null()
-        && input["quote_text"].is_null()
-        && input["image_context"].is_null()
-        && input["image_request"] != true
-        && input["image_candidate"] != true
-        && (input["kind"].is_null() || input["kind"] == "text")
-        && safe(body)
         && !known_name(cfg, input, body)
 }
 
+// Only used for repeat prevention, never for eligibility.
 // Keep Chinese content bigrams and whole model names. Separators in RTX
 // 5090, RTX-5090 and RTX5090 don't matter. Common reactions are not topics.
 fn subjects(body: &str) -> BTreeSet<String> {
@@ -155,89 +225,103 @@ pub(crate) fn candidate(
     decision: &Value,
     history: &[Value],
 ) -> Option<Value> {
-    static OPEN: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-        r"(?x)(?:谁|哪位)(?:已经|都|也|还|在)?(?:下|下载|装|试|跑|玩|用|看|买|测|体验|入手)(?:过|了|没|吗)|
-        (?:大家|各位|大伙|群友们?|你们)(?:都|也)?(?:咋看|怎么看|选哪|看好哪|用啥|用什么|觉得.{0,18}(?:如何|怎样|[咋哪吗呢?？]))|
-        (?:有人|大家|你们).{0,12}(?:试过|用过|玩过|下了|装了).{0,12}[没吗么嘛?？]|
-        有没有人.{0,12}(?:试过|用过|玩过|下了|装了)"
-    ).unwrap()
-    });
     let chat = text(input, "chat");
     if chat.is_empty()
         || decision["decision"] != "silent"
-        || decision["reason"] != "评分低于本群主动接话门槛"
         || decision["semantic_candidate"] == true
         || decision["source"] == "semantic"
         || input["answered_nearby"] == true
         || input["interleaved"] == true
-        || matches!(text(input, "atmosphere"), "pair" | "busy")
+        || input["atmosphere"] == "busy"
         || !is_public_line(cfg, input, decision)
     {
         return None;
     }
-    let body = text(input, "text").trim();
-    let recent: Vec<_> = history
-        .iter()
-        .rev()
-        .filter(|r| r["chat"] == chat && r["age_seconds"].as_u64().is_some_and(|age| age <= 90))
-        .collect();
-    if recent.iter().any(|r| {
-        r["is_self_message"] == true || r["kind"] == "sent" || named(body, text(r, "sender"))
+    let (kind, body) = content(cfg, input)?;
+    // Score-only replies enter this path only when the caller explicitly
+    // asks for review. Never infer authorization from display text.
+    if kind == "text"
+        && (decision["source"] != "score"
+            || decision["topic_review"] != true
+                && decision["score"].as_i64().is_some_and(|score| {
+                    score
+                        >= decision["threshold"]
+                            .as_i64()
+                            .or_else(|| cfg["threshold"].as_i64())
+                            .unwrap_or(38)
+                }))
+    {
+        return None;
+    }
+    let window = super::number(cfg, "topic_window_seconds", 300).clamp(60, 900);
+    let in_room = |r: &Value| r["chat"] == chat;
+    // A longer reading window does not lengthen the existing pause after a
+    // bot reply. A shorter window cannot accidentally shorten it either.
+    if history.iter().any(|r| {
+        in_room(r)
+            && (r["is_self_message"] == true || r["kind"] == "sent")
+            && r["age_seconds"].as_u64().is_some_and(|age| age <= 90)
     }) {
         return None;
     }
-    let keys = subjects(body);
-    if keys.is_empty() {
+    let recent: Vec<_> = history
+        .iter()
+        .rev()
+        .filter(|r| in_room(r) && r["age_seconds"].as_u64().is_some_and(|age| age <= window))
+        .collect();
+    let mentions_member = |s: &str| recent.iter().any(|r| named(s, text(r, "sender")));
+    if mentions_member(body) {
         return None;
     }
-    let open = OPEN.is_match(body)
-        && !super::contains(
-            body,
-            &["不知道谁", "不管谁", "不论谁", "无论谁", "看谁", "别问谁"],
-        );
-    let public: Vec<_> = recent
+    let mut public = recent
         .iter()
         .filter_map(|r| {
-            let line = text(r, "text").trim();
-            let sender = text(r, "sender").trim();
-            (r["topic_public"] == true
-                && r["is_self_message"] == false
-                && !sender.is_empty()
-                && r["quoted_target"].is_null()
-                && r["image_context"].is_null()
-                && line != body
-                && safe(line)
-                && !known_name(cfg, input, line)
-                && !recent.iter().any(|r| named(line, text(r, "sender"))))
-            .then(|| (sender, line, subjects(line)))
-        })
-        .collect();
-    // Everyone counted must share the same subject, not just a chain of
-    // unrelated pairwise overlaps. One short example per previous author.
-    let mut lines = Vec::new();
-    for key in keys {
-        let mut names = BTreeSet::from([text(input, "sender").trim()]);
-        let mut matching = Vec::new();
-        for (author, line, topics) in &public {
-            if topics.contains(&key) && !matching.contains(line) && names.insert(*author) {
-                matching.push(*line);
-                if matching.len() == 4 {
-                    break;
-                }
+            if r["topic_public"] != true
+                || r["is_self_message"] != false
+                || r["isolated_sender"] == true
+                || text(r, "sender").trim().is_empty()
+                || r["decision"] == "ignore"
+                || !matches!(text(r, "lane"), "" | "active")
+                || matches!(text(r, "addressee"), "other" | "assistant")
+                || !text(r, "task_goal").is_empty()
+            {
+                return None;
             }
-        }
-        if matching.len() > lines.len() {
-            lines = matching;
-        }
+            let (source, line) = content(cfg, r)?;
+            if mentions_member(line) || known_name(cfg, input, line) {
+                return None;
+            }
+            Some((text(r, "sender").trim(), source, line, &r["age_seconds"]))
+        })
+        .take(10)
+        .collect::<Vec<_>>();
+    public.reverse();
+    // Per-request anonymous ordinals let the model distinguish A→B→A
+    // from three unrelated speakers without giving it any account IDs.
+    let mut authors = vec![text(input, "sender").trim()];
+    let mut lines = Vec::new();
+    let mut turns = Vec::new();
+    for (sender, source, line, age) in public {
+        let who = authors
+            .iter()
+            .position(|&s| s == sender)
+            .unwrap_or_else(|| {
+                authors.push(sender);
+                authors.len() - 1
+            });
+        lines.push(line.chars().take(140).collect::<String>());
+        turns.push(json!({"speaker":who,"age_seconds":age,"kind":source}));
     }
-    if !open && lines.len() < 2 {
+    let pair = input["atmosphere"] == "pair" || authors.len() == 2;
+    if pair && cfg["topic_pair_enabled"] == false {
         return None;
     }
-    lines.reverse();
-    Some(
-        json!({"kind":if open {"open"} else {"discussion"},"speakers":lines.len()+1,"lines":lines}),
-    )
+    let mut candidate =
+        json!({"kind":kind,"lines":lines,"turns":turns,"pair":pair,"speakers":authors.len()});
+    if kind != "text" {
+        candidate["evidence"] = json!(body.chars().take(720).collect::<String>());
+    }
+    Some(candidate)
 }
 
 #[cfg(test)]
@@ -254,80 +338,189 @@ mod tests {
         json!({"chat":"同好群","sender":sender,"text":body,"age_seconds":30,"topic_public":true,"is_self_message":false})
     }
     #[test]
-    fn open_invitation_is_a_second_chance_only_after_a_plain_low_score() {
+    fn ordinary_remarks_are_judged_without_an_invitation_or_shared_keyword() {
         let cfg = json!({"semantic":true,"threshold":38});
-        let input = question("绘图工具出了新版 谁下了");
-        let d = super::super::local(&cfg, &input);
-        assert_eq!(
-            candidate(&cfg, &input, &d, &[]),
-            Some(json!({"kind":"open","lines":[],"speakers":1})),
-            "{d}"
-        );
-        for statement in [
-            "有人下了 Gemini，正在安装",
-            "Gemini 不知道谁下了",
-            "大家觉得新版 Gemini 还可以",
+        for body in [
+            "绘图工具出了新版 谁下了",
+            "昨天试了半天才发现开关藏在右边",
+            "腰斩",
+            "香",
         ] {
-            assert!(
-                candidate(&cfg, &question(statement), &d, &[]).is_none(),
-                "{statement}"
-            );
+            let input = question(body);
+            let d = super::super::local(&cfg, &input);
+            let c = candidate(&cfg, &input, &d, &[]).unwrap_or_else(|| panic!("{body}: {d}"));
+            assert_eq!(c["kind"], "text");
+            assert_eq!(c["speakers"], 1);
+            assert!(c["lines"].as_array().unwrap().is_empty());
         }
+        let input = question("这个降幅是真的大");
         for (key, value) in [
             ("semantic_candidate", json!(true)),
             ("source", json!("semantic")),
             ("decision", json!("ignore")),
-            ("reason", json!("语义判断无需接话")),
+            ("source", json!("ignore")),
             ("lane", json!("direct")),
             ("lane", json!("passive")),
             ("followup", json!(true)),
             ("self_quote", json!(true)),
             ("task_goal", json!("做个排班表")),
+            ("addressee", json!("other")),
+            ("addressee", json!("assistant")),
         ] {
-            let mut blocked = d.clone();
+            let mut blocked = low();
             blocked[key] = value;
             assert!(candidate(&cfg, &input, &blocked, &[]).is_none(), "{key}");
         }
         for (key, value) in [
             ("atmosphere", json!("busy")),
-            ("atmosphere", json!("pair")),
             ("image_context", json!({})),
             ("quoted_target", json!("小舟")),
             ("answered_nearby", json!(true)),
         ] {
             let mut blocked = input.clone();
             blocked[key] = value;
-            assert!(candidate(&cfg, &blocked, &d, &[]).is_none(), "{key}");
+            assert!(candidate(&cfg, &blocked, &low(), &[]).is_none(), "{key}");
+        }
+        assert!(candidate(&json!({"topic_text_enabled":false}), &input, &low(), &[]).is_none());
+    }
+    #[test]
+    fn public_review_handles_ordinary_clarifications_without_stealing_a_followup() {
+        // “我用的是……” can be either a public remark or a task constraint.
+        // Only the session decision establishes that the speaker is following up.
+        let cfg = json!({"threshold":0,"semantic":true});
+        for msg in [
+            "我用的是开源模型",
+            "版本是今年第三版",
+            "这个价格你敢信，省了一半",
+        ] {
+            let mut input = question(msg);
+            input["review_public"] = json!(true);
+            let mut d = super::super::local(&cfg, &input);
+            assert_eq!(d["topic_review"], true, "{msg}: {d}");
+            assert!(candidate(&cfg, &input, &d, &[]).is_some(), "{msg}: {d}");
+            d["followup"] = json!(true);
+            assert!(candidate(&cfg, &input, &d, &[]).is_none());
         }
     }
     #[test]
-    fn only_three_distinct_recent_public_speakers_on_the_same_subject() {
-        let input = question("新显卡跑起来温度挺稳");
-        let cfg = json!({});
-        let older = previous("松树", "显卡最近降价了");
-        let mut newer = previous("小鹿", "新款显卡功耗低了");
-        newer["age_seconds"] = json!(90);
-        let run = |row: Value| candidate(&cfg, &input, &low(), &[older.clone(), row]);
+    fn scoped_review_is_structural_and_only_the_policy_may_opt_in_high_scores() {
+        let mut d = low();
+        d["reason"] = json!("display labels may change");
+        let input = question("这个价格你敢信，省了一半");
+        assert!(candidate(&json!({}), &input, &d, &[]).is_some());
+        d["threshold"] = json!(38);
+        d["score"] = json!(65);
+        assert!(candidate(&json!({}), &input, &d, &[]).is_none());
+        d["topic_review"] = json!(true);
+        assert!(candidate(&json!({}), &input, &d, &[]).is_some());
+        d["source"] = json!("semantic");
+        assert!(candidate(&json!({}), &input, &d, &[]).is_none());
+        let mut image = question("[图片]");
+        image["topic_kind"] = json!("image");
+        image["topic_evidence"] = json!("设置界面中有配置接口地址和模型名称的选项");
+        assert!(candidate(&json!({}), &image, &low(), &[]).is_some());
+        image["topic_evidence"] = json!("设置页面中接口地址在右下角");
+        assert!(candidate(&json!({}), &image, &low(), &[]).is_some());
+        for body in [
+            "家庭地址是幸福街17号",
+            "接口地址 192.168.1.1",
+            "账号：abcXYZ",
+            "收货地址在公园北门",
+            "东京路99号",
+        ] {
+            image["topic_evidence"] = json!(body);
+            assert!(
+                candidate(&json!({}), &image, &low(), &[]).is_none(),
+                "{body}"
+            );
+        }
+    }
+    #[test]
+    fn two_speakers_can_be_considered_in_order_with_anonymous_turns() {
+        let mut input = question("腰斩");
+        input["atmosphere"] = json!("pair");
+        let mut first = previous("小鹿", "新显卡终于上市了");
+        first["age_seconds"] = json!(300);
+        let mut second = previous("青鸟", "首发价没眼看");
+        second["age_seconds"] = json!(180);
+        let third = previous("小鹿", "刚看已经不到两千了");
+        let rows = [first, second, third];
+        let c = candidate(&json!({}), &input, &low(), &rows).unwrap();
+        assert_eq!(c["kind"], "text");
+        assert_eq!(c["speakers"], 2);
+        assert_eq!(c["pair"], true);
         assert_eq!(
-            run(newer.clone()),
-            Some(json!({"kind":"discussion","speakers":3,
-            "lines":["显卡最近降价了","新款显卡功耗低了"]}))
+            c["lines"],
+            json!(["新显卡终于上市了", "首发价没眼看", "刚看已经不到两千了"])
         );
+        assert_eq!(c["turns"][0]["speaker"], 1);
+        assert_eq!(c["turns"][1]["speaker"], 0);
+        assert_eq!(c["turns"][2]["speaker"], 1);
+        assert_eq!(c["turns"][0]["age_seconds"], 300);
+        assert!(!c.to_string().contains("小鹿") && !c.to_string().contains("青鸟"));
+        let short = candidate(&json!({"topic_window_seconds":90}), &input, &low(), &rows).unwrap();
+        assert_eq!(short["lines"], json!(["刚看已经不到两千了"]));
+        assert!(candidate(&json!({"topic_pair_enabled":false}), &input, &low(), &rows).is_none());
+        input["atmosphere"] = json!("normal");
+        assert!(candidate(&json!({"topic_pair_enabled":false}), &input, &low(), &rows).is_none());
+    }
+    #[test]
+    fn old_hidden_unverified_or_private_lines_are_never_imported() {
+        let input = question("这么快");
+        let run = |row: Value| candidate(&json!({}), &input, &low(), &[row]).unwrap();
         for (key, value) in [
-            ("age_seconds", json!(91)),
+            ("age_seconds", json!(301)),
             ("chat", json!("另外的群")),
             ("topic_public", json!(false)),
             ("topic_public", Value::Null),
-            ("sender", json!("松树")),
-            ("sender", json!("青鸟")),
-            ("text", json!("最近手机降价了")),
+            ("sender", json!("")),
+            ("chat", Value::Null),
+            ("lane", json!("direct")),
+            ("isolated_sender", json!(true)),
+            ("quoted_target", json!("其他人")),
             ("text", json!("松树说显卡很便宜")),
             ("text", json!("显卡折扣验证码123456")),
-            ("text", json!("显卡最近降价了")),
+            ("topic_kind", json!("image")),
+            ("topic_kind", json!("unsupported")),
         ] {
-            let mut blocked = newer.clone();
+            let mut blocked = previous("松树", "新显卡上市了");
             blocked[key] = value;
-            assert!(run(blocked).is_none(), "{key}");
+            assert_eq!(run(blocked)["lines"], json!([]), "{key}");
+        }
+    }
+    #[test]
+    fn only_confirmed_media_evidence_can_form_an_independent_turn() {
+        for kind in ["image", "article", "folded"] {
+            let mut input = question("不可用的未核验原文");
+            input["topic_kind"] = json!(kind);
+            let mut d = low();
+            d["reason"] = json!("已核验公开分享");
+            let cfg = json!({"topic_text_enabled":false});
+            assert!(candidate(&cfg, &input, &d, &[]).is_none());
+            input["topic_evidence"] = json!("深夜车站里有一只橘猫");
+            let c = candidate(&cfg, &input, &d, &[]).unwrap();
+            assert_eq!(c["kind"], kind);
+            assert_eq!(c["evidence"], input["topic_evidence"]);
+            assert!(!c.to_string().contains("未核验原文"));
+            let mut disabled = cfg.clone();
+            disabled[format!("topic_{kind}_enabled")] = json!(false);
+            assert!(candidate(&disabled, &input, &d, &[]).is_none());
+            let mut prior = previous("松树", "未经确认的内容");
+            prior["topic_kind"] = json!(kind);
+            prior["topic_evidence"] = input["topic_evidence"].clone();
+            let reply = candidate(&json!({}), &question("好可爱"), &low(), &[prior]).unwrap();
+            assert_eq!(reply["lines"], json!(["深夜车站里有一只橘猫"]));
+            assert_eq!(reply["turns"][0]["kind"], kind);
+            for bad in [
+                "",
+                "私聊发给我",
+                "验证码 123456",
+                "小舟发的银行卡",
+                "https://example.com/",
+            ] {
+                input["topic_evidence"] = json!(bad);
+                assert!(candidate(&cfg, &input, &d, &[]).is_none(), "{kind}/{bad}");
+            }
         }
     }
     #[test]

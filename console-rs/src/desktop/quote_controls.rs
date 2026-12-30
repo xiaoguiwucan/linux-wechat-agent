@@ -14,7 +14,7 @@ impl Frame {
         let mut matching = self
             .messages
             .iter()
-            .filter(|m| m.text == q.text && m.kind == "text");
+            .filter(|m| m.kind == "text" && m.text == q.text);
         let row = matching.next().ok_or(STALE)?;
         if matching.next().is_some()
             || (!row.sender.is_empty() && row.sender != q.sender)
@@ -22,6 +22,7 @@ impl Frame {
             || (!author_only && q.sender.trim().is_empty())
             || q.text.trim().is_empty()
             || q.text.contains(['\r', '\n'])
+            || (row.share.is_some() && (row.sender.is_empty() || author_only))
         {
             return Err(STALE.into());
         }
@@ -32,7 +33,51 @@ impl Frame {
         payload: &Value,
         q: &Quote,
     ) -> R<([i64; 2], Value)> {
+        if matches!(q.text.as_str(), "[图片]" | "[Image]") {
+            let index = self.image_quote_index(q).ok_or(STALE)?;
+            return self
+                .photo_quote_point(payload, index)
+                .ok_or_else(|| STALE.into());
+        }
         self.text_point(payload, self.quote_row(q, false)?)
+    }
+    fn image_quote_index(&self, q: &Quote) -> Option<usize> {
+        let index = self.messages.len().checked_sub(1)?;
+        let row = &self.messages[index];
+        (row.kind == "image"
+            && row.text == q.text
+            && row.sender == q.sender
+            && !q.sender.trim().is_empty()
+            && row.own != Some(true)
+            && row.image_candidate == Some(true)
+            && row.photo_row.is_some()
+            && row.quoted_target.is_none()
+            && row.quote_text.is_none()
+            && self.messages[..index].last().is_none_or(|m| {
+                m.kind != "image" && m.image_candidate != Some(true) && m.text != q.text
+            }))
+        .then_some(index)
+    }
+    pub(in crate::desktop) fn image_quote_proof(&self, q: &Quote) -> Option<String> {
+        // Old non-adjacent pictures may use the same generic label. Pin the
+        // latest named row and all visible history across the two card reads.
+        let index = self.image_quote_index(q)?;
+        let view = self.summary();
+        let id = crate::recovery::image_uid(&view, index)?;
+        let row = self.photo_row(index)?;
+        Some(crate::store::hash(
+            &json!([
+                self.window.id,
+                self.members,
+                self.active,
+                index,
+                id,
+                row["name"],
+                row["previous"],
+                view["messages"]
+            ])
+            .to_string(),
+        ))
     }
     // Only the no-send author lookup may start from an unnamed row.
     pub(in crate::desktop) fn author_point(
@@ -56,7 +101,13 @@ impl Frame {
         let root = Rect::parse(&tree["bounds"]).ok_or(STALE)?;
         let mut hits = children(list).filter(|n| {
             let raw = n["name"].as_str().unwrap_or_default();
-            role(n) == "list item" && visible(n) && quoted(raw).map_or(raw, |p| p.0) == row.text
+            role(n) == "list item"
+                && visible(n)
+                && n["states"]["stale"] != true
+                && row.share.as_ref().map_or_else(
+                    || quoted(raw).map_or(raw, |p| p.0) == row.text,
+                    |s| raw.replace("\r\n", "\n") == s.raw,
+                )
         });
         let n = hits.next().ok_or(STALE)?;
         let source = quotation(n["name"].as_str().ok_or(STALE)?);
@@ -90,11 +141,12 @@ impl Frame {
         }
         let probe = json!({"bounds":[x,y,1,1]});
         let at = self.window.point(root, &probe, Some(list)).ok_or(STALE)?;
-        Ok((
-            at,
-            json!({"kind":"quote","name":"引用","pid":self.window.pid,
-                        "rect":[root.x,root.y,root.w,root.h],"anchor":[x,y]}),
-        ))
+        let mut query = json!({"kind":"quote","name":"引用","pid":self.window.pid,
+                        "rect":[root.x,root.y,root.w,root.h],"anchor":[x,y]});
+        if row.share.as_ref().is_some_and(|s| s.article()) {
+            query["article"] = json!(true);
+        }
+        Ok((at, query))
     }
     pub(in crate::desktop) fn menu_point(&self, query: &Value, out: &Value) -> R<[i64; 2]> {
         if out["ok"] != true || out["count"] != 1 {
@@ -114,6 +166,9 @@ impl Frame {
         // Existing in-window results still use the normal clipped conversion.
         // A bare coordinate can never authorize a click outside this frame.
         if out.get("popup").is_none() {
+            if query["article"] == true {
+                return Err(STALE.into());
+            }
             return self.window.point(root, &p, None).ok_or(STALE.into());
         }
         let [x, y] = Self::verified_quote_popup(query, out).ok_or(STALE)?;
@@ -159,7 +214,17 @@ impl Frame {
             .map(i64::from);
         let menu = Rect::parse(&out["popup"])?;
         let quote = Rect::parse(&out["item"])?;
-        let copy = Rect::parse(&out["copy"])?;
+        let secondary = if query["article"] == true {
+            if out.get("copy").is_some() {
+                return None;
+            }
+            Rect::parse(&out["favorite"])?
+        } else {
+            if out.get("favorite").is_some() {
+                return None;
+            }
+            Rect::parse(&out["copy"])?
+        };
         // Typical native menu is 162 x 360 logical pixels. At a screen
         // edge Qt may flip it up or left. Require a corner at the original
         // right click, not merely an intersection with the parent frame.
@@ -178,8 +243,8 @@ impl Frame {
             || !edge(x, menu.x, menu.w)
             || !edge(y, menu.y, menu.h)
             || !row(quote)
-            || !row(copy)
-            || quote.intersect(copy).is_some()
+            || !row(secondary)
+            || quote.intersect(secondary).is_some()
         {
             return None;
         }
@@ -190,8 +255,46 @@ impl Frame {
         self.quote_visible
             && self.quote_remove.is_some()
             && self.quote_label.as_ref().is_some_and(|v| {
+                if matches!(q.text.as_str(), "[图片]" | "[Image]") {
+                    return self.image_quote_index(q).is_some()
+                        && quote_payload(v).is_some_and(|(name, body)| {
+                            name == q.sender && image_label(&q.text, body)
+                        });
+                }
+                let Ok(row) = self.quote_row(q, false) else {
+                    return false;
+                };
+                if let Some(share) = &row.share {
+                    return quote_payload(v)
+                        .is_some_and(|(name, body)| name == q.sender && share.accepts(body));
+                }
                 q.matches(v) || self.nested_author(v, &q.text) == Some(q.sender.as_str())
             })
+    }
+    pub(in crate::desktop) fn card_text(&self) -> Option<(&str, &str)> {
+        quote_payload(self.quote_label.as_deref()?)
+    }
+    pub(super) fn exact_echo(&self, echo: &Message, q: &Quote) -> bool {
+        if echo.quoted_target.as_deref() != Some(&q.sender) {
+            return false;
+        }
+        let Some(payload) = echo.quote_text.as_deref() else {
+            return false;
+        };
+        if matches!(q.text.as_str(), "[图片]" | "[Image]") {
+            return self.quote_matches(q) && image_label(&q.text, payload);
+        }
+        if let Ok(row) = self.quote_row(q, false) {
+            if let Some(share) = &row.share {
+                // The complete text in the native editor immediately before
+                // Return is the receipt contract. Never accept a prefix.
+                return self.quote_matches(q)
+                    && self.card_text().is_some_and(|(_, original)| {
+                        original == payload || (share.article() && share.accepts(payload))
+                    });
+            }
+        }
+        echo.echo_quote_matches(Some(q))
     }
     pub(in crate::desktop) fn empty_card(&self, q: &Quote) -> bool {
         self.quote_matches(q)
@@ -229,6 +332,13 @@ impl Frame {
         self.quote_remove
             .filter(|_| self.editor_text.as_deref() == Some("") && self.send_enabled == Some(false))
     }
+}
+
+fn image_label(expected: &str, actual: &str) -> bool {
+    matches!(
+        (expected, actual),
+        ("[图片]", "图片" | "[图片]") | ("[Image]", "Image" | "[Image]")
+    )
 }
 
 impl super::Message {
