@@ -142,7 +142,7 @@ const preciseFields = {
   continuity_seconds: ['连续对话保护时间', 10, 300, '秒', 'continuity', '从上次确认送达起，优先判断同一人的追问。'],
   reply_alert_seconds: ['回复超时提醒', 5, 180, '秒', 'continuity', '明确 @ 后迟迟没有确认送达时，提示核对。'],
   vision_slow_seconds: ['慢识别提醒', 2, 60, '秒', 'continuity', '图片分析达到这一时长，提示检查模型耗时。'],
-  vision_wait_seconds: ['看图回复等待上限', 5, 90, '秒', 'vision', '给需要看图的回复留出识别时间。'],
+  vision_wait_seconds: ['看图回复等待上限', 5, 90, '秒', 'vision', '主动跟图也使用本群上限，最多等 22 秒，并为语义判断和发送留出时间。'],
   vision_fast_tokens: ['快速识别输出上限', 32, 160, '令牌', 'vision', '较短的描述可减少推理用时。'],
   recall_retries: ['记忆读取重试次数', 0, 3, '次', 'recall', '只对暂时性失败重试。0 表示关闭重试。'],
   recall_retry_ms: ['记忆重试间隔', 20, 300, '毫秒', 'recall', '读取遇阻后，稍等再试。'],

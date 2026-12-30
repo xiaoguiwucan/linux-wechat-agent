@@ -14,6 +14,21 @@ pub(super) fn enabled(cfg: &Value) -> bool {
         && cfg["auto_reply_enabled"] == true
 }
 
+// A gallery job can still be running when a standalone image becomes
+// eligible. Respect the room's vision and planning timeouts, leaving time
+// for the model and the final preflight within the 30 s freshness limit.
+fn image_wait(cfg: &Value) -> std::time::Duration {
+    let seconds = cfg["vision_wait_seconds"]
+        .as_u64()
+        .unwrap_or(45)
+        .clamp(5, 90);
+    let deadline = cfg["async_plan_timeout_seconds"]
+        .as_u64()
+        .unwrap_or(60)
+        .clamp(10, 30);
+    std::time::Duration::from_secs(seconds.min(deadline - 8))
+}
+
 // Resolve only this inbound item. Never use another speaker's latest
 // upload, a guessed link destination or a previous article's body.
 async fn image_evidence(cfg: &Value, input: &Value) -> Result<String, String> {
@@ -110,11 +125,8 @@ pub(super) async fn prepare(cfg: &Value, input: &mut Value, row: &Value, simulat
     }
     let evidence = if kind == "image" && !simulated {
         let started = std::time::Instant::now();
-        let hit = tokio::time::timeout(
-            std::time::Duration::from_secs(9),
-            image_evidence(cfg, input),
-        )
-        .await;
+        let hit = tokio::time::timeout(image_wait(cfg), image_evidence(cfg, input)).await;
+        let timed_out = hit.is_err();
         let description = hit.ok().and_then(Result::ok).unwrap_or_default();
         let ok = !description.is_empty();
         crate::trace::emit(
@@ -124,6 +136,8 @@ pub(super) async fn prepare(cfg: &Value, input: &mut Value, row: &Value, simulat
             if ok { "ok" } else { "skip" },
             if ok {
                 "主动接话复用本图摘要"
+            } else if timed_out {
+                "本图识别等待超时，不补发过时的主动接话"
             } else {
                 "未获得已核实的本图摘要，跳过主动接话"
             },
@@ -340,6 +354,17 @@ mod tests {
         assert_eq!(d["topic_join"], true);
         assert_eq!(d["lane"], "active");
         assert_eq!(d["session_state"], "idle");
+    }
+    #[test]
+    fn gallery_can_finish_after_the_old_nine_second_cutoff() {
+        let live = json!({"vision_wait_seconds":45,"async_plan_timeout_seconds":60});
+        assert!(image_wait(&live) > std::time::Duration::from_millis(12_306));
+        assert_eq!(image_wait(&live).as_secs(), 22);
+        assert_eq!(image_wait(&json!({"vision_wait_seconds":7})).as_secs(), 7);
+        assert_eq!(
+            image_wait(&json!({"async_plan_timeout_seconds":10})).as_secs(),
+            2
+        );
     }
     #[test]
     fn share_evidence_excludes_raw_links_and_unverified_folds() {
