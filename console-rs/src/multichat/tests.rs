@@ -307,6 +307,118 @@ fn child_view(r: &Rule, words: &[&str]) -> Value {
 }
 
 #[test]
+fn transient_tree_loss_recovers_only_a_new_proven_mention_once_with_or_without_a_photo() {
+    for (case, delay, picture) in [
+        ("仅文字", 18, false),
+        ("独立图文", 18, true),
+        ("短时图文", 10, true),
+    ] {
+        let mut r = rule(&format!("恢复验证{case}"));
+        r.policy["independent_source"] = json!(true);
+        let rules = std::slice::from_ref(&r);
+        let mut w = Scheduler::default();
+        let start = Instant::now();
+        w.clock = Some(start);
+        w.observe(&child_view(&r, &["旧内容"]), rules);
+        w.clock = Some(start + Duration::from_secs(1));
+        w.observe(
+            &json!({"window_id":1,"sessions":[],"logged_in":false}),
+            rules,
+        );
+        crate::feed::test_notification(&r, &format!("测试甲: {Q}"), start + Duration::from_secs(3));
+        w.clock = Some(start + Duration::from_secs(delay));
+        let view = if picture {
+            child_view(&r, &["旧内容", Q, "[图片]"])
+        } else {
+            child_view(&r, &["旧内容", Q])
+        };
+        w.observe(&view, rules);
+        assert_eq!(w.queue().len(), 1, "{case}");
+        assert_eq!(crate::feed::status(&r.chat)["matched"], 1);
+        let turns = resolve(&mut w, &r, &view["detached"][0]);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].newest["sender"], "测试甲");
+        assert_eq!(turns[0].newest["parts"], json!([Q]));
+        if picture {
+            assert_eq!(turns[0].newest["image_context"]["index"], 2);
+            assert_eq!(view["detached"][0]["messages"][1]["sender"], "");
+        }
+        w.observe(&view, rules);
+        assert!(w.queue().is_empty());
+        let mut restarted = Scheduler::default();
+        restarted.observe(&view, rules);
+        assert!(restarted.queue().is_empty());
+    }
+}
+
+#[test]
+fn restored_photo_never_credits_an_unwitnessed_or_mismatched_question_to_its_sender() {
+    for case in [
+        "无凭证",
+        "超时",
+        "重启",
+        "他人",
+        "过期",
+        "旧消息",
+        "重复",
+        "作者冲突",
+        "人数变化",
+        "换窗",
+        "换主窗",
+        "仅普通消息",
+    ] {
+        let mut r = rule(&format!("拒绝续接{case}"));
+        r.policy["independent_source"] = json!(true);
+        let rules = std::slice::from_ref(&r);
+        let mut w = Scheduler::default();
+        let start = Instant::now();
+        w.clock = Some(start);
+        let prior = if case == "旧消息" { Q } else { "旧内容" };
+        w.observe(&child_view(&r, &[prior]), rules);
+        w.clock = Some(start + Duration::from_secs(1));
+        w.observe(
+            &json!({"window_id":1,"sessions":[],"logged_in":false}),
+            rules,
+        );
+        let body = if case == "仅普通消息" {
+            "看图"
+        } else {
+            Q
+        };
+        let sender = if case == "他人" {
+            "测试乙"
+        } else {
+            "测试甲"
+        };
+        if case != "无凭证" {
+            crate::feed::test_notification(
+                &r,
+                &format!("{sender}: {body}"),
+                start + Duration::from_secs(2),
+            );
+        }
+        let delay = if case == "超时" { 27 } else { 18 };
+        if case == "重启" {
+            w = Scheduler::default();
+        }
+        w.clock = Some(start + Duration::from_secs(delay));
+        let mut view = child_view(&r, &["旧内容", body, "[图片]"]);
+        match case {
+            "过期" => view["detached"][0]["messages"][1]["time"] = json!("昨天 12:34"),
+            "重复" => view["detached"][0]["messages"][0]["text"] = json!(Q),
+            "作者冲突" => view["detached"][0]["verified_authors"] = json!({"1":"测试乙"}),
+            "人数变化" => view["detached"][0]["members"] = json!(9),
+            "换窗" => view["detached"][0]["window_id"] = json!(56),
+            "换主窗" => view["window_id"] = json!(2),
+            _ => {}
+        }
+        w.observe(&view, rules);
+        assert!(w.queue().is_empty(), "{case}");
+        assert_eq!(crate::feed::status(&r.chat)["matched"], 0, "{case}");
+    }
+}
+
+#[test]
 fn main_popup_keeps_read_only_child_pending_until_writable() {
     let rules = [rule("演练独立群")];
     let r = &rules[0];

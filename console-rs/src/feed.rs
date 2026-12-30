@@ -149,6 +149,51 @@ impl Room {
         true
     }
 
+    // Only the first good poll of the same detached room may use this.
+    // The normal three-second preview wakeup remains unchanged. Never
+    // revive an older notification, a consumed row, or a different author.
+    fn resume_direct(
+        &mut self,
+        rule: &Rule,
+        hint: &Hint,
+        since: Instant,
+        now: Instant,
+        paired: bool,
+    ) -> bool {
+        let Some(e) = self.rows.back_mut() else {
+            return false;
+        };
+        let ttl = if paired {
+            FRESH.min(Duration::from_secs(
+                rule.policy["image_late_seconds"]
+                    .as_u64()
+                    .unwrap_or(30)
+                    .clamp(5, 120),
+            ))
+        } else {
+            FRESH
+        };
+        if e.claimed
+            || e.matched
+            || e.ambiguous
+            || e.received <= since
+            || e.received > now
+            || now.duration_since(e.received) > ttl
+            || e.sender != hint.sender
+            || e.digest != hash(&hint.body)
+            || self.login != rule.self_name
+            || rule.strategy != "persona"
+            || rule.mode != "auto"
+            || !crate::conversation::bound_mention(&hint.body, &rule.self_name)
+        {
+            return false;
+        }
+        e.claimed = true;
+        e.matched = true;
+        self.matched += 1;
+        true
+    }
+
     fn bind_new(
         &mut self,
         rows: &mut [Value],
@@ -319,6 +364,35 @@ pub(crate) fn take_matching(rule: &Rule, hint: &Hint) -> bool {
     state()
         .get(rule)
         .is_some_and(|room| room.claim(hint, Instant::now()))
+}
+
+pub(crate) fn resume_direct(
+    rule: &Rule,
+    hint: &Hint,
+    since: Instant,
+    now: Instant,
+    paired: bool,
+) -> bool {
+    state()
+        .get(rule)
+        .is_some_and(|r| r.resume_direct(rule, hint, since, now, paired))
+}
+
+#[cfg(test)]
+pub(crate) fn test_notification(rule: &Rule, line: &str, at: Instant) {
+    let mut feed = state();
+    feed.rooms.insert(
+        rule.chat.clone(),
+        Room {
+            login: rule.self_name.clone(),
+            ..Room::default()
+        },
+    );
+    feed.input(
+        &json!({"kind":"notifications", "chat":rule.chat, "at":1,"preview":line}),
+        1,
+        at,
+    );
 }
 
 // A photo can replace the preview before the next poll. Only the newest

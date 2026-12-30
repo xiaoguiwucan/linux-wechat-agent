@@ -95,6 +95,68 @@ fn live(author: &str, msg: &str) -> Value {
 }
 
 #[test]
+fn only_an_unconsumed_direct_during_the_gap_can_outlive_the_normal_wakeup() {
+    let mut rule = rule("恢复范围验证");
+    rule.strategy = "persona".into();
+    let t = Instant::now();
+    let at = |s| t + Duration::from_secs(s);
+    let h = Hint {
+        sender: "甲".into(),
+        body: "@风 在吗".into(),
+    };
+    let mut feed = Feed::default();
+    feed.configure(std::slice::from_ref(&rule));
+    feed.input(&notice(&rule.chat, "甲: @风 在吗"), 100, at(2));
+    let room = feed.get(&rule).unwrap();
+    assert!(!room.claim(&h, at(6)));
+    assert!(!room.resume_direct(&rule, &h, at(3), at(16), false));
+    assert!(!room.resume_direct(&rule, &h, at(0), at(27), false));
+    rule.policy = json!({"image_late_seconds":10});
+    assert!(!room.resume_direct(&rule, &h, at(0), at(16), true));
+    assert!(!room.resume_direct(
+        &rule,
+        &Hint {
+            sender: "乙".into(),
+            ..h.clone()
+        },
+        at(0),
+        at(16),
+        false
+    ));
+    assert!(room.resume_direct(&rule, &h, at(0), at(16), false));
+    assert!(!room.resume_direct(&rule, &h, at(0), at(16), false));
+    assert_eq!(room.matched, 1);
+    for body in ["普通消息", "@他人 你好"] {
+        let hint = Hint {
+            sender: "甲".into(),
+            body: body.into(),
+        };
+        room.insert(hint.clone(), "atspi", 1, at(17));
+        assert!(!room.resume_direct(&rule, &hint, at(16), at(23), false));
+    }
+    room.insert(h.clone(), "atspi", 1, at(30));
+    room.insert(
+        Hint {
+            sender: "乙".into(),
+            ..h.clone()
+        },
+        "notifications",
+        1,
+        at(31),
+    );
+    assert!(!room.resume_direct(
+        &rule,
+        &Hint {
+            sender: "乙".into(),
+            ..h
+        },
+        at(29),
+        at(35),
+        false
+    ));
+}
+
+#[test]
 fn exact_unique_sequence_only_and_one_shot_wakeup() {
     let mut feed = Feed::default();
     let a = rule("一群");

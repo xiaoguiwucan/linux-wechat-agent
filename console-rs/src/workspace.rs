@@ -11,6 +11,7 @@ use std::{
 };
 mod jobs;
 mod reliable;
+mod reviewed;
 type R<T> = Result<T, String>;
 pub fn text<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or_default()
@@ -237,12 +238,18 @@ async fn deliver_checked(
             }
         }
     }
+    let reviewed = input.get("review_image_uid");
+    if reviewed.is_some() && (mode != "manual" || !input["quote"].is_object()) {
+        return Err("补收核对需要明确的手动引用".into());
+    }
     let quote = if input["quote"].is_null() {
         None
     } else {
         let q: Quote =
             serde_json::from_value(input["quote"].clone()).map_err(|_| "引用参数无效")?;
-        if mode != "auto" {
+        if let Some(uid) = reviewed {
+            reviewed::verify(&s, &frame, &q, uid.as_str().unwrap_or_default(), id).await?;
+        } else if mode != "auto" {
             let tail = frame["messages"]
                 .as_array()
                 .and_then(|a| a.last())

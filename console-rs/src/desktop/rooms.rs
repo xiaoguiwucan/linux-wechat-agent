@@ -258,6 +258,15 @@ impl Desktop {
             .summary())
     }
     pub(crate) async fn poll_rooms(&self, rules: &[Rule]) -> R<Value> {
+        self.read_rooms(rules).await.inspect_err(|reason| {
+            // A failed inventory used to leave the previous "ok" or
+            // "read-only" marker on every room until a successful read.
+            for rule in rules {
+                trace::window(&rule.chat, "error", reason);
+            }
+        })
+    }
+    async fn read_rooms(&self, rules: &[Rule]) -> R<Value> {
         if rules.iter().all(|r| r.policy["window_monitor"] == false) {
             for r in rules {
                 trace::window(&r.chat, "skip", "使用主窗口会话预览")
@@ -281,6 +290,16 @@ impl Desktop {
         let main = ep.read_main(Window::parse(&d)?).await?;
         let mut frame = main.summary();
         if frame["logged_in"] != true {
+            let reason = main.blocked_tree.unwrap_or(if frame["signed_out"] == true {
+                "微信已退出登录，暂停收件，等待重新登录"
+            } else if main.return_tab.is_some() && !readonly {
+                "主窗口不在聊天页，等待返回后核验各群"
+            } else {
+                "无法核对主窗口会话列表，暂停收件，保留各群读取位置"
+            });
+            for rule in rules {
+                trace::window(&rule.chat, "wait", reason);
+            }
             if main.return_tab.is_some() && !readonly {
                 drop(lease);
                 return self.poll_snapshot().await;
@@ -345,7 +364,12 @@ impl Desktop {
                     summary["popup"] = json!(false);
                     summary["desktop_read_only"] = json!(true);
                     summary["editable"] = json!(false);
-                    trace::window(title, "wait", "桌面正忙，独立窗口继续收件，投递前重新核验");
+                    let reason = if f.new_messages_at(&payload).is_some() {
+                        "群窗只读，有未读提示，等待恢复后核对最新位置"
+                    } else {
+                        "已核对独立群窗，只读收件，等待桌面恢复后复核投递"
+                    };
+                    trace::window(title, "wait", reason);
                     return Ok(summary);
                 }
                 if readonly {
@@ -384,8 +408,9 @@ impl Desktop {
                 } else if summary["draft"] == true
                     || summary["popup"] == true
                     || summary["panel_open"] == true
+                    || summary["searching"] == true
                 {
-                    trace::window(title, "wait", "保留群窗草稿、面板或弹窗");
+                    trace::window(title, "wait", "保留群窗草稿、搜索、面板或弹窗，暂停收件");
                 } else {
                     trace::window(title, "ok", "已核对群标题、消息列表及输入框")
                 }
@@ -507,6 +532,115 @@ impl Endpoint {
 #[cfg(test)]
 mod isolate_tests {
     use super::*;
+    fn desktop_with_notice() -> Value {
+        json!({"wm":true,"windows":[
+            {"id":19,"pid":100,"app_id":"wechat","type":"normal","title":"微信","scale":1,
+             "mapped":true,"focused":false,"rect":[0,0,3440,1162]},
+            {"id":20,"pid":100,"app_id":"wechat","type":"normal","title":"演练群","scale":1,
+             "mapped":true,"focused":false,"rect":[450,100,598,640]},
+            {"id":21,"pid":100,"app_id":"wechat","type":"normal","title":"微信","scale":1,
+             "mapped":true,"focused":true,"rect":[0,0,420,130]}
+        ]})
+    }
+    #[test]
+    fn save_notice_cannot_impersonate_main_tree_or_login() {
+        let d = desktop_with_notice();
+        let main = Window::parse(&d).unwrap();
+        assert_eq!(main.id, 19);
+        assert!(main.popup);
+        let mut payload = json!({"id":19,"rect":[0,0,3440,1162],"tree":{
+            "role":"frame","name":"微信","bounds":[0,0,420,130],"states":{"showing":true},
+            "children":[{"role":"label","name":"已保存0个文件，1个文件未能保存",
+                "states":{"showing":true}}]}});
+        let f = Frame::parse(main.clone(), &payload).unwrap();
+        assert!(f.blocked_tree.unwrap().contains("保存失败"));
+        assert_eq!(f.summary()["signed_out"], false);
+        assert_eq!(f.summary()["switchable"], false);
+        assert!(f.session("演练群").is_err());
+        // Even a login control on a wrongly-sized sibling cannot start login recovery.
+        payload["tree"]["children"][0]["name"] = json!("请使用手机微信扫码登录");
+        let f = Frame::parse(main, &payload).unwrap();
+        assert!(f.blocked_tree.unwrap().contains("尺寸"));
+        assert_eq!(f.summary()["signed_out"], false);
+        assert_eq!(f.summary()["login_state"], "unknown");
+    }
+    #[tokio::test]
+    async fn save_notice_allows_verified_sibling_read_only_until_dismissed() {
+        use axum::{routing::get, Json, Router};
+        use std::sync::Arc;
+        let windows = Arc::new(Mutex::new(desktop_with_notice()));
+        let inventory = windows.clone();
+        let main = json!({"id":19,"rect":[0,0,3440,1162],"tree":{
+            "role":"frame","name":"","bounds":[0,0,3440,1162],"states":{"showing":true},
+            "children":[{"role":"list","name":"会话","bounds":[0,0,300,800],"states":{"showing":true},
+            "children":[{"role":"list item","name":"演练群\n小星: 在吗\n09:30","bounds":[0,0,300,50],
+            "states":{"showing":true}}]}]}});
+        let room = json!({"id":20,"title":"演练群","rect":[450,100,598,640],
+            "tree":{"role":"frame","name":"演练群","bounds":[0,0,598,640],"states":{"showing":true},"children":[
+                {"role":"label","name":"演练群(3)","states":{"showing":true},"children":[
+                    {"role":"label","name":"演练群","states":{"showing":true}},
+                    {"role":"label","name":"(3)","states":{"showing":true}}]},
+                {"role":"text","name":"输入","states":{"showing":true,"enabled":true,"editable":true}},
+                {"role":"button","name":"发送","states":{"showing":true,"enabled":false}},
+                {"role":"list","name":"消息","bounds":[0,80,598,400],"states":{"showing":true},
+                    "children":[{"role":"list item","name":"在吗","bounds":[0,140,598,72],
+                    "states":{"showing":true}}]}]}});
+        let service = Router::new()
+            .route(
+                "/api/pelorus/desktop",
+                get(move || {
+                    let d = inventory.lock().unwrap().clone();
+                    async move { Json(d) }
+                }),
+            )
+            .route(
+                "/api/pelorus/window/19/tree",
+                get(move || {
+                    let v = main.clone();
+                    async move { Json(v) }
+                }),
+            )
+            .route(
+                "/api/pelorus/window/20/tree",
+                get(move || {
+                    let v = room.clone();
+                    async move { Json(v) }
+                }),
+            );
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let driver = Desktop {
+            endpoint: Arc::new(Endpoint::new(
+                &format!("http://{}", socket.local_addr().unwrap()),
+                "mock".into(),
+                "test".into(),
+                Duration::from_secs(2),
+            )),
+            lock: Arc::default(),
+        };
+        tokio::spawn(async move { axum::serve(socket, service).await.unwrap() });
+        let rules = [Rule {
+            chat: "演练群".into(),
+            mode: "auto".into(),
+            ..Default::default()
+        }];
+        let observed = driver.poll_rooms(&rules).await.unwrap();
+        let sibling = &observed["detached"][0];
+        assert_eq!(sibling["desktop_read_only"], true);
+        assert_eq!(sibling["editable"], false);
+        assert_eq!(sibling["messages"][0]["sender"], "小星");
+        assert!(driver
+            .delivery_snapshot("演练群", &json!(20))
+            .await
+            .is_err());
+        windows.lock().unwrap()["windows"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        let after = driver.poll_rooms(&rules).await.unwrap();
+        assert_eq!(after["detached"][0]["detached_verified"], true);
+        assert!(after["detached"][0]["desktop_read_only"].is_null());
+    }
+
     #[test]
     fn sibling_dialog_keeps_other_room_readable_without_input_permission() {
         let d = json!({"windows":[{"id":20,"parent":17,"mapped":true,"type":"dialog"}]});

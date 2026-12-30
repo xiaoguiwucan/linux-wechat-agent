@@ -59,6 +59,7 @@ struct Chat {
 pub(crate) struct Scheduler {
     chats: BTreeMap<String, Chat>,
     window: Option<u64>,
+    members: Option<u64>,
     sampled: Option<Instant>,
     paused: bool,
     read_only: bool,
@@ -189,6 +190,60 @@ fn matches_tail(frame: &Value, hint: &Hint) -> bool {
             && text(m, "sender") == hint.sender
             && text(m, "text") == hint.body
     })
+}
+
+// A popup may hide the main tree long enough for a child's cursor to
+// expire. Recover only a fresh direct question independently observed
+// during this gap. A picture preview alone can never identify its author.
+fn resume_direct(
+    rule: &Rule,
+    frame: &Value,
+    before: &(Instant, Vec<String>),
+    now: Instant,
+    preview: Option<&Hint>,
+    image_author: Option<&str>,
+) -> Option<Hint> {
+    let rows = frame["messages"].as_array()?;
+    let last = rows.last()?;
+    let paired = image_author.is_some();
+    let index = rows.len().checked_sub(1 + usize::from(paired))?;
+    let row = &rows[index];
+    let body = text(row, "text");
+    let sender = text(last, "sender");
+    let clock = text(row, "time");
+    if row["kind"] != "text"
+        || row["own"] == true
+        || !row["quoted_target"].is_null()
+        || sender.is_empty()
+        || !recent_clock(text(last, "time"))
+        || (!clock.is_empty() && !recent_clock(clock))
+        || before.1.iter().any(|v| v == body)
+        || rows.iter().filter(|v| v["text"] == body).count() != 1
+        || (!text(row, "sender").is_empty() && row["sender"] != sender)
+        || frame["verified_authors"]
+            .get(index.to_string())
+            .is_some_and(|v| v != sender)
+        || crate::scope::ambiguous_for_merge(&rule.chat, sender)
+    {
+        return None;
+    }
+    if let Some(author) = image_author {
+        if author != sender
+            || last["kind"] != "image"
+            || last["own"] == true
+            || !last["quoted_target"].is_null()
+            || image_question_wait(rule, body).is_none()
+        {
+            return None;
+        }
+    } else if !preview.is_some_and(|h| matches_tail(frame, h)) {
+        return None;
+    }
+    let hint = Hint {
+        sender: sender.into(),
+        body: body.into(),
+    };
+    crate::feed::resume_direct(rule, &hint, before.0, now, paired).then_some(hint)
 }
 
 impl Scheduler {
@@ -502,6 +557,16 @@ impl Scheduler {
         let instant = self.now();
         let window = frame["window_id"].as_u64();
         let recovering = frame["detached_verified"] == true && self.paused && self.window == window;
+        let before = if recovering
+            && self.active == text(frame, "active")
+            && self.members.is_some()
+            && self.members == frame["members"].as_u64()
+            && usable(frame)
+        {
+            self.sampled.map(|at| (at, self.transcript.clone()))
+        } else {
+            None
+        };
         let ttl = if recovering {
             rules.first().map_or(GRACE, recovery_period)
         } else {
@@ -532,6 +597,7 @@ impl Scheduler {
             return;
         }
         self.sampled = Some(instant);
+        self.members = frame["members"].as_u64();
         self.paused = false;
         let was_read_only = self.read_only;
         self.read_only = frame["desktop_read_only"] == true;
@@ -708,22 +774,49 @@ impl Scheduler {
             }
             slot.ahead
                 .retain(|(_, at)| instant.saturating_duration_since(*at) < Duration::from_secs(2));
-            // After a long blockage, only a fresh independent event still
-            // matching the one named live row may cross the new baseline.
-            let restored = recovering
-                && !known
-                && foreground
+            let resumed = if foreground
                 && recent_clock(clock)
-                && hint.as_ref().is_some_and(|(h, _, _)| {
-                    matches_tail(frame, h)
-                        && self
-                            .transcript
-                            .iter()
-                            .filter(|line| **line == h.body)
-                            .count()
-                            == 1
-                        && crate::feed::take_matching(rule, h)
-                });
+                && slot.pending.is_none()
+                && (stale || (slot.image.is_some() && added == 2))
+            {
+                before.as_ref().and_then(|previous| {
+                    resume_direct(
+                        rule,
+                        frame,
+                        previous,
+                        instant,
+                        hint.as_ref().map(|(h, ..)| h),
+                        slot.image.as_ref().map(|(sender, _)| sender.as_str()),
+                    )
+                })
+            } else {
+                None
+            };
+            let restored = resumed.is_some()
+                || (recovering
+                    && !known
+                    && foreground
+                    && recent_clock(clock)
+                    && hint.as_ref().is_some_and(|(h, _, _)| {
+                        !crate::conversation::bound_mention(&h.body, &rule.self_name)
+                            && matches_tail(frame, h)
+                            && self
+                                .transcript
+                                .iter()
+                                .filter(|line| **line == h.body)
+                                .count()
+                                == 1
+                            && crate::feed::take_matching(rule, h)
+                    }));
+            if let Some(question) = resumed {
+                if slot.image.is_some() {
+                    // Couple only this verified penultimate text with its
+                    // immediate picture. Never admit other history rows.
+                    slot.image_added = 2;
+                    slot.ahead.clear();
+                    slot.ahead.push_back((question, instant));
+                }
+            }
             if !known && !promoted && !restored && slot.pending.is_none() {
                 // First sight and ordinary scrolling only establish a baseline.
                 slot.displayed = slot.previous.clone();

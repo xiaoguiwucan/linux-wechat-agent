@@ -170,6 +170,58 @@ def dismiss_owned(app, dialog, field, target):
         time.sleep(.09)
 
 
+def save_notice(app, before, submitted):
+    # Qt reports this notification as an active top-level "微信" frame,
+    # NOT a dialog. Never match a pre-existing (even hidden) frame by title.
+    visible = [n for n in children(app) if showing(n)]
+    new = [n for n in visible if n not in before]
+    if len(new) != 1 or any(n.get_role_name() != "frame" for n in visible):
+        return None
+    frame, = new
+    pid = app.get_process_id()
+    if (pid <= 0 or frame.get_process_id() != pid or frame.get_name() != "微信"
+            or rect(frame)[2:] != (420, 130)
+            or not frame.get_state_set().contains(A.StateType.ACTIVE)):
+        return None
+    nodes = list(controls(frame))
+    labels = [n for n in nodes if n.get_role_name() in ("label", "static", "static text")]
+    buttons = [n for n in nodes if n.get_role_name() in ("button", "push button")]
+    close = named(buttons, ("button", "push button"), ("关闭",))
+    if (len(labels) != 1 or len(close) != 1
+            or any(n.get_name() not in ("", "最小化", "关闭") for n in buttons)
+            or any(n.get_role_name() in ("text", "entry", "list", "table", "link") for n in nodes)):
+        return None
+    message = labels[0].get_name()
+    success = message in ("已保存1个文件，0个文件未能保存", "已保存1个文件")
+    if not success and message != "已保存0个文件，1个文件未能保存":
+        return None
+    button, = close
+    x, y, width, height = rect(button)
+    if (button.get_process_id() != pid or labels[0].get_process_id() != pid
+            or not button.get_state_set().contains(A.StateType.ENABLED)
+            or not (8 <= width <= 100 and 8 <= height <= 65)
+            or not inside(frame, x, y) or not inside(frame, x+width-1, y+height-1)
+            or not 0 <= time.monotonic() - submitted <= 3):
+        return None
+    return frame, button, rect(frame), rect(button), message, success
+
+
+def close_save_notice(app, before, submitted):
+    notice = save_notice(app, before, submitted)
+    if notice is None:
+        return None
+    # The native close button has no Press action. Recheck ownership, focus
+    # and geometry after hover. No global key or fallback window close.
+    x, y, width, height = notice[3]
+    point = (x+width//2, y+height//2)
+    A.generate_mouse_event(*point, "abs")
+    time.sleep(.04)
+    if save_notice(app, before, submitted) != notice:
+        return None
+    A.generate_mouse_event(*point, "b1c")
+    return notice[-1]
+
+
 def save(app, window, scope, selection, directory, limit):
     point, index = selection
     menu = dialog = field = target = None
@@ -177,6 +229,9 @@ def save(app, window, scope, selection, directory, limit):
     signal.signal(signal.SIGALRM, expire)
     signal.setitimer(signal.ITIMER_REAL, 5.6)
     try:
+        before = list(children(app))
+        check(all(n.get_role_name() == "frame" and rect(n)[2:] != (420, 130)
+                  for n in before if showing(n)), "popup")
         A.generate_mouse_event(*point, "abs")
         A.generate_mouse_event(*point, "b3c")
         menu = popup(app, "popup menu")
@@ -210,10 +265,21 @@ def save(app, window, scope, selection, directory, limit):
         time.sleep(.055)
         check(A.Text.get_text(field,0,-1) == str(target) and showing(dialog), "control")
         check(pinned(window, *scope)[1] == index)
+        before_save = list(children(app))
+        check(all(n == dialog or n in before for n in before_save if showing(n)), "popup")
+        before.extend(before_save)
+        submitted = time.monotonic()
         press(button)
+        ready = notice = None
         for _ in range(63):
+            if notice is None and not showing(dialog):
+                notice = close_save_notice(app, before, submitted)
+                check(notice is not False, "file")
             if target.is_file() and target.stat().st_size >= 20 and not showing(dialog):
-                break
+                # A success notice can arrive just after the actual write.
+                ready = ready or time.monotonic()
+                if notice is True or time.monotonic() - ready >= .20:
+                    break
             time.sleep(.04)
         check(target.is_file() and not showing(dialog), "file")
         with os.fdopen(os.open(target, os.O_RDONLY | os.O_NOFOLLOW), "rb") as image:

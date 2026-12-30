@@ -131,6 +131,13 @@ impl Window {
                 && (other["parent"] == w["id"]
                     || (is_wechat(other)
                         && (other["modal"] == true
+                            // The Qt save-result notice can be an unparented
+                            // normal frame named WeChat. It is never a main
+                            // window, but still blocks keyboard/mouse input.
+                            || (other["pid"].as_u64().is_some_and(|pid| pid > 0)
+                                && other["pid"] == w["pid"]
+                                && matches!(other["title"].as_str(), Some("微信" | "WeChat"))
+                                && Rect::parse(&other["rect"]).is_some_and(|r| r.h < 320))
                             || matches!(
                                 other["type"].as_str(),
                                 Some("utility" | "dialog" | "popup" | "menu")
@@ -216,6 +223,17 @@ impl Window {
         Ok(())
     }
 
+    fn logical_scale(&self, root: Rect) -> Option<(f64, f64)> {
+        // The compositor's reported scale may be 1 even when Qt uses
+        // fractional logical coordinates (e.g. 2752 logical = 3440 pixels).
+        let sx = self.rect.w as f64 / root.w as f64;
+        let sy = self.rect.h as f64 / root.h as f64;
+        if !(0.25..=8.).contains(&sx) || (sx - sy).abs() > 0.015 {
+            return None;
+        }
+        Some((sx, sy))
+    }
+
     /// AT-SPI bounds are relative to the root's logical origin, while Pelorus
     /// expects screen pixels. Clip using the list viewport as well as the root.
     fn point(&self, root: Rect, node: &Value, list: Option<&Value>) -> Option<[i64; 2]> {
@@ -225,13 +243,7 @@ impl Window {
                 rect = rect.intersect(Rect::parse(&list["bounds"])?)?;
             }
         }
-        // The compositor's reported scale may be 1 even when Qt uses
-        // fractional logical coordinates (e.g. 2752 logical = 3440 pixels).
-        let sx = self.rect.w as f64 / root.w as f64;
-        let sy = self.rect.h as f64 / root.h as f64;
-        if !(0.25..=8.).contains(&sx) || (sx - sy).abs() > 0.015 {
-            return None;
-        }
+        let (sx, sy) = self.logical_scale(root)?;
         let middle = |origin: i64, start: i64, size: i64, limit: i64, scale: f64| {
             let low = ((start - origin) as f64 * scale).ceil() as i64;
             let high = (((start + size - origin) as f64 * scale).ceil() as i64).min(limit);
@@ -836,6 +848,7 @@ fn messages(
 
 pub(super) struct Frame {
     pub window: Window,
+    pub(super) blocked_tree: Option<&'static str>,
     logged_in: bool,
     signed_out: bool,
     pub(super) login_state: &'static str,
@@ -868,7 +881,7 @@ impl Frame {
         Self::project(window, payload, None)
     }
     pub(super) fn project(
-        window: Window,
+        mut window: Window,
         payload: &Value,
         row: Option<&Session>,
     ) -> Result<Self, String> {
@@ -879,9 +892,32 @@ impl Frame {
         let root = Rect::parse(&tree["bounds"]).ok_or("微信控件树缺少有效边界")?;
         let mut parts = Controls::default();
         parts.visit(tree);
+        // Pelorus can pair the main window's ID and rect with an AT-SPI
+        // frame for a different top-level window of the same name. Keep the
+        // old cursor while blocked, but never trust its login or session rows.
+        let detached = window.room.is_some();
+        let blocked_tree = if !detached
+            && parts.sessions.is_empty()
+            && parts
+                .labels
+                .iter()
+                .any(|s| s.starts_with("已保存") && s.contains("个文件") && s.ends_with("未能保存"))
+        {
+            Some("微信保存失败提示遮挡主窗口，暂停收件，保留各群读取位置")
+        } else if window.logical_scale(root).is_none() {
+            if detached {
+                return Err("群窗控件树与窗口尺寸不符，暂停读取".into());
+            }
+            Some("主窗口控件树与窗口尺寸不符，暂停收件，保留各群读取位置")
+        } else {
+            None
+        };
+        if blocked_tree.is_some() {
+            window.popup = true;
+            parts = Controls::default();
+        }
         let compact = window.rect.w <= 420 && window.rect.h <= 520;
         parts.login |= compact && parts.qr_required;
-        let detached = window.room.is_some();
         let logged_in = !parts.login && !compact && (parts.sessions.len() == 1 || detached);
         let sessions = if let Some(title) = window.room.as_deref() {
             let mut row = row
@@ -991,6 +1027,7 @@ impl Frame {
             "offline"
         };
         Ok(Self {
+            blocked_tree,
             signed_out,
             login_state,
             vacant,
