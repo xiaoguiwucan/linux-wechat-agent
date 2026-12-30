@@ -96,7 +96,7 @@ const keywords: Record<string, string> = {
   models: '大模型 API DeepSeek 密钥',
   settings: '夜间 自动登录 守护 重启',
   tools: '工具 搜索 联网 技能',
-  diagnostics: '诊断 原图 图片 视觉 召回 长期记忆 队列 异步',
+  diagnostics: '诊断 原图 图片 视觉 召回 长期记忆 队列 异步 掉线 补收 断线 重连',
   services: '诊断 健康 同步',
 }
 const quickItems = [
@@ -345,9 +345,9 @@ function Home({ live, data, onOpen, err }: HomeProps) {
               </button>
             </div>
           </div>
-          {live?.sessions
-            ?.slice(0, 5)
-            .map((s, i) => <SessionRow key={s.name + i} row={s} hide={hide} onClick={() => onOpen(s)} />)}
+          {live?.sessions?.slice(0, 5).map((s, i) => (
+            <SessionRow key={s.name + i} row={s} hide={hide} onClick={() => onOpen(s)} />
+          ))}
           {!live?.sessions.length && (
             <div className="empty">
               <MessagesSquare />
@@ -669,6 +669,16 @@ function App() {
               <button onClick={refresh}>重试</button>
             </div>
           )}
+          {live?.signed_out && (
+            <div className="errorbar" role="alert">
+              <AlertCircle size={16} />
+              微信当前未登录，收发已中断。请在微信桌面检查扫码或手机确认提示。
+              <a href={desktopLink} target="_blank" rel="noopener">
+                打开桌面 ↗
+              </a>
+              <a href="#diagnostics?tab=recovery">在线与补收</a>
+            </div>
+          )}
           {id === 'home' && <Home data={data} live={live} onOpen={open} err={err} />}
           {id === 'inbox' && (
             <Inbox live={live} overview={data} open={open} busy={busy} refresh={refresh} notify={notify} />
@@ -683,7 +693,7 @@ function App() {
           {id === 'tools' && <Tools />}
           {id === 'talk' && <Talk notify={notify} />}
           {id === 'persona' && <Persona notify={notify} />}
-          {id === 'diagnostics' && <Diagnostics notify={notify} />}
+          {id === 'diagnostics' && <Diagnostics key={location.hash} notify={notify} />}
           {id === 'notifications' && <Notifications notify={notify} />}
           {id === 'test' && <ReplyLab notify={notify} />}
           {id === 'memory' && <MemoryHub notify={notify} />}
@@ -713,7 +723,9 @@ function App() {
             </div>
             {live?.sessions
               .filter((s) => s.name.includes(q.trim()))
-              .map((s, i) => <SessionRow key={i} row={s} hide onClick={() => open(s)} />)}
+              .map((s, i) => (
+                <SessionRow key={i} row={s} hide onClick={() => open(s)} />
+              ))}
             {quickItems
               .filter((i) =>
                 (i.name + ' ' + (keywords[i.id] || '')).toLowerCase().includes(q.trim().toLowerCase()),

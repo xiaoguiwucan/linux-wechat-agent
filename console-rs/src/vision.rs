@@ -71,7 +71,7 @@ fn filter(p: &Value) -> Value {
     let mut v = json!({});
     if let Some(o) = p.as_object() {
         for (k, val) in o {
-            if ["image_", "recall_", "async_"]
+            if ["image_", "recall_", "async_", "recovery_"]
                 .iter()
                 .any(|prefix| k.starts_with(prefix))
             {
@@ -97,7 +97,7 @@ fn merge(policy: &mut Value, v: &Value) -> R<bool> {
     }
     let patch = &v["settings"];
     if !patch.is_object() || filter(patch) != *patch {
-        return Err("仅允许调整本群视觉、召回和队列参数".into());
+        return Err("仅允许调整本群视觉、召回、队列和补收参数".into());
     }
     crate::store::validate_policy(patch)?;
     let mut next = policy.clone();

@@ -1,5 +1,6 @@
 """Offline AT-SPI replay. No WeChat session, clipboard or network is used."""
 import base64
+import json
 import os
 from pathlib import Path
 import runpy
@@ -127,9 +128,51 @@ class CaptureTests(unittest.TestCase):
         point = self.helper["pinned"](self.window, *self.scope)
         return self.helper["save"](self.app, self.window, self.scope, point, self.root, limit)
 
+    def test_extensionless_export_uses_fixed_temp_name_and_preserves_bytes(self):
+        self.field.value = "photo"
+        self.assertEqual(self.png, self.replay())
+        self.assertEqual(self.actions, ["menu", "save_as", "save"])
+
+    def test_unknown_extension_is_not_an_extensionless_image(self):
+        self.field.value = "photo.exe"
+        with self.assertRaisesRegex(ValueError, "format"):
+            self.replay()
+        self.assertEqual(self.actions, ["menu", "save_as", "cancel"])
+
     def test_inbound_image_keeps_exact_file(self):
         self.assertEqual(self.png, self.replay())
         self.assertEqual(self.actions, ["menu", "save_as", "save"])
+
+    def history(self):
+        digest = self.helper["digest"]
+        self.session.name = "值班群\n乙: 看图\n08:41"
+        transcript = self.window.items[1].items
+        transcript.append(Node("list item", "看图"))
+        self.scope = digest("值班群"), digest("甲"), "history", json.dumps({
+            "name": digest("图片"), "rect": [409, 589, 2342, 180],
+            "previous": digest("前文"), "next": digest("看图"),
+        })
+
+    def test_history_row_has_independent_evidence_not_last_speaker(self):
+        self.history()
+        self.assertEqual(self.png, self.replay())
+        self.assertEqual(self.actions, ["menu", "save_as", "save"])
+
+    def test_history_moved_ambiguous_or_changed_context_no_click(self):
+        self.history()
+        transcript = self.window.items[1].items
+        self.row.rect.y += 1
+        with self.assertRaises(ValueError):
+            self.replay()
+        self.row.rect.y -= 1
+        transcript[-1].name = "不是原来的消息"
+        with self.assertRaises(ValueError):
+            self.replay()
+        transcript[-1].name = "看图"
+        transcript.append(self.row)
+        with self.assertRaises(ValueError):
+            self.replay()
+        self.assertFalse(self.actions)
 
     def append_command(self):
         self.session.name = "值班群\n甲: 看图\n03:05"

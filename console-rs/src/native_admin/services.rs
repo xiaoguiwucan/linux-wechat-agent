@@ -163,21 +163,39 @@ pub(crate) async fn save_photo(
     pid: u64,
     title: &str,
     sender: &str,
-    stamp: &str,
-    anchor: &str,
+    source: crate::desktop::PhotoSource<'_>,
     limit: usize,
 ) -> R<Vec<u8>> {
-    if pid == 0
-        || title.is_empty()
-        || sender.is_empty()
-        || limit > 8_000_000
-        || stamp.len() > 5
-        || !(anchor.is_empty()
-            || anchor.len() == 64 && anchor.bytes().all(|b| b.is_ascii_hexdigit()))
-        || !stamp.bytes().all(|b| b.is_ascii_digit() || b == b':')
-    {
+    use crate::desktop::PhotoSource;
+    if std::env::var("WORKSPACE_READ_ONLY_TEST").as_deref() == Ok("1") {
+        return Err("只读演练不操作微信图片菜单".into());
+    }
+    if pid == 0 || title.is_empty() || sender.is_empty() || limit > 8_000_000 {
         return Err("照片来源不明确".into());
     }
+    let encoded;
+    let (stamp, anchor) = match source {
+        PhotoSource::Latest { stamp, anchor }
+            if !stamp.is_empty()
+                && stamp.len() <= 32
+                && !stamp.chars().any(char::is_control)
+                && (anchor.is_empty()
+                    || anchor.len() == 64 && anchor.bytes().all(|b| b.is_ascii_hexdigit()))
+                && stamp.contains(':') =>
+        {
+            (stamp, anchor)
+        }
+        PhotoSource::History(row)
+            if row["rect"]
+                .as_array()
+                .is_some_and(|a| a.len() == 4 && a.iter().all(Value::is_i64))
+                && row.to_string().len() < 512 =>
+        {
+            encoded = row.to_string();
+            ("history", encoded.as_str())
+        }
+        _ => return Err("照片行校验信息不完整".into()),
+    };
     let command = [
         "/usr/bin/timeout",
         "-k",
@@ -264,9 +282,6 @@ pub(super) async fn desktop(data: Option<&Value>) -> R<Value> {
     let encoded;
     if let Some(v) = data {
         let checked = Schedule::parse(v)?;
-        if checked.enabled() && super::config()?["login_guard"]["enabled"] == true {
-            return Err("请先关闭并保存 Agent 登录守护".into());
-        }
         encoded = json!(checked).to_string();
         args.extend(["apply", &encoded]);
     } else {
@@ -285,15 +300,20 @@ pub(super) async fn desktop(data: Option<&Value>) -> R<Value> {
     }
     let checked = Schedule::parse(&result["settings"])?;
     let running = result["running"].as_bool().ok_or(ERR)?;
-    Ok(json!({"ok":true,"settings":checked,"running":running,"timezone":text(&result,"timezone")}))
+    Ok(
+        json!({"ok":true,"settings":checked,"running":running,"timezone":text(&result,"timezone"),
+        "maintenance_window":result["maintenance_window"].as_bool()}),
+    )
 }
-pub(super) async fn guard_available() -> R<()> {
+pub(super) async fn guard_context() -> R<(bool, bool)> {
     let state = desktop(None).await?;
-    if Schedule::parse(&state["settings"])?.enabled() || state["running"] == true {
-        Err("请先关闭并保存 Selkies 的自动登录及夜间重启".into())
-    } else {
-        Ok(())
-    }
+    let cfg = &state["settings"];
+    let nightly = cfg["nightly_restart"] == true || state["running"] == true;
+    // An older helper cannot confirm that it is safe to act during a schedule.
+    Ok((
+        cfg["auto_login"] == true,
+        nightly && state["maintenance_window"] != false,
+    ))
 }
 pub(super) async fn controller(s: &App) -> R<Value> {
     let now = Instant::now();

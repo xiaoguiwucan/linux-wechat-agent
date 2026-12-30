@@ -129,6 +129,9 @@ pub fn validate_policy(value: &Value) -> R<()> {
             "image_prompt" => v
                 .as_str()
                 .is_some_and(|s| s.chars().count() <= 500 && !s.contains('\0')),
+            "recovery_enabled" => v.is_boolean(),
+            "recovery_lookback_hours" => v.as_u64().is_some_and(|n| (1..=168).contains(&n)),
+            "recovery_limit" => v.as_u64().is_some_and(|n| (10..=500).contains(&n)),
             "async_queue_limit" => v.as_u64().is_some_and(|n| (1..=32).contains(&n)),
             "async_queue_ttl_seconds" => v.as_u64().is_some_and(|n| (15..=600).contains(&n)),
             "async_plan_timeout_seconds" => v.as_u64().is_some_and(|n| (10..=180).contains(&n)),
@@ -298,6 +301,8 @@ impl Store {
         std::fs::create_dir_all(&dir).map_err(|_| "无法创建工作台目录")?;
         let db = Self(dir.join("workspace.sqlite3"));
         let conn = db.open()?;
+        conn.execute_batch(include_str!("recovery/schema.sql"))
+            .map_err(db_err)?;
         conn.execute_batch("PRAGMA journal_mode=WAL;
  CREATE TABLE IF NOT EXISTS deliveries(id TEXT PRIMARY KEY, chat TEXT NOT NULL, fingerprint TEXT NOT NULL, state TEXT NOT NULL, at INTEGER NOT NULL, mode TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS delivery_recent ON deliveries(chat,fingerprint,at);
@@ -351,7 +356,7 @@ impl Store {
         c.busy_timeout(Duration::from_secs(2)).map_err(db_err)?;
         Ok(c)
     }
-    async fn run<T: Send + 'static>(
+    pub(crate) async fn run<T: Send + 'static>(
         &self,
         job: impl FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
     ) -> R<T> {
@@ -569,6 +574,7 @@ impl Store {
     }
     pub async fn prune(&self) -> R<usize> {
         self.run(|c| {
+            c.execute("DELETE FROM recovery_items WHERE created_at<?1", [now()-30*86400])?;
             c.execute("DELETE FROM sent_links WHERE sent_seq IN (SELECT seq FROM records WHERE at<?1)
                  OR record_seq IN (SELECT seq FROM records WHERE at<?1)",[now()-30*86400])?;
             c.execute(

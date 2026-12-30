@@ -1,8 +1,8 @@
-# WeChatAgent v0.15.0 的 NAS 部署与升级
+# WeChatAgent v0.16.0 的 NAS 部署与升级
 
 本地视觉模型为选装服务。使用前请参阅[模型部署与分群功能诊断](VISION.md)，在所需群分别启用采集与分析。
 
-本版使用 [wechat-selkies 1.0.6-minimal](https://github.com/nickrunning/wechat-selkies/releases/tag/v1.0.6)。微信桌面支持 AMD64 和 ARM64，保留 `WECHAT_SELKIES_PLATFORM=` 即可让 Docker 按主机架构选择镜像。Compose 从源码构建两份应用镜像。Rust 镜像 `linux-wechat-workspace:0.15.0` 提供工作台、React 页面、桌面辅助程序和明文记忆索引。独立的历史同步适配器使用 `linux-wechat-agent:0.15.0`。
+本版使用 [wechat-selkies 1.0.6-minimal](https://github.com/nickrunning/wechat-selkies/releases/tag/v1.0.6)。微信桌面支持 AMD64 和 ARM64，保留 `WECHAT_SELKIES_PLATFORM=` 即可让 Docker 按主机架构选择镜像。Compose 从源码构建两份应用镜像。Rust 镜像 `linux-wechat-workspace:0.16.0` 提供工作台、React 页面、桌面辅助程序和明文记忆索引。独立的历史同步适配器使用 `linux-wechat-agent:0.16.0`。
 
 **管理入口统一为 Rust 工作台。** 宿主机 8078 默认映射到 `wechat-workspace:8079`。人格、技能、接话规则、记忆与配置均由 Rust 处理。升级时停用原 `wechat-agent-console`，保留 `runtime/agent-console/config.json`。请将网关指向工作台，更新收藏的[功能入口](WORKSPACE.md#选对入口)。
 
@@ -57,7 +57,7 @@ ssh -N -L 3001:127.0.0.1:3001 -L 8078:127.0.0.1:8078 user@nas
 | `AGENT_CONSOLE_BIND` / `AGENT_CONSOLE_PORT` | `127.0.0.1` / `8078` | 工作台对宿主机的发布地址和端口，容器内监听 8079 |
 | `VITE_WECHAT_URL` | 空 | 默认使用当前主机的 HTTPS 3001 端口。可在构建时指定微信桌面的完整 HTTPS 地址，不包含凭据 |
 | `MODEL_ALLOWED_ORIGINS` | 空 | Rust 模型连接可额外信任的私有来源，多个来源以英文逗号分隔。只填写协议、主机和非默认端口 |
-| `ENABLE_WECHAT_AUTO_LOGIN` | `false` | 微信启动时由 Selkies 尝试点击登录 |
+| `ENABLE_WECHAT_AUTO_LOGIN` | `true` | 微信启动时由 Selkies 尝试点击登录 |
 | `AUTO_LOGIN_DELAY` | `3` | 启动后等待 1 至 60 秒再尝试登录 |
 | `ENABLE_WECHAT_NIGHTLY_RESTART` | `false` | 上游定时停止与重启微信。停机期间桌面自动化不可用 |
 | `WECHAT_NIGHTLY_STOP_TIME` / `WECHAT_NIGHTLY_START_TIME` | `23:30` / `01:30` | 按 `TZ` 时区执行，默认时区为 `Asia/Shanghai` |
@@ -74,15 +74,15 @@ ssh -N -L 3001:127.0.0.1:3001 -L 8078:127.0.0.1:8078 user@nas
 
 ## 登录与重启设置
 
-工作台的“系统设置”页把登录和重启分为两部分。新安装时三项功能均关闭。已有部署应先检查原来的守护开关。
+推荐开启启动自动登录，关闭夜间自动重启。已有部署先核对「系统设置」实际值。桌面计划和持续检查可以一起启用，分别保存。
 
 | 位置 | 触发时机与作用 |
 | --- | --- |
-| 微信桌面 · Selkies → 启动时自动登录 | 启动微信后等待设定秒数，尝试为已记住的账号点击登录。微信要求扫码或手机确认时仍需本人操作。 |
-| 微信桌面 · Selkies → 夜间自动重启微信 | 每天按桌面时区停止和启动微信客户端，NAS 和容器保持运行。可同时启用启动时自动登录。 |
-| Agent 登录守护（旧版） | 持续检查消息同步情况，停滞时检查微信窗口。可配置掉线自动点登录、Clawbot 或 Webhook 提醒和恢复通知。 |
+| 微信桌面 · Selkies → 启动时自动登录 | 新安装默认开启。启动微信后等待设定秒数，尝试为已记住的账号点击登录。微信要求扫码或手机确认时仍需本人操作。 |
+| 微信桌面 · Selkies → 夜间自动重启微信 | 默认关闭。每天按桌面时区停止和启动微信客户端，NAS 和容器保持运行。 |
+| 系统设置 › 掉线守护 | 默认关闭。启用后持续检查微信登录状态，避开上游自动登录等待期和计划停机。可只记录和提醒，或限制尝试次数与冷却时间。同步停滞单独显示。 |
 
-**两套机制互斥。** 使用 Selkies 时，先关闭并保存 Agent 登录守护，再开启所需选项并保存桌面设置。切回旧版时，先关闭并保存 Selkies 的两项开关，确认夜间计划已停止，再启用旧版守护。
+如需外部提醒，先在「通知设置」核对接收地址与凭据。选择「仅站内」并保存会清除之前的外部通知配置。参见[掉线守护、补收与安全重试](RECOVERY.md)。
 
 **停机时间会影响接话。** 默认时区为 `Asia/Shanghai`，停止与启动间隔须为 2 分钟至 12 小时，可跨午夜。启用默认时段会使微信从 23:30 离线到次日 01:30，共两小时。如只需要短时维护，可将停止和启动改为 04:00 和 04:05。微信重新登录后才能恢复桌面操作。
 
@@ -106,6 +106,8 @@ ssh -N -L 3001:127.0.0.1:3001 -L 8078:127.0.0.1:8078 user@nas
 
 ## 升级与回滚
 
+**v0.16.0 迁移**　按下方步骤备份并更新应用与桌面助手。保留原有守护配置、状态文件和工作台数据库。启用中的群默认会在重连后检查历史，升级前记录各群工作模式，恢复自动发送前逐群核对「功能诊断 › 在线与补收」。参见[升级与验收](RECOVERY.md#升级与验收)。
+
 从 0.0.12 桌面升级时，Selkies 启动程序可能迁移 `/config/.config/openbox/rc.xml`。请参考[上游迁移说明](https://github.com/nickrunning/wechat-selkies/blob/v1.0.6/README.md)。
 
 1. 在旧部署目录记录源代码版本、镜像标签和摘要、挂载路径、数字 UID/GID。检查上次使用的 `PUID` 和 `PGID`，包括旧版未显式填写的情况。保留旧镜像。
@@ -114,19 +116,19 @@ ssh -N -L 3001:127.0.0.1:3001 -L 8078:127.0.0.1:8078 user@nas
 
    ```dotenv
    WECHAT_SELKIES_IMAGE=ghcr.io/nickrunning/wechat-selkies:1.0.6-minimal
-   WECHAT_AGENT_IMAGE=linux-wechat-agent:0.15.0
+   WECHAT_AGENT_IMAGE=linux-wechat-agent:0.16.0
    WECHAT_AGENT_PULL_POLICY=build
-   WECHAT_WORKSPACE_IMAGE=linux-wechat-workspace:0.15.0
+   WECHAT_WORKSPACE_IMAGE=linux-wechat-workspace:0.16.0
    WECHAT_WORKSPACE_PULL_POLICY=build
    SELKIES_PELORUS=true
-   ENABLE_WECHAT_AUTO_LOGIN=false
+   ENABLE_WECHAT_AUTO_LOGIN=true
    ENABLE_WECHAT_NIGHTLY_RESTART=false
    ```
 
 4. 自定义 Compose 需同步 `wechat-workspace`、`wechat-ai-memory`、`wechat-controller-install`、对应运行目录挂载和环境变量。移除旧 Python 控制台及网关对它的依赖。Compose 内网的管理上游为 `http://wechat-workspace:8079`。保留桌面入口、证书及 WebSocket 代理。
 5. 使用仓库的微信桌面入口和目录挂载。一次性安装服务先把 Rust 二进制文件放入 `runtime/controller/`，退出状态 0 表示成功。桌面只读挂载此目录。工作台的 `WECHAT_DESKTOP_UID` 应与桌面用户 UID 一致。
 6. 确认 `PASSWORD` 非空，原 UID/GID 可读取证书并写入配置目录。源码部署执行 `docker compose config --quiet` 和 `docker compose up -d --build`。需要单独更新工作台时，先执行 `docker compose run --rm --no-deps wechat-controller-install` 更新同版本桌面工具。更换桌面入口会重建微信容器，请安排维护时间。
-7. 按需重新登录，核对 `/v1/health` 含 `runtime=rust` 和版本 `0.15.0`。从“服务状态”“模型管理”“消息归档”和“系统设置”检查桌面、模型、数据和登录策略。原单群规则可继续读取，缺少 `strategy` 的规则按简单规则处理。确认已启用的群数、名单、模式和昵称，先测试草稿再恢复自动发送。
+7. 按需重新登录，核对 `/v1/health` 含 `runtime=rust` 和版本 `0.16.0`。从“服务状态”“模型管理”“消息归档”和“系统设置”检查桌面、模型、数据和登录策略。原单群规则可继续读取，缺少 `strategy` 的规则按简单规则处理。确认已启用的群数、名单、模式和昵称，先测试草稿再恢复自动发送。
 8. 回滚前点击“全部停止”，停掉新版并单独保存新增记录。用停机快照恢复原配置与运行数据，换回原版 Compose、代码、镜像及网关配置。先前版本不能完整读取多群规则。复核投递记录，避免再次发送结果不明的消息。
 
 ## 排障

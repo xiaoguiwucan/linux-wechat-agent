@@ -400,6 +400,7 @@ pub struct Monitor {
     refreshed: Option<Instant>,
 
     jobs: jobs::Queues,
+    pub(crate) recovery: crate::recovery::State,
     epoch: u64,
     pub status: String,
     pub checked: String,
@@ -412,6 +413,7 @@ impl Monitor {
         self.reset_at <= epoch && self.epochs.get(chat).copied().unwrap_or_default() <= epoch
     }
     pub(crate) fn invalidate(&mut self, chat: &str) {
+        self.recovery.forget(chat);
         self.epoch += 1;
         self.epochs.insert(chat.to_string(), self.epoch);
         self.jobs.invalidate(chat);
@@ -444,6 +446,7 @@ impl Monitor {
         self.status = error;
     }
     fn reset(&mut self) {
+        self.recovery = Default::default();
         self.last = None;
         self.jobs.clear();
         self.recheck = None;
@@ -589,6 +592,7 @@ pub(crate) async fn dispatch(s: &Arc<App>) -> R<Option<tokio::sync::oneshot::Rec
         .collect();
     if rules.is_empty() {
         let mut m = s.monitor.lock().await;
+        m.recovery = Default::default();
         m.last = None;
         m.scheduler = Default::default();
         m.status = "已关闭".into();
@@ -606,12 +610,19 @@ pub(crate) async fn dispatch(s: &Arc<App>) -> R<Option<tokio::sync::oneshot::Rec
             // Readers still see the timer while Pelorus is preparing a frame.
             (m.scheduler.clone(), m.jobs.full(&rules))
         };
+        let mut sample = None;
         let result = scheduler
             .capture(&s.desktop, &rules, &full, |frame| {
+                sample.get_or_insert_with(|| crate::recovery::Sample::read(frame));
                 crate::photos::observe(s, frame);
             })
             .await;
         let mut m = s.monitor.lock().await;
+        if m.recovery.disconnected(sample.as_ref()) {
+            // A pre-disconnect plan must not submit a stale @ after login.
+            m.reset();
+        }
+        m.recovery.observe(sample, &rules);
         m.scheduler = scheduler;
         m.checked = chrono::Utc::now().to_rfc3339();
         m.status = if rules.len() == 1 {
@@ -1101,6 +1112,7 @@ async fn reply_one(
     outcome.map(|_| (state == "confirmed").then(|| answer.to_owned()))
 }
 pub async fn watcher(s: Arc<App>) {
+    tokio::spawn(crate::recovery::watch(s.clone()));
     let mut retention_check = Instant::now();
     loop {
         if retention_check.elapsed() >= Duration::from_secs(3600) {

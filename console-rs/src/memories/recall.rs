@@ -31,6 +31,7 @@ struct Query {
     current: Vec<String>,
     now: i64,
     days: i64,
+    image_window: i64,
     half_life: f64,
     min_confidence: f64,
     min_score: u64,
@@ -61,6 +62,10 @@ impl Query {
             now,
             sources,
             days: cfg["recall_days"].as_i64().unwrap_or(30).clamp(1, 365),
+            image_window: cfg["image_window_seconds"]
+                .as_i64()
+                .unwrap_or(120)
+                .clamp(30, 300),
             half_life: cfg["recall_half_life_days"]
                 .as_u64()
                 .unwrap_or(14)
@@ -161,6 +166,51 @@ struct Candidate {
 
 fn ids(raw: &str) -> Vec<String> {
     serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
+}
+
+// A short deictic question may have no terms in common with the model's
+// description. Link it only to one recent, attributable source picture.
+// Count originals, including pending analyses, before inspecting the cache.
+fn image_followup(body: &str) -> bool {
+    let text = body.trim();
+    text.chars().count() <= 48
+        && [
+            "这是啥",
+            "这是什么",
+            "这是个啥",
+            "这是个什么",
+            "这是什么品种",
+            "它是什么",
+            "它是啥",
+            "啥品种",
+            "什么品种",
+            "这只",
+            "这个图",
+            "这张图",
+            "这张照片",
+            "照片里",
+            "图里",
+            "图上",
+            "图中",
+            "图片里",
+        ]
+        .iter()
+        .any(|cue| text.contains(cue))
+}
+fn nearby_photo(store: &Connection, q: &Query) -> rusqlite::Result<Option<String>> {
+    if !crate::maintenance::is_workspace(&q.chat)
+        || !q.sources.contains("image")
+        || !image_followup(&q.body)
+    {
+        return Ok(None);
+    }
+    store.query_row(
+        "SELECT CASE WHEN COUNT(*)=1 THEN MAX(message_uid) END FROM messages
+        WHERE chat_username=?1 AND sender_display_name=?2 AND type_label='image'
+        AND source_message_db='wechat_capture' AND create_time BETWEEN ?3 AND ?4",
+        params![q.chat, q.sender, q.now - q.image_window, q.now],
+        |r| r.get(0),
+    )
 }
 
 fn retrieve(ai: &Connection, store: &Connection, q: &Query) -> ResultList {
@@ -409,7 +459,8 @@ fn retrieve(ai: &Connection, store: &Connection, q: &Query) -> ResultList {
             }
         }
     }
-    Ok(rank(q, pool))
+    let nearby = nearby_photo(store, q)?;
+    Ok(rank_with_photo(q, pool, nearby.as_deref()))
 }
 
 fn canonical(text: &str) -> String {
@@ -476,7 +527,7 @@ fn keywords(body: &str) -> Vec<String> {
         .collect()
 }
 
-fn rank(q: &Query, pool: Vec<Candidate>) -> (String, Vec<Value>) {
+fn rank_with_photo(q: &Query, pool: Vec<Candidate>, nearby: Option<&str>) -> (String, Vec<Value>) {
     let keys = keywords(&q.body);
     let general = explicit_recall(&q.body) && !group_recall(&q.body) && keys.is_empty();
     let picture_request = [
@@ -500,7 +551,9 @@ fn rank(q: &Query, pool: Vec<Candidate>) -> (String, Vec<Value>) {
     for item in pool {
         let text = canonical(&item.text);
         let matched = keys.iter().filter(|s| text.contains(*s)).count();
-        let (relevance, reason) = if item.kind == "group" && group_recall(&q.body) {
+        let (relevance, reason) = if item.kind == "image" && Some(item.id.as_str()) == nearby {
+            (0.96, "同群同一发言者在图片关联时间内只有一张已核实的图片")
+        } else if item.kind == "group" && group_recall(&q.body) {
             (0.95, "明确回顾本群，已核对消息时间")
         } else if matched > 0 {
             let coverage = (matched as f64 / keys.len() as f64).sqrt();
@@ -618,6 +671,43 @@ mod tests {
             [id],
         )
         .unwrap();
+    }
+    #[test]
+    fn short_followup_requires_one_verified_photo_in_the_configured_window() {
+        let (_tmp, ai, source, mut q) = setup();
+        q.body = "这是什么动物".into();
+        q.sources.retain(|k| *k == "image");
+        message(&source, &q, "first", "image", "[图片]", 60);
+        ai.execute("INSERT INTO image_understanding_cache(cache_key,message_uid,chat_username,summary,created_at,updated_at)
+             VALUES('first','first',?1,'户外有一只大狗','','')",[&q.chat]).unwrap();
+        assert!(retrieve(&ai, &source, &q).unwrap().1.is_empty());
+        source
+            .execute("UPDATE messages SET source_message_db='wechat_capture'", [])
+            .unwrap();
+        assert!(retrieve(&ai, &source, &q).unwrap().0.contains("大狗"));
+        q.image_window = 59;
+        assert!(retrieve(&ai, &source, &q).unwrap().1.is_empty());
+        q.image_window = 120;
+        q.body = "下班吃什么".into();
+        assert!(retrieve(&ai, &source, &q).unwrap().1.is_empty());
+        q.body = "它是啥品种".into();
+        message(&source, &q, "second", "image", "[图片]", 30);
+        source
+            .execute(
+                "UPDATE messages SET source_message_db='wechat_capture' WHERE message_uid='second'",
+                [],
+            )
+            .unwrap();
+        assert!(retrieve(&ai, &source, &q).unwrap().1.is_empty());
+        source
+            .execute(
+                "UPDATE messages SET sender_display_name='其他成员' WHERE message_uid='second'",
+                [],
+            )
+            .unwrap();
+        assert!(retrieve(&ai, &source, &q).unwrap().0.contains("大狗"));
+        q.sender = "其他成员".into();
+        assert!(retrieve(&ai, &source, &q).unwrap().1.is_empty());
     }
     #[test]
     fn recall_rechecks_speaker_chat_current_message_and_captured_photos() {

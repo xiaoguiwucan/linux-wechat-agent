@@ -227,7 +227,11 @@ impl Frame {
         let root = &payload["tree"];
         let mut controls = Actions::default();
         controls.visit(root, false);
-        if self.logged_in || self.searching || controls.has_chat_ui {
+        if self.login_state != "login_button"
+            || self.logged_in
+            || self.searching
+            || controls.has_chat_ui
+        {
             return Err("当前并非独立的微信登录界面".into());
         }
         let [button] = controls.login.as_slice() else {

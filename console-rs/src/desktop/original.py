@@ -1,5 +1,6 @@
 """Save only a verified, incoming WeChat photo. No clipboard or screen capture."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -57,6 +58,29 @@ def inside(node, x, y):
     return a <= x < a+w and b <= y < b+h
 
 
+def historical_index(messages, proof):
+    # The controller has already verified the author independently. Bind
+    # that exact row using client-derived geometry AND adjacent raw labels.
+    target = tuple(proof["rect"])
+    check(len(target) == 4 and target[2] >= 520 and target[3] >= 72)
+    check(0 < messages.get_child_count() <= 512)
+    rows = [messages.get_child_at_index(i) for i in range(messages.get_child_count())]
+    hits = [i for i, row in enumerate(rows)
+            if row and row.get_role_name() == "list item" and showing(row)
+            and row.get_name() in ("图片", "Image", "[图片]", "[Image]")
+            and rect(row) == target and digest(row.get_name()) == proof["name"]]
+    check(len(hits) == 1)
+    index, = hits
+    for key, offset in (("previous", -1), ("next", 1)):
+        if proof[key] is None:
+            continue
+        check(0 <= index + offset < len(rows))
+        item = rows[index + offset]
+        check(item and showing(item) and item.get_role_name() == "list item")
+        check(digest(item.get_name().replace("\r\n", "\n")) == proof[key])
+    return index
+
+
 def pinned(window, group, sender, timestamp, anchor):
     nodes = list(controls(window))
     sessions, = named(nodes, ["list"], ["会话", "Chats"])
@@ -68,11 +92,14 @@ def pinned(window, group, sender, timestamp, anchor):
     preview = "\n".join(lines[1:-1]).strip()
     preview = re.sub(r"^\[[1-9]\d{0,5}条(?:未读消息)?\]\s+", "", preview)
     author = re.fullmatch(r"([^:：\n]+)[:：][ \t　]*(.+)", preview)
-    check(author and digest(author[1].strip()) == sender)
     index = messages.get_child_count()-1
     check(index >= 0)
     names = ("图片", "Image", "[图片]", "[Image]")
-    if author[2] in ("[图片]", "[Image]"):
+    if timestamp == "history":
+        index = historical_index(messages, json.loads(anchor))
+    elif not author or digest(author[1].strip()) != sender:
+        raise ValueError("changed")
+    elif author[2] in ("[图片]", "[Image]"):
         check(lines[-1].strip() == timestamp)
     else:
         # The caller must already have seen the image with its own exact
@@ -140,7 +167,10 @@ def save(app, window, scope, selection, directory, limit):
         nodes = list(controls(dialog))
         field, = named(nodes, ["text"], ["文件名称：", "文件名：", "File name:"])
         button, = named(nodes, ["button","push button"], ["保存", "Save"])
-        ext = Path(A.Text.get_text(field,0,-1)).suffix.lower()
+        # Some Linux WeChat builds leave the proposed name extensionless.
+        # Only use a constant temporary filename here. The Rust importer checks
+        # the actual bytes, format, dimensions and size before persisting it.
+        ext = Path(A.Text.get_text(field,0,-1)).suffix.lower() or ".png"
         check(ext in (".png", ".jpg", ".jpeg", ".webp", ".gif"), "format")
         target = directory / ("photo"+ext)
         check(not target.exists() and A.EditableText.set_text_contents(field, str(target)), "control")

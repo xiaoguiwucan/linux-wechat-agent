@@ -44,9 +44,6 @@ impl Schedule {
         }
         Ok(x)
     }
-    pub(super) fn enabled(&self) -> bool {
-        self.auto_login || self.nightly_restart
-    }
     fn near_restart(&self, now: i32) -> R<bool> {
         let stop = minutes(&self.stop_time)?;
         Ok((now - stop + 1).rem_euclid(1440)
@@ -322,7 +319,13 @@ mod linux {
         if live.as_ref().is_some_and(|s| s != &settings) {
             return Err("夜间计划与已保存配置不一致".into());
         }
-        Ok(json!({"ok":true,"running":live.is_some(),"settings":settings,"timezone":timezone()}))
+        let local = chrono::Local::now();
+        let minute = (local.hour() * 60 + local.minute()) as i32;
+        let maintenance = settings.nightly_restart && settings.near_restart(minute)?;
+        Ok(
+            json!({"ok":true,"running":live.is_some(),"settings":settings,"timezone":timezone(),
+            "maintenance_window":maintenance}),
+        )
     }
     fn apply(user: u32, new: Schedule) -> R<Value> {
         let path = Path::new(PROFILE);

@@ -20,6 +20,11 @@ use tokio::{sync::RwLock, time::sleep};
 pub(crate) use tree::{image_hint, session_hint, Hint};
 use tree::{Frame, Window};
 
+pub(crate) enum PhotoSource<'a> {
+    Latest { stamp: &'a str, anchor: &'a str },
+    History(&'a Value),
+}
+
 const MAX_RESPONSE: usize = 8 * 1024 * 1024;
 /// This error is returned only before any UI action, so an exact-name search
 /// may be attempted by an independent controller.
@@ -192,13 +197,65 @@ impl Desktop {
             return Err("原图对应消息已经变化".into());
         }
         let pid = before.window.process_id().ok_or("无法核对微信进程")?;
-        let bytes =
-            crate::native_admin::save_photo(pid, title, sender, stamp, anchor, limit).await?;
+        let bytes = crate::native_admin::save_photo(
+            pid,
+            title,
+            sender,
+            PhotoSource::Latest { stamp, anchor },
+            limit,
+        )
+        .await?;
         let after = ep.frame(Some(&before.window)).await?;
         after.require_group(title)?;
         after.require_empty()?;
         if !verify(&after.summary()) {
             return Err("获取图片时会话或消息已变化，已丢弃".into());
+        }
+        Ok(bytes)
+    }
+
+    /// Export exactly a previously attested row. The HTTP request cannot
+    /// supply geometry. It is read afresh from the pinned Pelorus window.
+    pub(crate) async fn capture_history(
+        &self,
+        title: &str,
+        sender: &str,
+        expected: &Value,
+        index: usize,
+        limit: usize,
+    ) -> Result<Vec<u8>, String> {
+        let _write = self.lock.write().await;
+        let ep = self.endpoint()?;
+        let check = |f: &Frame| -> Result<Value, String> {
+            f.require_group(title)?;
+            f.require_empty()?;
+            let frame = f.summary();
+            if frame["window_id"] != expected["window_id"]
+                || frame["active"] != expected["active"]
+                || frame["members"] != expected["members"]
+                || frame["messages"] != expected["messages"]
+                || frame["panel_open"] != false
+            {
+                return Err("群或图片上下文已变化，请刷新核对".into());
+            }
+            f.photo_row(index)
+                .cloned()
+                .ok_or_else(|| "历史图片不在当前可见列表".into())
+        };
+        let before = ep.frame(None).await?;
+        let proof = check(&before)?;
+        let pid = before.window.process_id().ok_or("无法核对微信进程")?;
+        let bytes = crate::native_admin::save_photo(
+            pid,
+            title,
+            sender,
+            PhotoSource::History(&proof),
+            limit,
+        )
+        .await?;
+        let after = ep.frame(Some(&before.window)).await?;
+        if check(&after)? != proof {
+            return Err("图片位置或邻近消息已变化，已丢弃".into());
         }
         Ok(bytes)
     }

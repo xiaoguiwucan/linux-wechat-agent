@@ -103,6 +103,27 @@ async function main() {
         return route.fulfill({ path: path.join(root, name === '/' ? 'index.html' : name.slice(1)) })
       }
       gets.push(name)
+      if (name === '/v1/recovery')
+        return json({
+          chat: url.searchParams.get('chat'),
+          enabled: true,
+          phase: 'idle',
+          recovered: 1,
+          pending: 0,
+          mentions: 0,
+        })
+      if (name === '/v1/recovery-history')
+        return json({
+          items: [
+            {
+              seq: 1,
+              status: 'recovered',
+              text: '历史消息只补收',
+              sender: '甲',
+              time: '2026-12-30T00:40:00Z',
+            },
+          ],
+        })
       if (name === '/v1/rules')
         return json({
           rules: [
@@ -115,7 +136,7 @@ async function main() {
         const expected = patch?.chat === chat ? patch.settings : {}
         return json({
           chat,
-          version: '0.15.0',
+          version: '0.16.0',
           mode: 'auto',
           expected,
           settings: {
@@ -133,6 +154,9 @@ async function main() {
             recall_half_life_days: 14,
             recall_min_confidence_pct: 65,
             recall_min_score_pct: 25,
+            recovery_enabled: true,
+            recovery_limit: 100,
+            recovery_lookback_hours: 24,
             async_queue_limit: 8,
             async_plan_timeout_seconds: 60,
             async_queue_ttl_seconds: 120,
@@ -242,7 +266,7 @@ async function main() {
     assert.ok(await template.isEnabled(), 'Clawbot 不得阻塞提醒设置')
     assert.ok(await page.getByLabel('Webhook 接收地址').isVisible(), '配置返回不得覆盖手动切换的渠道')
     await menu('settings')
-    await byText('旧版登录守护').click()
+    await byText('掉线守护').click()
     await byText('持续检查登录状态').waitFor()
     assert.ok(await page.getByRole('button', { name: '检查一次' }).isDisabled())
     desktop.release()
@@ -342,6 +366,10 @@ async function main() {
     await page.locator('.dx-slider input').first().press('ArrowRight')
     await click('多群调度')
     await page.locator('.dx-slider input').first().press('ArrowRight')
+    await page.locator('.dx-tabs').getByText('在线与补收').click()
+    await byText('历史消息只补收').waitFor()
+    assert.ok(await page.getByRole('button', { name: '立即补收' }).isDisabled())
+    await page.locator('.dx-slider input').first().press('ArrowRight')
     await click('保存本群设置')
     await page.waitForFunction(() => document.querySelector('.dx footer .primary')?.disabled === true)
     await click('原图与视觉')
@@ -349,14 +377,14 @@ async function main() {
     assert.deepEqual(patch, {
       chat: '甲群',
       expected: {},
-      settings: { image_capture: true, recall_limit: 7, async_queue_limit: 9 },
+      settings: { image_capture: true, recall_limit: 7, async_queue_limit: 9, recovery_lookback_hours: 25 },
     })
     await page.getByLabel('诊断群组').selectOption('乙群')
     await page.waitForFunction(() => document.querySelector('.dx footer')?.innerText.includes('乙群'))
     assert.ok(!(await capture.isChecked()))
     for (const width of [360, 1440]) {
       await page.setViewportSize({ width, height: 800 })
-      for (const name of ['原图与视觉', '长期记忆', '多群调度', '诊断总览']) {
+      for (const name of ['原图与视觉', '长期记忆', '多群调度', '在线与补收', '诊断总览']) {
         await click(name)
         const sw = await page.evaluate(() => document.documentElement.scrollWidth)
         assert.ok(sw <= width + 1, name + ' overflows ' + width + ' => ' + sw)

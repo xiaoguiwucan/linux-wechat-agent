@@ -1,6 +1,8 @@
 mod capture;
+mod history;
 mod local;
 pub(crate) use capture::{confirm_selection, diagnostics, observe};
+pub(crate) use history::{backfill, history_stored};
 pub(crate) use local::{gallery_path, ocr, recent_image, stored_image, use_local_ocr};
 use rusqlite::types::{Value as Sv, ValueRef};
 use rusqlite::{params, Connection, OpenFlags, Row};
@@ -81,7 +83,7 @@ struct MediaRow {
 }
 
 pub async fn dispatch(
-    s: &crate::App,
+    s: &std::sync::Arc<crate::App>,
     method: &str,
     path: &str,
     query: &serde_json::Value,
@@ -90,6 +92,8 @@ pub async fn dispatch(
     let m = method.to_ascii_uppercase();
     let r = match (m.as_str(), path.trim_end_matches('/')) {
         ("GET", "/api/photos") => gallery(s, query).await,
+        ("GET", "/api/photos/history") => history::candidates(s, query).await,
+        ("POST", "/api/photos/history/confirm") => history::confirm(s, payload).await,
         ("POST", "/api/photos/upload") => {
             let p = payload.clone();
             tokio::task::spawn_blocking(move || local::upload(&p))
@@ -726,7 +730,11 @@ fn build_item(
                 .strip_suffix(":\n[图片]")
                 .unwrap_or_default()
                 .to_string(),
-            "微信另存为".into(),
+            if m.uid.starts_with("wechat_history_") {
+                "微信历史图片".into()
+            } else {
+                "微信另存为".into()
+            },
         )
     } else {
         split_sender(&m.content)

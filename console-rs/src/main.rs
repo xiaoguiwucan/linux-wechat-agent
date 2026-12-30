@@ -22,6 +22,7 @@ mod packages;
 mod personas;
 mod photos;
 mod policy;
+mod recovery;
 mod report;
 mod scope;
 mod skills;
@@ -83,6 +84,8 @@ async fn view(
             }
             Err(e) => Err(e),
         },
+        "recovery" => recovery::status(&s, text(&params, "chat")).await,
+        "recovery-history" => recovery::history(&s, &params).await,
         "diagnostics" => vision::diagnostics(&s, text(&params, "chat")).await,
         "policy" => policy::settings(&s, text(&params, "chat")).await,
         "overview" => {
@@ -146,6 +149,7 @@ async fn update(
         }
         "models" => s.models.save(v).await,
         "capture" => workspace::capture(&s, &v).await,
+        "recovery" => recovery::scan(&s, text(&v, "chat")).await,
         "group-runtime" => vision::save(&s, &v).await,
         "diagnostics" => vision::test(&s, text(&v, "chat")).await,
         "rule" => workspace::configure(&s, v).await,

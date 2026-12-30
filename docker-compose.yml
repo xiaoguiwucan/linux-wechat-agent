@@ -1,9 +1,9 @@
 x-agent-image: &agent-image
-  image: ${WECHAT_AGENT_IMAGE:-linux-wechat-agent:0.15.0}
+  image: ${WECHAT_AGENT_IMAGE:-linux-wechat-agent:0.16.0}
   pull_policy: never
 
 x-workspace-image: &workspace-image
-  image: ${WECHAT_WORKSPACE_IMAGE:-linux-wechat-workspace:0.15.0}
+  image: ${WECHAT_WORKSPACE_IMAGE:-linux-wechat-workspace:0.16.0}
   pull_policy: ${WECHAT_WORKSPACE_PULL_POLICY:-build}
   build:
     context: .
@@ -67,7 +67,7 @@ services:
       - PASSWORD=${PASSWORD:?Set a nonempty web password in .env}
       - SELKIES_PELORUS=${SELKIES_PELORUS:-true}
       - SELKIES_ALLOWED_ORIGINS
-      - ENABLE_WECHAT_AUTO_LOGIN=${ENABLE_WECHAT_AUTO_LOGIN:-false}
+      - ENABLE_WECHAT_AUTO_LOGIN=${ENABLE_WECHAT_AUTO_LOGIN:-true}
       - AUTO_LOGIN_DELAY=${AUTO_LOGIN_DELAY:-3}
       - ENABLE_WECHAT_NIGHTLY_RESTART=${ENABLE_WECHAT_NIGHTLY_RESTART:-false}
       - WECHAT_NIGHTLY_STOP_TIME=${WECHAT_NIGHTLY_STOP_TIME:-23:30}

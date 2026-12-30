@@ -35,6 +35,9 @@ CREATE INDEX IF NOT EXISTS media_chat_time ON message_media(chat_username,local_
 CREATE TABLE IF NOT EXISTS workspace_progress (
     chat TEXT PRIMARY KEY, seq INTEGER NOT NULL, roster TEXT NOT NULL, active INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS workspace_recovery_progress (
+    chat TEXT PRIMARY KEY, seq INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS workspace_retention (
     chat TEXT PRIMARY KEY, days INTEGER NOT NULL CHECK(days BETWEEN 31 AND 365)
 );

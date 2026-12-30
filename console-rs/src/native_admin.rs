@@ -99,9 +99,6 @@ async fn update_config(v: &Value) -> Output {
     if v["reply_sender"]["enabled"] == true {
         return Err("请在自动接话中按群开启发送".into());
     }
-    if v["login_guard"]["enabled"] == true {
-        services::guard_available().await?;
-    }
     let saved = patch(v)?;
     Ok(json!({"ok":true,"config":saved}))
 }

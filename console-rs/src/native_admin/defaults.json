@@ -76,6 +76,11 @@
   "login_guard": {
     "enabled": false,
     "check_interval_seconds": 60,
+    "offline_confirmations": 2,
+    "recovery_confirmations": 2,
+    "relogin_grace_seconds": 90,
+    "relogin_cooldown_seconds": 300,
+    "relogin_max_attempts": 2,
     "stale_sync_minutes": 5,
     "auto_click_relogin": true,
     "notify_enabled": true,
@@ -84,7 +89,7 @@
     "notify_webhook_url": "",
     "notify_token": "",
     "notify_target": "",
-    "notify_template": "微信 Agent 掉线，已自动点击登录，请在手机微信确认登录。",
+    "notify_template": "微信 Agent 已掉线。",
     "recovery_notify_enabled": true
   },
   "talk_modes": {

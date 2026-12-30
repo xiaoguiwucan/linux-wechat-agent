@@ -51,8 +51,14 @@ async function browserTest() {
       task_constraints: ['保留各表表头', '按日期排列', '只汇总本月数据'],
     }
     const source = {
-      enabled: true, connected: true, notifications: true, atspi: true, archive: false,
-      events: 24, matched: 19, last_at: Date.parse('2026-06-15T02:10:32Z') / 1000,
+      enabled: true,
+      connected: true,
+      notifications: true,
+      atspi: true,
+      archive: false,
+      events: 24,
+      matched: 19,
+      last_at: Date.parse('2026-06-15T02:10:32Z') / 1000,
     }
     const sends = [],
       generations = [],
@@ -305,9 +311,10 @@ async function browserTest() {
               group,
               {
                 ...(group === overview.rule.chat ? overview.monitor : { status: '等待新消息' }),
-                source: group === other
-                  ? { ...source, enabled: managed.get(group).policy?.independent_source !== false }
-                  : { ...source, connected: false },
+                source:
+                  group === other
+                    ? { ...source, enabled: managed.get(group).policy?.independent_source !== false }
+                    : { ...source, connected: false },
               },
             ]),
           ),
@@ -353,10 +360,15 @@ async function browserTest() {
               merge_target_ms: 1800,
               merge_reason: '普通消息，短暂等待',
               sender: '小夏',
-              parallel_count: 2, parallel_limit: 3, atmosphere: 'pair',
-              atmosphere_messages: 11, atmosphere_speakers: 2, participation_pct: 18,
+              parallel_count: 2,
+              parallel_limit: 3,
+              atmosphere: 'pair',
+              atmosphere_messages: 11,
+              atmosphere_speakers: 2,
+              participation_pct: 18,
               atmosphere_reason: '两位群友正在交流，继续回应原提问者。',
-              quote_target: '小夏', message_source: 'atspi',
+              quote_target: '小夏',
+              message_source: 'atspi',
               message: '还有第二张表',
               parts: ['那能用宏吗？', '还有第二张表'],
               merge_wait_ms: 1800,
@@ -373,7 +385,8 @@ async function browserTest() {
               // Two inbound messages can share a timestamp. Selecting one must not show the other's task.
               seq: 124,
               time: '2026-06-15T02:10:32Z',
-              message_source: 'notifications', atmosphere: 'busy',
+              message_source: 'notifications',
+              atmosphere: 'busy',
               decision: 'silent',
               lane: 'active',
               session_state: 'pending',
@@ -392,7 +405,9 @@ async function browserTest() {
             {
               chat: other,
               time: '2026-06-15T02:03:15Z',
-              sender: '小宁', quote_target: '小宁', message_source: 'desktop',
+              sender: '小宁',
+              quote_target: '小宁',
+              message_source: 'desktop',
               decision: 'reply',
               lane: 'direct',
               session_state: 'started',
@@ -447,8 +462,14 @@ async function browserTest() {
             : {}),
           ...(input.recent?.length > 2
             ? {
-                sender: input.sender, require_quote: true, parallel_count: 2, parallel_limit: input.policy.parallel_limit,
-                atmosphere: 'normal', atmosphere_messages: 5, atmosphere_speakers: 2, participation_pct: 40,
+                sender: input.sender,
+                require_quote: true,
+                parallel_count: 2,
+                parallel_limit: input.policy.parallel_limit,
+                atmosphere: 'normal',
+                atmosphere_messages: 5,
+                atmosphere_speakers: 2,
+                participation_pct: 40,
               }
             : {}),
           ...(input.parts
@@ -670,7 +691,10 @@ async function browserTest() {
     const nativeReply = button('微信引用回复')
     assert.equal(await nativeReply.count(), 1)
     await nativeReply.click()
-    await page.locator('.quoted').getByText(/微信引用 · 小禾/).waitFor()
+    await page
+      .locator('.quoted')
+      .getByText(/微信引用 · 小禾/)
+      .waitFor()
     await send.click()
     await modal.locator('.confirm-quote').getByText(question).waitFor()
     // The body and revision can remain equal after a sender correction.
@@ -688,7 +712,10 @@ async function browserTest() {
     assert.ok(await send.isDisabled())
     await nativeReply.click()
     await send.click()
-    await modal.locator('.confirm-quote').getByText(/微信引用 · 小宁/).waitFor()
+    await modal
+      .locator('.confirm-quote')
+      .getByText(/微信引用 · 小宁/)
+      .waitFor()
     chat = other
     await refresh()
     await waitChat(other)
@@ -811,12 +838,12 @@ async function browserTest() {
     async function showSettings() {
       await button('群设置').click()
       const active = page.locator('#au-view-settings .ad-details')
-      if (!(await active.evaluate(el => el.open))) await active.locator('summary').first().click()
+      if (!(await active.evaluate((el) => el.open))) await active.locator('summary').first().click()
     }
     async function intent(name) {
       await button('群设置').click()
-      const summary = page.locator('.au-custom summary').filter({hasText:name})
-      if (!(await summary.evaluate(el=>el.parentElement.open))) await summary.click()
+      const summary = page.locator('.au-custom summary').filter({ hasText: name })
+      if (!(await summary.evaluate((el) => el.parentElement.open))) await summary.click()
     }
     const pace = () => intent('会话、合并与语气')
     const criteria = () => intent('评分与语义判断')
@@ -1287,7 +1314,7 @@ async function browserTest() {
     ]) {
       await page.setViewportSize({ width, height: 1980 })
       await capture(name, panel)
-      await capture(name+'-desk', page.locator('.au-root'))
+      await capture(name + '-desk', page.locator('.au-root'))
     }
     await page.clock.setFixedTime(new Date('2026-06-15T02:21:00Z'))
     await pathView.getByText('任务已过期').waitFor()
@@ -1356,9 +1383,12 @@ async function browserTest() {
     await field('我的发言占比上限（%）').fill('4')
     assert.ok(await save.isDisabled())
     await field('我的发言占比上限（%）').fill('20')
-    for (const width of [320,390,768,1024,1456]) {
+    for (const width of [320, 390, 768, 1024, 1456]) {
       await page.setViewportSize({ width, height: 1640 })
-      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'group controls overflow at ' + width)
+      assert.ok(
+        await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+        'group controls overflow at ' + width,
+      )
       if (width === 390 || width === 1456) await capture('people-' + width, people)
     }
     await field('判断群聊氛围和参与度').uncheck()
@@ -1369,7 +1399,7 @@ async function browserTest() {
     await overviewPage()
     console.log('PASS  同秒多人判定互不串话、区分待引用与已引用、氛围和消息来源。')
     await button('调整节奏').click()
-    await page.waitForFunction(()=>document.activeElement.id==='au-rhythm')
+    await page.waitForFunction(() => document.activeElement.id === 'au-rhythm')
     assert.equal(await page.evaluate(() => document.activeElement.id), 'au-rhythm')
     await capture('session-settings', page.locator('.as-editor'))
     await field('任务跟进时长（秒）').fill('29')
@@ -1480,7 +1510,7 @@ async function browserTest() {
     const beforeSamples = [sends.length, rules.length, simulations.length]
     await overviewPage()
     await button('模拟场景').click()
-    await page.waitForFunction(()=>document.activeElement.id==='au-scenarios')
+    await page.waitForFunction(() => document.activeElement.id === 'au-scenarios')
     assert.equal(await page.evaluate(() => document.activeElement.id), 'au-scenarios')
     await field('模拟消息').fill('保留我的输入')
     await button('群聊繁忙').click()
@@ -1508,7 +1538,10 @@ async function browserTest() {
     await sampleResult.getByText('需引用原消息').waitFor()
     const peopleExample = simulations.at(-1)
     assert.equal(peopleExample.sender, '小夏')
-    assert.deepEqual(peopleExample.recent.map(m => m.sender), ['小夏', '', '小宁', ''])
+    assert.deepEqual(
+      peopleExample.recent.map((m) => m.sender),
+      ['小夏', '', '小宁', ''],
+    )
     assert.equal(peopleExample.use_recent, undefined)
     assert.equal(peopleExample.semantic, false)
     assert.equal(peopleExample.preview, undefined)
@@ -1585,46 +1618,50 @@ async function browserTest() {
     assert.equal(await field('会话保留时长（秒）').inputValue(), '240')
     assert.ok(!(await field('记住同一人的对话').isChecked()))
     console.log('PASS  本群会话路径、投递核对、分条合并、动态冷却、自然语气、场景模拟和群配置持久化。')
-    const readLink = (name,view='overview')=>page.goto(origin+'/#automation?'+new URLSearchParams({chat:name,view}))
-    const countBeforeLinks = [rules.length,sends.length,simulations.length]
-    await readLink(primary,'records')
+    const readLink = (name, view = 'overview') =>
+      page.goto(origin + '/#automation?' + new URLSearchParams({ chat: name, view }))
+    const countBeforeLinks = [rules.length, sends.length, simulations.length]
+    await readLink(primary, 'records')
     await state.getByText(new RegExp(primary)).waitFor()
     await page.locator('.au-drafts').waitFor()
-    await page.goto(origin+'/#automation?view=simulate')
+    await page.goto(origin + '/#automation?view=simulate')
     await field('模拟消息').waitFor()
-    assert.equal(await field('选择受管群').inputValue(),primary)
-    await readLink(other,'simulate')
+    assert.equal(await field('选择受管群').inputValue(), primary)
+    await readLink(other, 'simulate')
     await state.getByText(new RegExp(other)).waitFor()
     await field('模拟消息').fill('切换分区后保留')
-    await readLink(other,'settings')
+    await readLink(other, 'settings')
     await criteria()
     await field('评分门槛').fill('29')
-    page.once('dialog',d=>d.dismiss())
+    page.once('dialog', (d) => d.dismiss())
     await readLink(primary)
-    await page.waitForFunction(()=>location.hash.includes('view=settings'))
-    assert.equal(await field('选择受管群').inputValue(),other)
-    assert.equal(await field('评分门槛').inputValue(),'29')
+    await page.waitForFunction(() => location.hash.includes('view=settings'))
+    assert.equal(await field('选择受管群').inputValue(), other)
+    assert.equal(await field('评分门槛').inputValue(), '29')
     await simulate()
-    assert.equal(await field('模拟消息').inputValue(),'切换分区后保留')
+    assert.equal(await field('模拟消息').inputValue(), '切换分区后保留')
     await button('取消编辑').click()
     await readLink('未保存的群')
     await page.getByText(/没有找到这个群的已保存规则/).waitFor()
-    assert.equal(await field('选择受管群').inputValue(),other)
-    await readLink(primary,'settings')
+    assert.equal(await field('选择受管群').inputValue(), other)
+    await readLink(primary, 'settings')
     await page.reload()
     await state.getByText(new RegExp(primary)).waitFor()
     await criteria()
     await field('评分门槛').waitFor()
     await field('选择受管群').selectOption(other)
     await state.getByText(new RegExp(other)).waitFor()
-    assert.deepEqual([rules.length,sends.length,simulations.length],countBeforeLinks)
+    assert.deepEqual([rules.length, sends.length, simulations.length], countBeforeLinks)
     await page.setViewportSize({ width: 1456, height: 1680 })
-    await capture('settings-desk',page.locator('.au-root'))
-    for(const width of [320,390,768,1024,1456]){
-      await page.setViewportSize({width,height:860})
-      for(const show of [overviewPage,simulate,historyPage,()=>button('群设置').click()]){
+    await capture('settings-desk', page.locator('.au-root'))
+    for (const width of [320, 390, 768, 1024, 1456]) {
+      await page.setViewportSize({ width, height: 860 })
+      for (const show of [overviewPage, simulate, historyPage, () => button('群设置').click()]) {
         await show()
-        assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'automation section overflow at '+width)
+        assert.ok(
+          await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+          'automation section overflow at ' + width,
+        )
       }
     }
     await page.setViewportSize(viewportBeforeRhythm)
@@ -1633,7 +1670,7 @@ async function browserTest() {
     await field('每小时回复上限').waitFor()
     await page.getByLabel('查看全部群状态').click()
     await page.keyboard.press('Escape')
-    assert.equal(await page.locator('.ad-list').evaluate(el=>el.open),false)
+    assert.equal(await page.locator('.ad-list').evaluate((el) => el.open), false)
     await page.getByLabel('查看全部群状态').click()
     await button('管理 ' + primary).click()
     await state.getByText(new RegExp(primary)).waitFor()
@@ -1777,12 +1814,12 @@ async function browserTest() {
     assert.equal(probes, 0)
     const checkOnce = button('检查一次')
     const desktopSection = page.getByRole('button', { name: /^登录与重启/ })
-    const guardSection = page.getByRole('button', { name: /^旧版登录守护/ })
+    const guardSection = page.getByRole('button', { name: /^掉线守护/ })
     assert.ok((await startup.isChecked()) && (await nightly.isChecked()))
     assert.ok(await checkOnce.isHidden())
     await guardSection.click()
     assert.ok(await checkOnce.isDisabled())
-    assert.ok(await watch.isDisabled())
+    assert.ok(await watch.isEnabled())
     await desktopSection.click()
     await field('启动时间').fill('23:59')
     assert.ok(await button('保存桌面设置').isDisabled())
@@ -1790,7 +1827,7 @@ async function browserTest() {
     await startup.uncheck()
     await nightly.uncheck()
     await guardSection.click()
-    assert.ok(await watch.isDisabled())
+    assert.ok(await watch.isEnabled())
     assert.match(await desktopSection.innerText(), /未保存/)
     await desktopSection.click()
     assert.ok(!(await nightly.isChecked()) && !(await startup.isChecked()))
@@ -1798,15 +1835,23 @@ async function browserTest() {
     await page.getByText('夜间计划已关闭').waitFor()
     await guardSection.click()
     await watch.check()
+    await field('掉线确认').fill('1')
+    assert.ok(await button('保存守护设置').isDisabled())
+    await field('掉线确认').fill('3')
+    await field('桌面登录宽限期').fill('150')
+    await field('重试间隔').fill('600')
     await button('保存守护设置').click()
     await page.locator('.ws-badge').filter({ hasText: '已启用' }).first().waitFor()
     await desktopSection.click()
-    assert.ok((await startup.isDisabled()) && (await nightly.isDisabled()))
+    assert.ok((await startup.isEnabled()) && (await nightly.isEnabled()))
     await guardSection.click()
     assert.equal(settingsUpdates.length, 2)
     assert.equal(settingsUpdates[0].auto_login, false)
     assert.equal(settingsUpdates[0].nightly_restart, false)
     assert.equal(settingsUpdates[1].login_guard.enabled, true)
+    assert.equal(settingsUpdates[1].login_guard.offline_confirmations, 3)
+    assert.equal(settingsUpdates[1].login_guard.relogin_grace_seconds, 150)
+    assert.equal(settingsUpdates[1].login_guard.relogin_cooldown_seconds, 600)
     assert.ok(!JSON.stringify(settingsUpdates).includes('fixture-only'))
     const previousViewport = page.viewportSize()
     await page.setViewportSize({ width: 360, height: 830 })
@@ -1871,7 +1916,7 @@ async function browserTest() {
     console.log('PASS  守护检查禁用、取消、配置变化拦截与执行，清理确认、保留数量和 360px 布局。')
     assert.equal(settingsUpdates.length, 2)
     assert.deepEqual(errors, [])
-    console.log('PASS  跨午夜计划、守护互斥、凭据隔离和只读服务探测。')
+    console.log('PASS  跨午夜计划、守护与自动登录协同、凭据隔离和只读服务探测。')
 
     await page.goto(origin + '/#persona')
     const character = page.getByRole('textbox', { name: '性格设定' })
@@ -1914,7 +1959,10 @@ async function browserTest() {
     await field('轮询间隔（秒）').fill('1.75')
     await button('群与成员').click()
     await page.locator('.talk-allowed summary').click()
-    assert.equal(await page.getByRole('textbox', { name: '每行一个完整群名或群 ID' }).inputValue(), '含，逗号的群')
+    assert.equal(
+      await page.getByRole('textbox', { name: '每行一个完整群名或群 ID' }).inputValue(),
+      '含，逗号的群',
+    )
     await page.locator('.talk-allowed summary').click()
     await field('继承默认评分').uncheck()
     await field('分群门槛').fill('55')

@@ -19,6 +19,7 @@ import { api, type Notify } from './api'
 import { BUILTIN_LABELS } from './SkillStudio'
 import { healthLabel, type Readiness } from './SkillHealth'
 import './diagnostics.css'
+import { Recovery, useRecovery, phaseName } from './Recovery'
 
 type Field = boolean | string | number
 type Options = Record<string, Field>
@@ -83,6 +84,7 @@ const tabs = [
   ['vision', '原图与视觉', ScanEye],
   ['recall', '长期记忆', BrainCircuit],
   ['queue', '多群调度', Workflow],
+  ['recovery', '在线与补收', Activity],
 ] as const
 const phase: Record<string, string> = {
   idle: '空闲',
@@ -199,6 +201,38 @@ export function Diagnostics({ notify }: { notify: Notify }) {
   }, [chat, tick])
   const diff = Object.fromEntries(Object.entries(draft).filter(([k, v]) => data?.settings[k] !== v))
   const dirty = Object.keys(diff).length > 0
+  const recovery = useRecovery(chat, tab === 'overview' || tab === 'recovery')
+  const updated = useRef(false)
+  updated.current = dirty || !!busy
+  const [stale, mark] = useState(false)
+  useEffect(() => {
+    mark(false)
+    if (!chat) return
+    let valid = true,
+      running = false
+    const timer = window.setInterval(async () => {
+      if (document.hidden || running || updated.current) return
+      running = true
+      try {
+        const current = await api<State>('/v1/diagnostics?chat=' + encodeURIComponent(chat))
+        if (valid && current.chat === chat && !updated.current) {
+          setData(current)
+          setDraft(current.settings)
+          setStamp(new Date().toLocaleTimeString('zh-CN', { hour12: false }))
+          setErr('')
+          mark(false)
+        }
+      } catch {
+        if (valid) mark(true)
+      } finally {
+        running = false
+      }
+    }, 10000)
+    return () => {
+      valid = false
+      window.clearInterval(timer)
+    }
+  }, [chat, tick])
   const leave = () => !dirty || window.confirm('离开将丢弃「' + chat + '」未保存的设置，继续吗？')
   const go = (hash: string) => {
     if (leave()) location.hash = hash
@@ -273,7 +307,7 @@ export function Diagnostics({ notify }: { notify: Notify }) {
   const m = data?.recall?.evidence
   const ph = data?.photos
   const p = data?.reply
-  const blocked = p && (!p.agent || !p.allowed || p.sender || p.paused)
+  const blocked = recovery.alert || (p && (!p.agent || !p.allowed || p.sender || p.paused))
   const link = 'automation?view=settings&chat=' + encodeURIComponent(chat)
   const visionTest = (
     <div className="dx-test">
@@ -336,7 +370,15 @@ export function Diagnostics({ notify }: { notify: Notify }) {
             ))}
           </select>
         </label>
-        <small>{data ? 'v' + data.version + ' · ' + stamp + ' 检查' : ''}</small>
+        <small>
+          {data
+            ? 'v' +
+              data.version +
+              ' · ' +
+              stamp +
+              (stale ? ' · 刷新失败，数据可能过期' : dirty ? ' · 编辑中' : ' · 每 10 秒更新')
+            : ''}
+        </small>
         <button
           className="btn"
           disabled={!!busy}
@@ -389,6 +431,38 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                       <ListChecks size={18} />
                       接话链路
                     </h3>
+                    <Indicator
+                      title="在线与补收"
+                      icon={Activity}
+                      state={
+                        recovery.err
+                          ? '需检查'
+                          : recovery.late
+                            ? '检查超时'
+                            : phaseName[recovery.g?.phase || ''] || '核实中'
+                      }
+                      desc={
+                        recovery.err ||
+                        recovery.r?.last_error ||
+                        (recovery.alert ? recovery.g?.reason : '') ||
+                        (recovery.r
+                          ? (phaseName[recovery.r.phase] || '本群') +
+                            ' · 已补收 ' +
+                            recovery.r.recovered +
+                            ' 条 · 待核对 ' +
+                            recovery.r.pending +
+                            ' 条'
+                          : '查看连接状态、重登进度与历史记录')
+                      }
+                      tone={
+                        recovery.alert || recovery.err || recovery.r?.last_error
+                          ? 'warn'
+                          : recovery.g?.phase === 'online'
+                            ? 'good'
+                            : ''
+                      }
+                      onClick={() => move('recovery')}
+                    />
                     <Indicator
                       title="群监听与投递"
                       icon={Bot}
@@ -521,6 +595,28 @@ export function Diagnostics({ notify }: { notify: Notify }) {
               </div>
             ) : (
               <fieldset className="dx-content" disabled={!!busy}>
+                {tab === 'recovery' && (
+                  <Recovery
+                    key={chat}
+                    chat={chat}
+                    notify={notify}
+                    locked={dirty || !!busy}
+                    photos={!!draft.image_capture}
+                    state={recovery}
+                  >
+                    {toggle(
+                      'recovery_enabled',
+                      '断线后自动补收',
+                      '工作台启动或微信恢复时按群检查，先处理实时消息',
+                    )}
+                    {!!draft.recovery_enabled && (
+                      <div className="dx-fields">
+                        {number('recovery_lookback_hours', '最多回看', 1, 168, '小时')}
+                        {number('recovery_limit', '单次上限', 10, 500, '条')}
+                      </div>
+                    )}
+                  </Recovery>
+                )}
                 {tab === 'vision' && (
                   <>
                     <div className="dx-columns">

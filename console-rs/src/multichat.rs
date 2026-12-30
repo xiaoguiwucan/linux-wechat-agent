@@ -292,7 +292,7 @@ impl Scheduler {
         desktop: &Desktop,
         rules: &[Rule],
         full: &BTreeMap<String, bool>,
-        observe: impl Fn(&Value),
+        mut observe: impl FnMut(&Value),
     ) -> Result<Option<(Rule, Value, Vec<Turn>)>, String> {
         if rules.is_empty() {
             *self = Self::default();
@@ -301,6 +301,9 @@ impl Scheduler {
         let frame = match desktop.poll_snapshot().await {
             Ok(frame) => frame,
             Err(error) => {
+                // Never convert pre-existing unread badges into fresh input
+                // after a transport outage. Recovery can inspect them offline.
+                self.window = None;
                 self.pause(rules, "微信暂不可用，等待重新核对");
                 return Err(error);
             }

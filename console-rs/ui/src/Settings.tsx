@@ -31,6 +31,11 @@ type Guard = {
   enabled: boolean
   auto_click_relogin: boolean
   check_interval_seconds: number
+  offline_confirmations: number
+  recovery_confirmations: number
+  relogin_grace_seconds: number
+  relogin_cooldown_seconds: number
+  relogin_max_attempts: number
   stale_sync_minutes: number
   notify_enabled: boolean
   recovery_notify_enabled: boolean
@@ -41,6 +46,9 @@ type Config = { config: { login_guard: Guard }; login_guard?: GuardStatus }
 const phases: Record<string, string> = {
   disabled: '守护已关闭',
   online: '微信在线',
+  offline: '已确认掉线',
+  qr_required: '需要扫码登录',
+  recovering: '正在确认恢复',
   suspected_logout: '疑似掉线，请核对微信窗口',
   clicked_login: '已点击登录',
   waiting_mobile_confirm: '已点击登录，等待手机确认',
@@ -96,6 +104,11 @@ function guardFields({ config }: Config): Guard {
     enabled: g.enabled,
     auto_click_relogin: g.auto_click_relogin,
     check_interval_seconds: g.check_interval_seconds,
+    offline_confirmations: g.offline_confirmations ?? 2,
+    recovery_confirmations: g.recovery_confirmations ?? 2,
+    relogin_grace_seconds: g.relogin_grace_seconds ?? 90,
+    relogin_cooldown_seconds: g.relogin_cooldown_seconds ?? 300,
+    relogin_max_attempts: g.relogin_max_attempts ?? 2,
     stale_sync_minutes: g.stale_sync_minutes,
     notify_enabled: g.notify_enabled,
     notify_repeat_minutes: g.notify_repeat_minutes,
@@ -248,7 +261,9 @@ function Footer({
 }
 
 function Preferences() {
-  const [choice, setPanel] = useState<'desktop' | 'guard'>()
+  const [choice, setPanel] = useState<'desktop' | 'guard' | undefined>(
+    new URLSearchParams(location.hash.split('?')[1]).get('section') === 'guard' ? 'guard' : undefined,
+  )
   const [stored, setStored] = useState<DesktopState>()
   const [draft, setDraft] = useState<Policy>()
   const [savedGuard, setSavedGuard] = useState<Guard>()
@@ -294,8 +309,6 @@ function Preferences() {
         setGuard(undefined)
         setGuardError(errorText(e))
       })
-    // Render each result immediately. Mutations still require the mutual
-    // exclusion check between the two login mechanisms to finish.
     void Promise.all([desktop, config]).then(() => {
       if (active) setBusy('')
     })
@@ -306,8 +319,7 @@ function Preferences() {
 
   const desktopDirty = JSON.stringify(draft) !== JSON.stringify(stored?.settings)
   const guardDirty = JSON.stringify(guard) !== JSON.stringify(savedGuard)
-  const guardBlocked = !stored || isOn(stored.settings) || stored.running || isOn(draft)
-  const desktopBlocked = savedGuard?.enabled !== false || !!guard?.enabled
+  const guardBlocked = !stored
   const from = minutes(draft?.stop_time ?? '')
   const to = minutes(draft?.start_time ?? '')
   const gap = (to - from + 1440) % 1440
@@ -317,18 +329,20 @@ function Preferences() {
       ? '启动后等待时间应为 1 到 60 秒'
       : !int(gap, 2, 720)
         ? '请选择有效时间，停止与启动需间隔 2 分钟至 12 小时'
-        : desktopBlocked && isOn(draft)
-          ? '请先关闭并保存旧版守护'
-          : ''
+        : ''
   const guardHint = !guard
     ? ''
-    : guardBlocked && guard.enabled
-      ? '请先关闭并保存两项桌面功能'
-      : !int(guard.check_interval_seconds, 15, 3600)
-        ? '检查间隔应为 15 到 3600 秒'
-        : !int(guard.stale_sync_minutes, 1, 1440) || !int(guard.notify_repeat_minutes, 1, 1440)
-          ? '分钟数应在 1 到 1440 之间'
-          : ''
+    : !int(guard.check_interval_seconds, 15, 3600)
+      ? '检查间隔应为 15 到 3600 秒'
+      : !int(guard.stale_sync_minutes, 1, 1440) || !int(guard.notify_repeat_minutes, 1, 1440)
+        ? '分钟数应在 1 到 1440 之间'
+        : !int(guard.offline_confirmations, 2, 6) || !int(guard.recovery_confirmations, 1, 6)
+          ? '掉线需 2 到 6 次，恢复需 1 到 6 次'
+          : !int(guard.relogin_grace_seconds, 75, 900)
+            ? '桌面登录宽限期应在 75 至 900 秒之间'
+            : !int(guard.relogin_cooldown_seconds, 60, 86400) || !int(guard.relogin_max_attempts, 1, 5)
+              ? '重试间隔应在 60 至 86400 秒，每次掉线最多尝试 1 到 5 次'
+              : ''
 
   function changeDesktop(p: Partial<Policy>) {
     if (!draft || !stored) return
@@ -347,6 +361,16 @@ function Preferences() {
     if (!guard || !savedGuard) return
     const next = { ...guard, ...p }
     if (!next.enabled) {
+      if (!int(next.offline_confirmations, 2, 6))
+        next.offline_confirmations = savedGuard.offline_confirmations
+      if (!int(next.recovery_confirmations, 1, 6))
+        next.recovery_confirmations = savedGuard.recovery_confirmations
+      if (!int(next.relogin_grace_seconds, 75, 900))
+        next.relogin_grace_seconds = savedGuard.relogin_grace_seconds
+      if (!int(next.relogin_cooldown_seconds, 60, 86400))
+        next.relogin_cooldown_seconds = savedGuard.relogin_cooldown_seconds
+      if (!int(next.relogin_max_attempts, 1, 5)) next.relogin_max_attempts = savedGuard.relogin_max_attempts
+
       if (!int(next.check_interval_seconds, 15, 3600))
         next.check_interval_seconds = savedGuard.check_interval_seconds
       if (!int(next.stale_sync_minutes, 1, 1440)) next.stale_sync_minutes = savedGuard.stale_sync_minutes
@@ -416,7 +440,11 @@ function Preferences() {
         api<DesktopState>('/api/desktop-settings').then(verifiedPolicy),
         api<Config>('/api/status-lite').then(guardFields),
       ])
-      if (desktop.running || isOn(desktop.settings) || JSON.stringify(current) !== JSON.stringify(savedGuard))
+      if (
+        desktop.running !== stored?.running ||
+        JSON.stringify(desktop.settings) !== JSON.stringify(stored?.settings) ||
+        JSON.stringify(current) !== JSON.stringify(savedGuard)
+      )
         throw new Error('桌面计划或守护设置已改变，已取消检查。请刷新页面后核对。')
       const result = await api<{ state?: GuardStatus; skipped?: boolean; reason?: string }>(
         '/api/login-guard/run-once',
@@ -426,7 +454,7 @@ function Preferences() {
         result.skipped
           ? result.reason === 'disabled'
             ? '守护已关闭，本次未执行'
-            : '等待聊天同步信号，本次已跳过'
+            : '距上次检查过近或计划暂停，已跳过'
           : lastCheck(result.state),
       )
     } catch (e) {
@@ -472,7 +500,7 @@ function Preferences() {
           </small>
         </button>
         <button type="button" aria-pressed={panel === 'guard'} onClick={() => setPanel('guard')}>
-          <span>旧版登录守护</span>
+          <span>掉线守护</span>
           <small>
             {!guard
               ? busy === 'load'
@@ -490,7 +518,7 @@ function Preferences() {
         <section className="panel ws-panel" aria-busy="true">
           <div className="ws-title">
             <LoaderCircle size={18} className="ws-spin" />
-            <h3>{panel === 'desktop' ? '微信桌面' : '旧版登录守护'}</h3>
+            <h3>{panel === 'desktop' ? '微信桌面' : '掉线守护'}</h3>
           </div>
           <p>
             {panel === 'desktop'
@@ -522,7 +550,6 @@ function Preferences() {
               <Toggle
                 label="启动时自动登录"
                 on={draft.auto_login}
-                disabled={desktopBlocked && !draft.auto_login}
                 detail="下次定时启动微信或容器启动时尝试登录。若微信要求扫码或手机确认，仍需手动完成。"
                 change={(auto_login) => changeDesktop({ auto_login })}
               />
@@ -540,7 +567,6 @@ function Preferences() {
               <Toggle
                 label="夜间自动重启微信"
                 on={draft.nightly_restart}
-                disabled={desktopBlocked && !draft.nightly_restart}
                 detail="按桌面时区每天停止并重新启动微信。期间微信离线，飞牛和容器保持运行。"
                 change={(nightly_restart) => changeDesktop({ nightly_restart })}
               />
@@ -578,7 +604,6 @@ function Preferences() {
                   </span>
                 </div>
               )}
-              {desktopBlocked && <small>开启桌面功能前，请先在「旧版登录守护」中关闭守护并保存。</small>}
             </div>
           </fieldset>
           <Footer
@@ -603,7 +628,7 @@ function Preferences() {
             </span>
             <div>
               <h3>Agent 登录守护</h3>
-              <small>旧版 · 依赖消息同步状态</small>
+              <small>持续检查微信窗口 · 与启动自动登录协同运行</small>
             </div>
             <Badge tone={savedGuard.enabled ? 'good' : 'quiet'}>
               {savedGuard.enabled ? '已启用' : '已关闭'}
@@ -615,15 +640,13 @@ function Preferences() {
                 label="持续检查登录状态"
                 on={guard.enabled}
                 disabled={guardBlocked && !guard.enabled}
-                detail="消息同步长时间停滞时检查微信窗口，可尝试重新登录并发送手机确认提醒。"
+                detail="连续检测到登录页才判定掉线。同步停滞仅作诊断，群里安静不会触发重登。"
                 change={(enabled) => changeGuard({ enabled })}
               />
-              {guardBlocked && (
-                <div className="ws-note">
-                  <Info size={16} />
-                  启用守护前，请先在「登录与重启」中关闭自动登录和夜间重启并保存，避免重复点击。
-                </div>
-              )}
+              <div className="ws-note">
+                <Info size={16} />
+                桌面启动时先由自动登录处理。守护等待启动宽限期结束，只在明确出现登录按钮时尝试重登。扫码和手机确认仍需你操作，计划停机期间暂停尝试。
+              </div>
             </div>
             {guard.enabled && (
               <div className="ws-option">
@@ -645,11 +668,57 @@ function Preferences() {
                     change={(stale_sync_minutes) => changeGuard({ stale_sync_minutes })}
                   />
                 </div>
+                <div className="ws-numbers">
+                  <Amount
+                    label="掉线确认"
+                    unit="次"
+                    min={2}
+                    max={6}
+                    value={guard.offline_confirmations}
+                    change={(offline_confirmations) => changeGuard({ offline_confirmations })}
+                  />
+                  <Amount
+                    label="恢复确认"
+                    unit="次"
+                    min={1}
+                    max={6}
+                    value={guard.recovery_confirmations}
+                    change={(recovery_confirmations) => changeGuard({ recovery_confirmations })}
+                  />
+                </div>
                 <Toggle
                   label="掉线后尝试重新登录"
                   on={guard.auto_click_relogin}
                   change={(auto_click_relogin) => changeGuard({ auto_click_relogin })}
                 />
+                {guard.auto_click_relogin && (
+                  <div className="ws-numbers">
+                    <Amount
+                      label="桌面登录宽限期"
+                      unit="秒"
+                      min={75}
+                      max={900}
+                      value={guard.relogin_grace_seconds}
+                      change={(relogin_grace_seconds) => changeGuard({ relogin_grace_seconds })}
+                    />
+                    <Amount
+                      label="重试间隔"
+                      unit="秒"
+                      min={60}
+                      max={86400}
+                      value={guard.relogin_cooldown_seconds}
+                      change={(relogin_cooldown_seconds) => changeGuard({ relogin_cooldown_seconds })}
+                    />
+                    <Amount
+                      label="单次掉线上限"
+                      unit="次"
+                      min={1}
+                      max={5}
+                      value={guard.relogin_max_attempts}
+                      change={(relogin_max_attempts) => changeGuard({ relogin_max_attempts })}
+                    />
+                  </div>
+                )}
                 <Toggle
                   label="发送掉线通知"
                   on={guard.notify_enabled}
@@ -674,7 +743,7 @@ function Preferences() {
             )}
           </fieldset>
           <a className="ws-more" href="#notifications">
-            Clawbot 与 Webhook 通知设置 <ArrowUpRight size={14} />
+            站内记录与外部通知设置 <ArrowUpRight size={14} />
           </a>
           <div className="ws-maintenance">
             <div>

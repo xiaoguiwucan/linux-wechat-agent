@@ -297,6 +297,11 @@ fn range(key: &str) -> Option<(f64, f64, bool)> {
         "min_text_messages" => (20., 2000., true),
         "max_reply_chars" => (40., 1200., true),
         "check_interval_seconds" => (15., 3600., true),
+        "offline_confirmations" => (2., 6., true),
+        "recovery_confirmations" => (1., 6., true),
+        "relogin_grace_seconds" => (75., 900., true),
+        "relogin_cooldown_seconds" => (60., 86400., true),
+        "relogin_max_attempts" => (1., 5., true),
         "stale_sync_minutes" | "notify_repeat_minutes" => (1., 1440., true),
         "interval_seconds" => (5., 86400., true),
         "batch_size" => (1., 10., true),
@@ -325,7 +330,12 @@ fn sanitized(k: &str, v: &Value, base: &Value) -> R<Value> {
         "reply_mode" if !matches!(v.as_str(), Some("quiet" | "normal" | "active" | "wild")) => {
             return Err(err())
         }
-        "notify_channel" if !matches!(v.as_str(), Some("clawbot_http" | "generic_webhook")) => {
+        "notify_channel"
+            if !matches!(
+                v.as_str(),
+                Some("clawbot_http" | "generic_webhook" | "local")
+            ) =>
+        {
             return Err(err())
         }
         "notify_webhook_url" if !text_url(v) => return Err(err()),
@@ -447,7 +457,12 @@ fn merge(cfg: &mut Value, delta: &Value) -> R<()> {
         {
             guard["notify_token"] = json!("");
         }
-        if was != text(guard, "notify_channel") && patch.get("notify_webhook_url").is_none() {
+        if guard["notify_channel"] == "local" {
+            guard["notify_webhook_url"] = json!("");
+            guard["notify_token"] = json!("");
+            guard["notify_target"] = json!("");
+        } else if was != text(guard, "notify_channel") && patch.get("notify_webhook_url").is_none()
+        {
             return Err("切换通知渠道需要填写新地址".into());
         }
     }

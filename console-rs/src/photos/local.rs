@@ -181,6 +181,53 @@ pub(super) fn captured(
     persist(&root, &mut db, chat, bytes, Some(image))
 }
 
+// A real-time capture and an independently verified history row have
+// different identifiers. Retain the correspondence, not a second image.
+pub(super) fn verified_history(
+    root: &Path,
+    db: &Connection,
+    chat: &str,
+    uid: &str,
+) -> Result<Option<(String, String)>, String> {
+    let linked = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspace_photo_links')",[],|r| r.get::<_,bool>(0)).map_err(db_err)?;
+    let id = if linked {
+        db.query_row(
+            "SELECT message_uid FROM workspace_photo_links WHERE chat=?1 AND history_uid=?2",
+            params![chat, uid],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(db_err)?
+    } else {
+        None
+    };
+    let id = id.as_deref().unwrap_or(uid);
+    let row = db
+        .query_row(
+            "SELECT m.sender_display_name,m.content_sha256,mm.media_path FROM messages m
+        JOIN message_media mm ON mm.message_uid=m.message_uid AND mm.chat_username=m.chat_username
+        WHERE m.chat_username=?1 AND m.message_uid=?2 AND m.source_message_db='wechat_capture'
+        AND m.type_label='image' AND mm.media_type='image' AND mm.status='ready'",
+            params![chat, id],
+            |r| Ok((txt(r, 0), txt(r, 1), txt(r, 2))),
+        )
+        .optional()
+        .map_err(db_err)?;
+    let Some((sender, hash, file)) = row else {
+        return Ok(None);
+    };
+    Ok(valid_original(root, &file, &hash).then(|| (id.to_owned(), sender)))
+}
+
+fn valid_original(root: &Path, file: &str, hash: &str) -> bool {
+    gallery_path(root, file).is_some_and(|p| {
+        p.metadata()
+            .is_ok_and(|m| (1..=8_000_000).contains(&m.len()))
+            && fs::read(p).is_ok_and(|bytes| {
+                format!("{:x}", Sha256::digest(&bytes)) == hash && limits(&bytes).is_ok()
+            })
+    })
+}
 fn persist(
     root: &Path,
     db: &mut Connection,
@@ -207,7 +254,32 @@ fn persist(
     let t = now();
     let ts = image.map_or_else(|| chrono::Utc::now().timestamp(), |img| img.seen);
     let n = if let Some(img)=image {
-        tx.execute("INSERT OR IGNORE INTO messages (message_uid,chat_username,chat_display_name,message_table,source_message_db,local_id,base_type,local_type,type_label,create_time,message_content,content_sha256,ingested_at,sender_display_name) VALUES (?1,?2,?3,'gallery','wechat_capture',?4,3,3,'image',?7,?8,?5,?6,?9)",params![uid,chat,title,-ts,sha,t,ts,format!("{}:\n[图片]",img.sender),img.sender])
+        let history=img.fingerprint.starts_with("history_");
+        // Serialize both directions of the race. A live event can arrive
+        // while the historical worker is between export and persistence.
+        let prior=tx.query_row("SELECT m.message_uid, m.sender_display_name, m.content_sha256, mm.media_path
+            FROM messages m LEFT JOIN message_media mm ON m.message_uid=mm.message_uid AND m.chat_username=mm.chat_username AND mm.status='ready' AND mm.media_type='image'
+            WHERE m.chat_username=?1 AND m.source_message_db='wechat_capture' AND m.type_label='image' AND (m.message_uid=?2 OR
+            ((?6 OR m.message_table='gallery_history') AND m.content_sha256=?3 AND m.sender_display_name=?4 AND m.create_time BETWEEN ?5-120 AND ?5+120))
+            ORDER BY m.message_uid=?2 DESC, ABS(m.create_time-?5),m.message_uid LIMIT 1",params![chat,uid,sha,img.sender,ts,history],|r|Ok((txt(r,0),txt(r,1),txt(r,2),txt(r,3)))).optional().map_err(db_err)?;
+        if let Some((previous,author,hash,file))=prior{
+            if author!=img.sender || hash!=sha || !valid_original(root,&file,&hash){
+                return Err("已有照片的归属、文件或摘要不一致，未覆盖".into())
+            }
+            if history && previous!=uid {
+                tx.execute_batch("CREATE TABLE IF NOT EXISTS workspace_photo_links (
+                    chat TEXT NOT NULL,history_uid TEXT NOT NULL,message_uid TEXT NOT NULL REFERENCES messages(message_uid) ON DELETE CASCADE,
+                    PRIMARY KEY(chat,history_uid))").map_err(db_err)?;
+                let changed=tx.execute("INSERT INTO workspace_photo_links(chat,history_uid,message_uid) VALUES(?1,?2,?3)
+                    ON CONFLICT(chat,history_uid) DO UPDATE SET message_uid=excluded.message_uid
+                    WHERE message_uid=excluded.message_uid",params![chat,uid,previous]).map_err(db_err)?;
+                if changed!=1{return Err("已有图片映射冲突，未覆盖".into())}
+                tx.commit().map_err(db_err)?;
+            }
+            return Ok(json!({"ok":true,"chat_username":chat,"message_uid":previous,"duplicate":true}));
+        }
+        let table=if history{"gallery_history"}else{"gallery"};
+        tx.execute("INSERT OR IGNORE INTO messages (message_uid,chat_username,chat_display_name,message_table,source_message_db,local_id,base_type,local_type,type_label,create_time,message_content,content_sha256,ingested_at,sender_display_name) VALUES (?1,?2,?3,?10,'wechat_capture',?4,3,3,'image',?7,?8,?5,?6,?9)",params![uid,chat,title,-ts,sha,t,ts,format!("{}:\n[图片]",img.sender),img.sender,table])
     } else {
         tx.execute("INSERT OR IGNORE INTO messages (message_uid,chat_username,chat_display_name,message_table,source_message_db,local_id,base_type,local_type,type_label,create_time,message_content,content_sha256,ingested_at) VALUES (?1,?2,?3,'gallery','upload',?4,3,3,'image',?7,'手动导入的原图',?5,?6)",params![uid,chat,title,-ts,sha,t,ts])
     }.map_err(db_err)?;
@@ -302,7 +374,20 @@ pub(crate) async fn recent_image(
     }
     let db = mem_db(&chat)?.ok_or("群消息尚未就绪")?;
     let seconds = clamp(policy, "image_window_seconds", 120, 30, 300);
-    let rows = recent_within(&db, &chat, sender, chrono::Utc::now().timestamp(), seconds)?;
+    let now = chrono::Utc::now().timestamp();
+    let mut rows = recent_within(&db, &chat, sender, now, seconds)?;
+    // A verified live export can share an original saved moments earlier
+    // by recovery. Only an exact in-memory live claim admits that one UID.
+    if let Some(id) = expected
+        .as_ref()
+        .filter(|uid| uid.starts_with("wechat_history_"))
+    {
+        if db.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE chat_username=?1 AND sender_display_name=?2
+            AND message_uid=?3 AND message_table='gallery_history' AND source_message_db='wechat_capture'
+            AND create_time BETWEEN ?4-?5 AND ?4)",params![chat,sender,id,now,seconds],|r|r.get::<_,bool>(0)).map_err(db_err)?{
+            rows.push(id.clone());
+        }
+    }
     if rows.len() != 1 {
         return Err(format!("未找到同一发言者 {seconds} 秒内唯一的图片"));
     }
@@ -335,7 +420,7 @@ fn recent_within(
 ) -> Result<Vec<String>, String> {
     let sql = if crate::maintenance::is_workspace(chat) {
         "SELECT message_uid FROM messages WHERE chat_username=?1 AND sender_display_name=?2 AND source_message_db IN ('workspace','wechat_capture')
-        AND type_label='image' AND create_time BETWEEN ?3-?4 AND ?3 ORDER BY create_time DESC LIMIT 2"
+        AND message_table<>'gallery_history' AND type_label='image' AND create_time BETWEEN ?3-?4 AND ?3 ORDER BY create_time DESC LIMIT 2"
     } else {
         "SELECT message_uid FROM messages WHERE chat_username=?1 AND source_message_db<>'upload'
          AND type_label='image' AND instr(message_content,?2||':'||char(10))=1
@@ -447,6 +532,61 @@ mod tests {
         db.execute("UPDATE workspace_progress SET active=0", [])
             .unwrap();
         assert!(image.verify_member(&db, &a).is_err());
+    }
+    #[test]
+    fn historical_photo_does_not_overwrite_a_live_capture_or_enter_live_commands() {
+        let (root, mut db, a, _) = setup();
+        db.execute("INSERT INTO workspace_progress VALUES(?1,0,'',1)", [&a])
+            .unwrap();
+        db.execute(
+            "INSERT INTO chat_members VALUES(?1,'1','甲','甲'),(?1,'2','乙','乙')",
+            [&a],
+        )
+        .unwrap();
+        let png=STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap();
+        let mut img = super::super::capture::Photo {
+            title: "A".into(),
+            sender: "甲".into(),
+            time: "10:21".into(),
+            seen: 710,
+            fingerprint: "live".into(),
+            anchor: String::new(),
+        };
+        let live = persist(root.path(), &mut db, &a, &png, Some(&img)).unwrap();
+        img.fingerprint = "history_1".into();
+        let same = persist(root.path(), &mut db, &a, &png, Some(&img)).unwrap();
+        assert_eq!(same["message_uid"], live["message_uid"]);
+        assert_eq!(same["duplicate"], true);
+        assert_eq!(
+            verified_history(root.path(), &db, &a, &img.uid()).unwrap(),
+            Some(("wechat_live".to_owned(), "甲".to_owned()))
+        );
+        assert!(verified_history(root.path(), &db, "other", &img.uid())
+            .unwrap()
+            .is_none());
+        img.fingerprint = "history_2".into();
+        img.seen = 1200;
+        let new = persist(root.path(), &mut db, &a, &png, Some(&img)).unwrap();
+        assert_eq!(new["duplicate"], false);
+        assert_eq!(
+            persist(root.path(), &mut db, &a, &png, Some(&img)).unwrap()["duplicate"],
+            true
+        );
+        assert!(recent_within(&db, &a, "甲", 1210, 120).unwrap().is_empty());
+        let historical_id = img.uid();
+        img.fingerprint = "live_after_history".into();
+        let shared = persist(root.path(), &mut db, &a, &png, Some(&img)).unwrap();
+        assert_eq!(shared["duplicate"], true);
+        assert_eq!(shared["message_uid"], historical_id);
+        img.fingerprint = "history_2".into();
+        img.sender = "乙".into();
+        assert!(persist(root.path(), &mut db, &a, &png, Some(&img)).is_err());
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM message_media", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
     }
     #[test]
     fn image_author_timing_and_group_are_all_required() {

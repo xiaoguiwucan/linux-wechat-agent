@@ -160,6 +160,7 @@ pub fn merged(title: &str, policy: &Value, config: &Value) -> R<Value> {
         "merge_enabled":true,"merge_wait_ms":1800,"merge_max_wait_ms":15000,"merge_max_messages":8,
         "dynamic_cooldown":true,"help_confidence_pct":90,"help_min_interval_seconds":5,
         "parallel_limit":3,"quote_mode":"auto","independent_source":true,"atmosphere_enabled":true,
+        "recovery_enabled":true,"recovery_lookback_hours":24,"recovery_limit":100,
         "async_queue_limit":8,"async_queue_ttl_seconds":120,"async_plan_timeout_seconds":60,
         "atmosphere_window_seconds":120,"busy_messages":12,"participation_pct":25,
         "busy_messages_per_minute":8,"busy_cooldown_pct":180,

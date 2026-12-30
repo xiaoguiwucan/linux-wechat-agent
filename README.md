@@ -15,7 +15,7 @@
   <a href="https://hub.docker.com/r/xiaoguiwucan/linux-wechat-agent">
     <img alt="DockerHub" src="https://img.shields.io/badge/DockerHub-xiaoguiwucan%2Flinux--wechat--agent-2496ED?style=for-the-badge&logo=docker&logoColor=white">
   </a>
-  <img alt="Version" src="https://img.shields.io/badge/Version-v0.15.0-00A86B?style=for-the-badge">
+  <img alt="Version" src="https://img.shields.io/badge/Version-v0.16.0-00A86B?style=for-the-badge">
   <img alt="Platforms" src="https://img.shields.io/badge/Platforms-amd64%20%7C%20arm64-6C5CE7?style=for-the-badge">
 </p>
 
@@ -31,7 +31,7 @@
 
 </div>
 
-WeChatAgent v0.15.0 通过 Rust 和 React 工作台统一管理微信消息、自动接话、群记忆、技能和系统设置。登录微信后，可在“消息中心”查看当前窗口、起草回复和核对投递。在“自动接话”为不同群分别设置关闭、仅生成草稿或自动发送。**新安装默认关闭自动接话。**
+WeChatAgent v0.16.0 通过 Rust 和 React 工作台统一管理微信消息、自动接话、群记忆、技能和系统设置。登录微信后，可在“消息中心”查看当前窗口、起草回复和核对投递。在“自动接话”为不同群分别设置关闭、仅生成草稿或自动发送。**新安装默认关闭自动接话。**
 
 [工作台使用指南](docs/WORKSPACE.md) · [NAS 部署与回滚](docs/DEPLOY_NAS.md) · [更新日志](CHANGELOG.md)
 
@@ -47,7 +47,7 @@ WeChatAgent v0.15.0 通过 Rust 和 React 工作台统一管理微信消息、�
 | 多群接话 | 按群设置策略。根据当前聊天和可见会话预览发现新消息，按需切群核对，显示判定理由 |
 | 记录与日志 | 分开查看工作台记录、历史消息、事实和会话，恢复草稿，核对投递状态，筛选并导出本页 JSON |
 | 浏览器微信 | 通过 `wechat-selkies` 在浏览器操作 Linux 微信，HTTPS 端口 `3001`，容器间访问 Pelorus 使用 `3000` |
-| 桌面设置 | 启动时自动登录、夜间定时停止与启动微信，也可选择旧版 Agent 登录守护 |
+| 桌面设置 | 启动时自动登录、按需夜间重启、持续检查登录状态并限制重试次数 |
 | 聊天同步 | 只读解密微信数据库，增量同步消息、成员、媒体和会话状态 |
 | 长期记忆 | 消息索引、事实库、人物画像、群摘要、知识图谱、关系视图 |
 | 人格与评分 | 按群判断对话对象和话题，分别限制主动接话和被动回复。可设置群人格、熟悉度和打字速度，并模拟追问 |
@@ -55,7 +55,8 @@ WeChatAgent v0.15.0 通过 Rust 和 React 工作台统一管理微信消息、�
 | 内置技能 | 网络搜索、斗图发图、公众号标题识别、图片理解 |
 | 群日报 | 根据已同步的群消息生成日报长图，确认后粘贴或发送到指定群 |
 | 图片记忆库 | 群图解析、标签入库、画廊展示、失败重试、按群导入导出 |
-| 系统管理 | 通知设置、服务状态、运行日志、登录守护和夜间重启 |
+| 系统管理 | 掉线守护、站内或外部提醒、服务状态和运行日志 |
+| 在线与补收 | 查看最近在线、收发时间和分群补收明细，核对历史图片归属 |
 | 数据维护 | 按群导出/导入、全量备份、运行数据恢复 |
 
 ## 版本更新
@@ -63,6 +64,16 @@ WeChatAgent v0.15.0 通过 Rust 和 React 工作台统一管理微信消息、�
 > 每一个发布版本都必须写入 `CHANGELOG.md`。发布脚本会自动检查更新日志，缺少对应版本记录会拒绝发布镜像。
 
 <table>
+  <tr>
+    <td width="20%" align="center">
+      <h3>v0.16.0</h3><strong>掉线守护与历史补收</strong><br>
+      <sub>2026-12-30</sub><br>
+    </td>
+    <td>
+      「系统设置」可持续检查微信登录状态，支持站内记录和外部提醒。「功能诊断 › 在线与补收」可按群查看补收明细、核对历史图片。补收不会自动回复旧消息。
+      <a href="docs/RECOVERY.md">配置、迁移与验收</a>
+    </td>
+  </tr>
   <tr>
     <td width="20%" align="center">
       <h3>v0.15.0</h3><strong>分群视觉与记忆</strong><br>
@@ -446,7 +457,7 @@ docker compose ps
 3. 在“模型管理”里先用无敏感信息的短句测试已配置模型。首次联调时保持自动接话关闭，使用“AI 起草”检查正文。只有确认收件群和内容后才点击“确认发送”。
 4. 微信窗口、历史消息同步与模型是三个独立环节。历史库为空时仍可读取当前窗口、保存快照。验证自动接话前，先停用其他自动发送程序，在工作台选择“仅生成草稿”，详见[分步验证](docs/WORKSPACE.md#分步验证)。
 
-在“系统设置”中可开启 Selkies 的“启动时自动登录”和“夜间自动重启微信”。新安装时这两项和旧版 Agent 登录守护均关闭。启用任一 Selkies 选项前，先关闭并保存旧版守护。微信在停止到启动之间保持离线，扫码和手机确认仍需本人操作。详见[登录与重启设置](docs/DEPLOY_NAS.md#登录与重启设置)。
+新安装默认开启 Selkies 启动自动登录，关闭夜间自动重启和持续掉线守护。已有部署以保存的桌面配置为准。需要持续检查时，在「通知设置」核对提醒方式，再到「系统设置 › 掉线守护」开启。扫码和手机确认仍需本人完成。恢复登录后可在「功能诊断 › 在线与补收」按群核对遗漏的消息和图片。详见[登录与重启设置](docs/DEPLOY_NAS.md#登录与重启设置)和[补收步骤](docs/RECOVERY.md)。
 
 ### 配置自动接话
 
@@ -510,8 +521,8 @@ docker compose restart wechat-workspace
 在仓库根目录可分别构建两个镜像。现有 `scripts/publish-dockerhub.sh` 仅处理历史同步镜像。工作台、记忆索引和桌面控制程序使用同一个 Rust 镜像。
 
 ```bash
-docker build -t linux-wechat-agent:0.15.0 .
-docker build -f console-rs/Dockerfile -t linux-wechat-workspace:0.15.0 .
+docker build -t linux-wechat-agent:0.16.0 .
+docker build -f console-rs/Dockerfile -t linux-wechat-workspace:0.16.0 .
 ```
 
 使用自有镜像仓库时，请分别填写 `WECHAT_AGENT_IMAGE` 和 `WECHAT_WORKSPACE_IMAGE`，并检查两个服务的拉取策略。
@@ -532,6 +543,8 @@ docker build -f console-rs/Dockerfile -t linux-wechat-workspace:0.15.0 .
 ## 更多文档
 
 - [工作台与收发验证](docs/WORKSPACE.md)
+- [掉线守护与历史补收](docs/RECOVERY.md)
+- [分群视觉和长期记忆](docs/VISION.md)
 - [NAS 部署指南](docs/DEPLOY_NAS.md)
 - [完整功能介绍](docs/FEATURES.md)
 - [DockerHub 发布说明](docs/DOCKERHUB.md)

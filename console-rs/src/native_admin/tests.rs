@@ -227,3 +227,30 @@ fn clipboard_accepts_only_matching_uuid_images() {
         assert!(schedule::check_image(&f, "image/png").is_err());
     }
 }
+
+#[test]
+fn lifecycle_policy_validates_limits_and_local_notifications_keep_no_endpoint() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let cfg = read_at(&path).unwrap();
+    assert_eq!(cfg["login_guard"]["offline_confirmations"], 2);
+    assert_eq!(cfg["login_guard"]["recovery_confirmations"], 2);
+    for (key, value) in [
+        ("offline_confirmations", 1),
+        ("recovery_confirmations", 0),
+        ("relogin_max_attempts", 6),
+        ("relogin_grace_seconds", 74),
+        ("relogin_grace_seconds", 901),
+        ("relogin_cooldown_seconds", 59),
+    ] {
+        assert!(patch_at(&path, &json!({"login_guard":{(key):value}})).is_err());
+    }
+    patch_at(&path,&json!({"login_guard":{"notify_channel":"generic_webhook","notify_token":"token",
+        "notify_webhook_url":"https://example.invalid/sink","notify_target":"target","offline_confirmations":4}})).unwrap();
+    patch_at(&path, &json!({"login_guard":{"notify_channel":"local"}})).unwrap();
+    let guard = &read_at(&path).unwrap()["login_guard"];
+    assert_eq!(guard["notify_channel"], "local");
+    assert_eq!(guard["notify_token"], "");
+    assert_eq!(guard["notify_webhook_url"], "");
+    assert_eq!(guard["offline_confirmations"], 4);
+}

@@ -7,6 +7,7 @@ type R<T> = Result<T, String>;
 #[derive(Default)]
 struct State {
     id: String,
+    shared_original: Option<String>,
     capture_failed: bool,
     busy: bool,
     updated: Option<Instant>,
@@ -63,7 +64,7 @@ pub(super) struct Photo {
     pub(super) fingerprint: String,
     pub(super) anchor: String,
 }
-fn available(frame: &Value) -> bool {
+pub(super) fn available(frame: &Value) -> bool {
     ["verified", "focused", "editable", "group", "logged_in"]
         .iter()
         .all(|k| frame[*k] == true)
@@ -204,7 +205,9 @@ pub(super) async fn wait_for_capture(title: &str, sender: &str) -> R<Option<Stri
                 Some(state) if state.capture_failed => {
                     return Err("最近的图片未能核验，未使用更早的图片".into())
                 }
-                state => return Ok(state.map(|s| s.id.clone())),
+                state => {
+                    return Ok(state.map(|s| s.shared_original.as_ref().unwrap_or(&s.id).clone()))
+                }
             }
         }
         tokio::time::sleep(Duration::from_millis(75)).await;
@@ -221,11 +224,23 @@ pub(crate) fn confirm_selection(
     let states = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let key = (title.to_string(), sender.to_string());
     if expected.is_some_and(|id| id != uid)
-        || latest(&states, &key).is_some_and(|s| s.busy || s.capture_failed || s.id != uid)
+        || latest(&states, &key).is_some_and(|s| {
+            s.busy || s.capture_failed || s.shared_original.as_ref().unwrap_or(&s.id) != uid
+        })
     {
         return Err("最新图片与所选原图不一致，未使用更早的图片".into());
     }
     Ok(())
+}
+
+pub(super) fn busy(title: &str) -> bool {
+    STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|((group, _), s)| {
+            group == title && s.busy && s.updated.is_some_and(|t| t.elapsed() <= MAX_WINDOW)
+        })
 }
 
 pub(crate) fn observe(s: &Arc<crate::App>, frame: &Value) {
@@ -250,7 +265,6 @@ pub(crate) fn observe(s: &Arc<crate::App>, frame: &Value) {
         // A slow model must not prevent capturing the next photo. The
         // persisted queue also recovers after restarts and overload.
         if let Ok(Some(chat)) = result {
-            static JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
             if let Ok(_permit) = JOBS.try_acquire() {
                 if let Err(e) = analyze_new(&app, &chat, &image).await {
                     let mut states = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -263,7 +277,8 @@ pub(crate) fn observe(s: &Arc<crate::App>, frame: &Value) {
     });
 }
 
-fn authorize(config: &Value, rule: &crate::store::Rule, image: &Photo) -> R<()> {
+pub(super) static JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+pub(super) fn authorize(config: &Value, rule: &crate::store::Rule, image: &Photo) -> R<()> {
     if !enabled(rule) || rule.chat != image.title || crate::discovery::ambiguous(&image.title) {
         return Err("本群未允许采集新图片或群名不唯一".into());
     }
@@ -343,11 +358,19 @@ async fn process(s: &crate::App, image: &Photo) -> R<Option<String>> {
         }
         authorize(&s.models.settings()?, &current, image)?;
         drop(_turn);
-        local::captured(&chat, image, &bytes)?;
+        let stored = local::captured(&chat, image, &bytes)?;
+        if stored["duplicate"] == true && stored["message_uid"] != uid {
+            let key = (image.title.clone(), image.sender.clone());
+            let mut states = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = states.get_mut(&key).filter(|v| v.id == uid) {
+                state.shared_original = Some(sv(&stored, "message_uid"));
+            }
+            return Ok(None);
+        }
     }
     Ok(Some(chat))
 }
-async fn analyze_new(s: &crate::App, chat: &str, image: &Photo) -> R<()> {
+pub(super) async fn analyze_new(s: &crate::App, chat: &str, image: &Photo) -> R<()> {
     let uid = image.uid();
     let Some(rule) = s.store.for_chat(&image.title).await? else {
         return Ok(());
@@ -365,7 +388,7 @@ async fn analyze_new(s: &crate::App, chat: &str, image: &Photo) -> R<()> {
     Ok(())
 }
 
-fn enabled(r: &crate::store::Rule) -> bool {
+pub(super) fn enabled(r: &crate::store::Rule) -> bool {
     r.mode != "off" && r.policy["image_capture"] == true
 }
 

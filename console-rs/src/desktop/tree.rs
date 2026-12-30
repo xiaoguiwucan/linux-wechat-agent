@@ -265,6 +265,9 @@ struct Controls<'a> {
     labels: Vec<&'a str>,
     groups: Vec<(&'a str, u32)>,
     login: bool,
+    login_buttons: Vec<&'a Value>,
+    qr_required: bool,
+    waiting_mobile: bool,
     searching: bool,
 }
 
@@ -300,8 +303,19 @@ impl<'a> Controls<'a> {
                     "删除引用消息" | "Remove Quote" if role(n) != "image" => {
                         self.remove_quote.push(n)
                     }
-                    "二维码" | "登录" | "重新登录" | "进入微信" | "扫码登录" | "Log in"
-                    | "Log In" | "QR Code" => self.login = true,
+                    "二维码" | "扫码登录" | "QR Code" | "Scan QR Code"
+                        if n["states"]["stale"] != true =>
+                    {
+                        // A profile QR image alone does not prove sign-out.
+                        self.login |= !matches!(name(n), "二维码" | "QR Code");
+                        self.qr_required = true;
+                    }
+                    "登录" | "重新登录" | "进入微信" | "Log in" | "Log In"
+                        if role(n) != "image" && n["states"]["stale"] != true =>
+                    {
+                        self.login = true;
+                        self.login_buttons.push(n);
+                    }
                     "发送" | "Send" if role(n) != "image" => self.send.push(n),
                     _ => {}
                 }
@@ -323,11 +337,26 @@ impl<'a> Controls<'a> {
                 if let Some(group) = group_title(n) {
                     self.groups.push(group);
                 }
-                if matches!(
-                    name(n),
-                    "请使用手机微信扫码登录" | "请在手机上确认登录" | "请在手机微信上确认登录"
-                ) {
-                    self.login = true;
+                if n["states"]["stale"] != true {
+                    match name(n) {
+                        "请使用手机微信扫码登录"
+                        | "请使用微信扫码登录"
+                        | "请用手机微信扫码登录"
+                        | "请使用手机微信扫描二维码登录"
+                        | "扫码登录"
+                        | "Scan QR code to log in" => {
+                            self.login = true;
+                            self.qr_required = true;
+                        }
+                        "请在手机上确认登录"
+                        | "请在手机微信上确认登录"
+                        | "请在手机微信确认登录"
+                        | "Confirm login on your phone" => {
+                            self.login = true;
+                            self.waiting_mobile = true;
+                        }
+                        _ => {}
+                    }
                 }
                 return;
             }
@@ -367,6 +396,12 @@ struct Message {
     // and sender direction cannot be inferred from this rectangle.
     own: Option<bool>,
     time: String,
+    // A possible image is not evidence of a sender. Only the native menu
+    // can distinguish a picture from a literal message reading "图片".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image_candidate: Option<bool>,
+    #[serde(skip)]
+    photo_row: Option<Value>,
 }
 
 static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
@@ -589,7 +624,15 @@ fn messages(
     let mut rows = Vec::new();
     let mut time = String::new();
     let mut at_bottom = false;
-    for item in children(list).filter(|i| role(i) == "list item") {
+    let items = list["children"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    for (row, item) in items
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| role(i) == "list item")
+    {
         at_bottom = false;
         if !visible(item) || window.point(root, item, Some(list)).is_none() {
             continue;
@@ -608,6 +651,25 @@ fn messages(
             .map_or((text, None, None), |(body, target, snippet)| {
                 (body, Some(target.to_owned()), Some(snippet.to_owned()))
             });
+        let photo_row = if matches!(text, "图片" | "Image" | "[图片]" | "[Image]")
+            && quoted_target.is_none()
+        {
+            Rect::parse(&item["bounds"])
+                .filter(|b| b.h >= 72 && b.w >= 180)
+                .map(|b| {
+                    let neighbor = |index: usize| {
+                        items
+                            .get(index)
+                            .filter(|n| role(n) == "list item" && visible(n))
+                            .and_then(|n| n["name"].as_str())
+                            .map(|s| crate::store::hash(&s.replace("\r\n", "\n")))
+                    };
+                    json!({"rect":[b.x,b.y,b.w,b.h],"name":crate::store::hash(text),
+                    "previous":row.checked_sub(1).and_then(neighbor),"next":neighbor(row+1)})
+                })
+        } else {
+            None
+        };
         // Qt 4.x names a native image row "图片" but renders "[图片] "
         // in the matching sidebar preview. A literal short text remains text.
         let text = match text {
@@ -638,6 +700,8 @@ fn messages(
         };
         at_bottom = true;
         rows.push(Message {
+            image_candidate: photo_row.as_ref().map(|_| true),
+            photo_row,
             quoted_target,
             quote_text,
             sender: String::new(),
@@ -691,6 +755,7 @@ pub(super) struct Frame {
     pub window: Window,
     logged_in: bool,
     signed_out: bool,
+    pub(super) login_state: &'static str,
     vacant: bool,
     panel_open: bool,
     pub(super) return_tab: Option<[i64; 2]>,
@@ -712,6 +777,10 @@ pub(super) struct Frame {
 }
 
 impl Frame {
+    pub(super) fn photo_row(&self, index: usize) -> Option<&Value> {
+        self.messages.get(index)?.photo_row.as_ref()
+    }
+
     pub fn parse(window: Window, payload: &Value) -> Result<Self, String> {
         let tree = &payload["tree"];
         if payload["id"] != window.id || Rect::parse(&payload["rect"]) != Some(window.rect) {
@@ -720,9 +789,9 @@ impl Frame {
         let root = Rect::parse(&tree["bounds"]).ok_or("微信控件树缺少有效边界")?;
         let mut parts = Controls::default();
         parts.visit(tree);
-        let logged_in = !parts.login
-            && !(window.rect.w <= 420 && window.rect.h <= 520)
-            && parts.sessions.len() == 1;
+        let compact = window.rect.w <= 420 && window.rect.h <= 520;
+        parts.login |= compact && parts.qr_required;
+        let logged_in = !parts.login && !compact && parts.sessions.len() == 1;
         let sessions = if logged_in {
             sessions(&window, root, parts.sessions[0])
         } else {
@@ -789,8 +858,27 @@ impl Frame {
             } else {
                 None
             };
+        // A login-shaped control inside a conversation or a contact's QR
+        // card is not evidence that WeChat logged out. Mixed trees are unknown.
+        let signed_out = parts.login && vacant && parts.sessions.is_empty() && !parts.searching;
+        let login_state = if logged_in {
+            "online"
+        } else if !signed_out {
+            "unknown"
+        } else if parts.qr_required {
+            "qr_required"
+        } else if parts.waiting_mobile {
+            "waiting_mobile_confirm"
+        } else if matches!(parts.login_buttons.as_slice(), [button]
+            if button["states"]["enabled"] == true && window.point(root, button, None).is_some())
+        {
+            "login_button"
+        } else {
+            "offline"
+        };
         Ok(Self {
-            signed_out: parts.login,
+            signed_out,
+            login_state,
             vacant,
             return_tab,
             panel_open: !parts.roster.is_empty(),
@@ -824,7 +912,7 @@ impl Frame {
     }
     pub fn summary(&self) -> Value {
         json!({
-            "ok":true, "panel_open":self.panel_open, "logged_in":self.logged_in,"signed_out":self.signed_out,"switchable":self.switchable(), "focused":self.window.focused,
+            "ok":true, "panel_open":self.panel_open, "logged_in":self.logged_in,"signed_out":self.signed_out,"login_state":self.login_state,"switchable":self.switchable(), "focused":self.window.focused,
             "window_id":self.window.id, "popup":self.window.popup, "searching":self.searching,
             "active":self.active, "group":self.members.is_some(), "members":self.members,
             "verified":self.verified, "editable":self.require_group(&self.active).is_ok()

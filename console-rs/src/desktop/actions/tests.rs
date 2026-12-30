@@ -163,6 +163,16 @@ fn login_only_targets_a_real_enabled_control_outside_chat() {
     assert!(at(&data).is_err());
     data["tree"]["children"] = json!([button, button]);
     assert!(at(&data).is_err());
+    for (role, name, state) in [
+        ("image", "二维码", "qr_required"),
+        ("label", "请使用手机微信扫码登录", "qr_required"),
+        ("label", "请在手机上确认登录", "waiting_mobile_confirm"),
+    ] {
+        data["tree"]["children"] = json!([button, node(role, name, [770, 360, 180, 80])]);
+        let frame = Frame::parse(Window::parse(&desktop()).unwrap(), &data).unwrap();
+        assert_eq!(frame.summary()["login_state"], state);
+        assert!(at(&data).is_err());
+    }
 }
 
 struct Server {

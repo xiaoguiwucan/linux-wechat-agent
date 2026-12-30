@@ -262,6 +262,9 @@ fn project(
     for id in active {
         db.execute("UPDATE workspace_progress SET active=0 WHERE chat=?1", [id])?;
     }
+    if let Some(source) = records {
+        project_recovery(&mut db, source, &stamp, now)?;
+    }
     let stored = db
         .prepare("SELECT chat,days FROM workspace_retention")?
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
@@ -285,6 +288,93 @@ fn project(
         [now - 30 * 86400, now],
     )?;
     tx.commit()
+}
+
+// Recovered text is never inserted in the live workspace event stream. Keep
+// an independent cursor so an idle group still receives its memory projection.
+// The external importer's messages are already in their original source.
+fn project_recovery(
+    db: &mut Connection,
+    source: &Connection,
+    stamp: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
+    if !source.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='recovery_items')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(());
+    }
+    let groups = db
+        .prepare(
+            "SELECT p.chat,c.display_name,COALESCE(r.seq,0)
+        FROM workspace_progress p JOIN chats c ON c.username=p.chat
+        LEFT JOIN workspace_recovery_progress r ON r.chat=p.chat WHERE p.active=1 AND c.is_group=1",
+        )?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, title, cursor) in groups {
+        let top = source.query_row(
+            "SELECT COALESCE(MAX(seq),0) FROM recovery_items WHERE chat=?1",
+            [&title],
+            |r| r.get::<_, i64>(0),
+        )?;
+        if top == 0 || top == cursor {
+            continue;
+        }
+        let mut history = source.prepare(
+            "SELECT seq,uid,at,sender,body FROM recovery_items
+            WHERE chat=?1 AND seq>?2 AND seq<=?3 AND at>=?4 AND source='pelorus'
+            AND kind='text' AND evidence='preview_tail' AND status='recovered'
+            AND trim(sender)<>'' AND trim(body)<>'' ORDER BY seq LIMIT 512",
+        )?;
+        let mut rows = history.query(params![
+            title,
+            if cursor > top { 0 } else { cursor },
+            top,
+            now - 30 * 86400
+        ])?;
+        let tx = db.transaction()?;
+        let mut last = top;
+        let mut n = 0;
+        while let Some(row) = rows.next()? {
+            let seq = row.get::<_, i64>(0)?;
+            n += 1;
+            if n == 512 {
+                last = seq;
+            }
+            let uid = row.get::<_, String>(1)?;
+            let at = row.get::<_, i64>(2)?;
+            let sender = row.get::<_, String>(3)?;
+            let body = row.get::<_, String>(4)?;
+            if sender.chars().any(char::is_control)
+                || matches!(sender.as_str(), "我" | "自己" | "Me" | "You" | "系统消息")
+            {
+                continue;
+            }
+            tx.prepare_cached("INSERT INTO messages(message_uid,chat_username,chat_display_name,message_table,source_message_db,
+                local_id,create_time,type_label,source,message_content,content_sha256,ingested_at,sender_display_name)
+                SELECT ?1,?2,?3,'recovery_items','workspace',?4,?5,'text','history',?6,?7,?8,?9
+                WHERE NOT EXISTS(SELECT 1 FROM messages WHERE chat_username=?2 AND sender_display_name=?9
+                    AND message_content=?6 AND create_time BETWEEN ?5-2 AND ?5+119)
+                ON CONFLICT(message_uid) DO NOTHING")?
+                .execute(params![uid,id,title,-seq,at,body,hash(&body),stamp,sender])?;
+        }
+        tx.execute(
+            "INSERT INTO workspace_recovery_progress(chat,seq) VALUES(?1,?2)
+            ON CONFLICT(chat) DO UPDATE SET seq=excluded.seq",
+            params![id, last],
+        )?;
+        tx.commit()?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -324,6 +414,30 @@ mod tests {
             (8,'读书会',108,'draft','草稿不能入库','小王');").unwrap();
         (tmp, dir, log)
     }
+    #[tokio::test]
+    async fn recovery_projects_only_verified_history_in_an_idle_room() {
+        let (tmp, dir, log) = setup();
+        refresh(tmp.path(), &dir, 1000).unwrap();
+        log.execute_batch(include_str!("../recovery/schema.sql"))
+            .unwrap();
+        for (id, evidence, status, kind) in [
+            ("one", "preview_tail", "recovered", "text"),
+            ("two", "unverified", "review", "text"),
+            ("three", "preview_tail", "review", "text"),
+            ("four", "preview_tail", "recovered", "image"),
+        ] {
+            log.execute("INSERT INTO recovery_items(uid,chat,at,sender,body,kind,source,evidence,status,mention,clock,created_at)
+                VALUES(?1,'值班群',301,'小王',?1,?2,'pelorus',?3,?4,0,'08:41',302)",params![id,kind,evidence,status]).unwrap();
+        }
+        refresh(tmp.path(), &dir, 1000).unwrap();
+        refresh(tmp.path(), &dir, 1001).unwrap();
+        let db = open(tmp.path()).unwrap();
+        let rows=db.prepare("SELECT sender_display_name,message_content FROM messages WHERE message_table='recovery_items'").unwrap()
+            .query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(rows, vec![("小王".into(), "one".into())]);
+    }
+
     #[tokio::test]
     async fn verified_groups_drive_history_without_an_imported_database() {
         let (tmp, dir, _) = setup();
