@@ -215,16 +215,25 @@ impl Proof {
         }
     }
     fn from_row(v: &Value, rule: &Rule) -> Option<Self> {
+        Self::check_row(v, rule).ok()
+    }
+    fn check_row(v: &Value, rule: &Rule) -> Result<Self, &'static str> {
         let sender = text(v, "sender");
         let body = text(v, "text");
-        if sender.is_empty()
-            || matches!(sender, "我" | "自己" | "Me" | "You")
+        if sender.is_empty() {
+            return Err("当前消息未显示发言人");
+        }
+        if matches!(sender, "我" | "自己" | "Me" | "You")
             || (!rule.self_name.is_empty() && sender.eq_ignore_ascii_case(&rule.self_name))
             || v["own"] == true
-            || v["kind"] != "text"
-            || body.trim().is_empty()
         {
-            return None;
+            return Err("登录账号自己的消息，不参与接话");
+        }
+        if v["kind"] != "text" {
+            return Err("末条不是文字，未找到可核对的提问");
+        }
+        if body.trim().is_empty() {
+            return Err("消息正文为空");
         }
         let binding = if rule.self_name.is_empty() {
             text(v, "self_mention")
@@ -233,9 +242,13 @@ impl Proof {
         };
         let direct = !binding.is_empty() && crate::conversation::bound_mention(body, binding);
         if !direct && !quote_for_me(v, binding) {
-            return None;
+            return Err(if binding.is_empty() {
+                "无法确认引用对象是登录账号，已跳过"
+            } else {
+                "该消息引用其他群友，正文未明确 @ 本人，已跳过"
+            });
         }
-        Some(Self::from_hint(
+        Ok(Self::from_hint(
             &Hint {
                 body: body.into(),
                 sender: sender.into(),
@@ -251,6 +264,17 @@ impl Proof {
             && v["text"] == self.body
             && (text(v, "sender").is_empty() || v["sender"] == self.sender)
     }
+}
+
+/// Report the same eligibility check used by resolution. Never copy the
+/// body, quoted text or target into diagnostics.
+pub(crate) fn skip_reason(rows: &[Value], rule: &Rule) -> &'static str {
+    let Some(tail) = rows.last() else {
+        return "当前群窗没有可核对的消息";
+    };
+    Proof::check_row(tail, rule)
+        .err()
+        .unwrap_or("当前文字与接收时核对的内容或发言人不一致")
 }
 
 #[derive(Clone)]
@@ -285,6 +309,36 @@ impl Batch {
     }
     pub(crate) fn priority(&self) -> bool {
         self.evidence.iter().flatten().any(|e| e.direct)
+    }
+    pub(crate) fn age(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.last)
+    }
+    // An image occupies one position in the transcript. Preserve it as a
+    // boundary so no later message can shift a proof onto a neighbouring row.
+    pub(crate) fn observe_image(
+        &mut self,
+        rule: &Rule,
+        rows: &[Value],
+        added: usize,
+        now: Instant,
+    ) -> bool {
+        let first = rows.len().saturating_sub(added.clamp(1, 24));
+        if added > 24 {
+            self.evidence.clear();
+        }
+        for row in &rows[first..rows.len().saturating_sub(1)] {
+            self.push(Proof::from_row(row, rule));
+        }
+        self.push(None);
+        self.last = now;
+        self.reason = "图片已到，核对原图和发言人".into();
+        self.evidence.iter().any(Option::is_some)
+    }
+    pub(crate) fn await_image(&mut self, delay: Duration) {
+        if !self.interrupted && self.wait < delay {
+            self.wait = delay.min(self.options.maximum);
+            self.reason = "等待同一位群友补充图片".into();
+        }
     }
     pub(crate) fn remaining(&self, now: Instant) -> Duration {
         if self.interrupted || self.evidence.len() >= self.options.count {
@@ -404,13 +458,17 @@ impl Batch {
     ) -> Option<Vec<Turn>> {
         let tail = rows.last()?;
         let latest = Proof::from_row(tail, rule);
-        let named = self.evidence.last()?.as_ref()?;
-        if tail["sender"] != named.sender
-            || tail["text"] != named.body
-            || tail["own"] == true
-            || tail["kind"] != "text"
-        {
-            return None;
+        let media =
+            tail["kind"] == "image" && tail["own"] != true && self.evidence.last()?.is_none();
+        if !media {
+            let named = self.evidence.last()?.as_ref()?;
+            if tail["sender"] != named.sender
+                || tail["text"] != named.body
+                || tail["own"] == true
+                || tail["kind"] != "text"
+            {
+                return None;
+            }
         }
         // Muted groups often change their preview without increasing the
         // unread count. A fresh exact suffix can be longer than that delta.
@@ -436,7 +494,9 @@ impl Batch {
         let last = proofs.last_mut()?;
         // A preview with a native @ badge can be cleared by selecting its
         // session. Only a binding proven on the actual row can authorise it.
-        *last = latest;
+        if !media {
+            *last = latest;
+        }
         for (proof, row) in proofs.iter_mut().zip(span) {
             if proof.is_none() && row["message_source"].is_string() {
                 *proof = Proof::from_row(row, rule)
@@ -941,6 +1001,41 @@ mod tests {
         let turns = b.resolve(&rows, &r, t, 2).unwrap();
         assert_eq!(turns.len(), 1);
         assert_eq!(turns[0].newest["sender"], "甲");
+    }
+    #[test]
+    fn short_text_and_direct_mentions_survive_but_other_peoples_quotes_have_a_specific_skip_reason()
+    {
+        let mut r = rule();
+        r.self_name = "演示助手".into();
+        r.policy["independent_source"] = json!(false);
+        let t = Instant::now();
+        for (body, quote, allowed) in [
+            ("好", None, true),
+            ("？", Some("演示助手"), true),
+            ("嗯", Some("乙"), false),
+            ("@演示助手\u{2005}?", Some("乙"), true),
+        ] {
+            let mut row = msg("甲", body);
+            if let Some(name) = quote {
+                row["quoted_target"] = json!(name);
+            }
+            let rows = [row];
+            let mut batch = Batch::new(&r, t);
+            feed(&mut batch, &r, &rows, 1, t);
+            let result = batch.resolve(&rows, &r, t, 1);
+            assert_eq!(result.is_some(), allowed);
+            if !allowed {
+                assert_eq!(
+                    skip_reason(&rows, &r),
+                    "该消息引用其他群友，正文未明确 @ 本人，已跳过"
+                );
+                r.self_name.clear();
+                assert_eq!(skip_reason(&rows, &r), "无法确认引用对象是登录账号，已跳过");
+                r.self_name = "演示助手".into();
+            } else if body.starts_with('@') {
+                assert_eq!(result.unwrap()[0].newest["self_mention"], "演示助手");
+            }
+        }
     }
     #[test]
     fn replies_to_other_people_cannot_join_a_task_except_direct_mentions() {

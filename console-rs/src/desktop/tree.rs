@@ -55,6 +55,7 @@ impl Rect {
 #[derive(Clone, PartialEq)]
 pub(super) struct Window {
     pub id: u32,
+    pub(super) room: Option<String>,
     pid: Option<u64>,
     rect: Rect,
     scale: f64,
@@ -84,8 +85,27 @@ impl Window {
             .as_array()
             .filter(|_| desktop["wm"] == true)
             .ok_or("无法读取微信桌面窗口")?;
+        // Qt continues exposing the sidebar after the main frame is
+        // minimized. It is a read-only witness for sibling chat windows.
+        // The hidden frame itself can never pass ready()/require_same().
+        let minimized_main = |w: &Value| {
+            w["mapped"] == true
+                && w["minimized"] == true
+                && w["other_desktop"] != true
+                && w["shaded"] != true
+                && w["pid"].is_u64()
+                && windows.iter().any(|s| {
+                    is_wechat(s)
+                        && mapped(s)
+                        && s["pid"] == w["pid"]
+                        && s["id"] != w["id"]
+                        && s["modal"] != true
+                        && s["type"] == "normal"
+                        && s["parent"].as_u64().unwrap_or_default() == 0
+                })
+        };
         let mut frames = windows.iter().filter(|w| {
-            mapped(w)
+            (mapped(w) || minimized_main(w))
                 && is_wechat(w)
                 && matches!(w["title"].as_str(), Some("微信" | "WeChat"))
                 && w["modal"] != true
@@ -117,15 +137,67 @@ impl Window {
                             ))))
         });
         Ok(Self {
+            room: None,
             id,
             pid: w["pid"].as_u64(),
             rect: Rect::parse(&w["rect"]).ok_or("窗口坐标无效")?,
             scale,
-            focused: w["focused"] == true,
+            focused: mapped(w) && w["focused"] == true,
             popup,
         })
     }
 
+    pub(super) fn room(&self, desktop: &Value, title: &str) -> Result<Option<Self>, String> {
+        let Some(pid) = self.pid.filter(|n| *n > 0) else {
+            return Ok(None);
+        };
+        if title.is_empty() || matches!(title, "微信" | "WeChat") {
+            return Ok(None);
+        }
+        let mut choices = desktop["windows"]
+            .as_array()
+            .ok_or("窗口列表不可用")?
+            .iter()
+            .filter(|w| w["title"] == title && w["pid"] == pid && is_wechat(w));
+        let Some(w) = choices.next() else {
+            return Ok(None);
+        };
+        if choices.next().is_some()
+            || !mapped(w)
+            || w["modal"] == true
+            || w["type"] != "normal"
+            || w["parent"].as_u64().unwrap_or_default() != 0
+        {
+            return Err("群窗重名、最小化或类型不符".into());
+        }
+        let rect = Rect::parse(&w["rect"])
+            .filter(|r| r.w >= 320 && r.h >= 320)
+            .ok_or("群窗区域不可用")?;
+        let id = w["id"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|id| *id != self.id)
+            .ok_or("群窗编号无效")?;
+        let scale = w["scale"]
+            .as_f64()
+            .filter(|v| *v > 0. && *v <= 16.)
+            .ok_or("群窗比例无效")?;
+        let popup = self.popup
+            || desktop["windows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|other| mapped(other) && other["parent"] == id);
+        Ok(Some(Self {
+            room: Some(title.into()),
+            id,
+            pid: Some(pid),
+            rect,
+            scale,
+            focused: w["focused"] == true,
+            popup,
+        }))
+    }
     fn ready(&self) -> Result<(), String> {
         if !self.focused {
             return Err("微信窗口没有获得焦点，请先打开微信桌面".into());
@@ -368,7 +440,7 @@ impl<'a> Controls<'a> {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 pub(super) struct Session {
     name: String,
     pub selected: bool,
@@ -588,6 +660,17 @@ fn sessions(window: &Window, root: Rect, list: &Value) -> Vec<Session> {
             continue;
         };
         let mut rest: Vec<_> = lines.collect();
+        // Qt puts the muted-channel badge AFTER the timestamp. It is not
+        // part of the chat text. Require a clock so a literal stays intact.
+        if rest.len() >= 3
+            && matches!(
+                rest.last().map(|s| s.trim()),
+                Some("消息免打扰" | "Mute Notifications" | "Muted")
+            )
+            && CLOCK.is_match(rest[rest.len() - 2].trim())
+        {
+            rest.pop();
+        }
         let time = if rest.len() > 1 && rest.last().is_some_and(|s| CLOCK.is_match(s.trim())) {
             rest.pop().unwrap_or_default().trim().to_owned()
         } else {
@@ -782,6 +865,13 @@ impl Frame {
     }
 
     pub fn parse(window: Window, payload: &Value) -> Result<Self, String> {
+        Self::project(window, payload, None)
+    }
+    pub(super) fn project(
+        window: Window,
+        payload: &Value,
+        row: Option<&Session>,
+    ) -> Result<Self, String> {
         let tree = &payload["tree"];
         if payload["id"] != window.id || Rect::parse(&payload["rect"]) != Some(window.rect) {
             return Err("微信控件树不属于当前窗口或窗口已经移动".into());
@@ -791,8 +881,26 @@ impl Frame {
         parts.visit(tree);
         let compact = window.rect.w <= 420 && window.rect.h <= 520;
         parts.login |= compact && parts.qr_required;
-        let logged_in = !parts.login && !compact && parts.sessions.len() == 1;
-        let sessions = if logged_in {
+        let detached = window.room.is_some();
+        let logged_in = !parts.login && !compact && (parts.sessions.len() == 1 || detached);
+        let sessions = if let Some(title) = window.room.as_deref() {
+            let mut row = row
+                .filter(|r| r.name == title && !r.duplicate)
+                .cloned()
+                .ok_or("独立群窗缺少唯一会话证据")?;
+            if !logged_in
+                || !parts.sessions.is_empty()
+                || name(tree) != title
+                || role(tree) != "frame"
+                || payload["title"] != title
+                || !matches!(parts.groups.as_slice(),[(t,_)] if *t==title)
+            {
+                return Err("独立窗口的群标题或控件不符".into());
+            }
+            row.selected = true;
+            row.point = None;
+            vec![row]
+        } else if logged_in {
             sessions(&window, root, parts.sessions[0])
         } else {
             Vec::new()
@@ -807,7 +915,13 @@ impl Frame {
         let title_matches = members.is_some()
             || (parts.groups.is_empty() && parts.labels.contains(&active.as_str()));
         let editor = match parts.editors.as_slice() {
-            [editor] if name(editor) == active && !active.is_empty() => Some(*editor),
+            [editor]
+                if (name(editor) == active
+                    || detached && matches!(name(editor), "输入" | "Input" | "Message"))
+                    && !active.is_empty() =>
+            {
+                Some(*editor)
+            }
             _ => None,
         };
         let verified = title_matches && editor.is_some() && selected.is_some_and(|s| !s.duplicate);
@@ -907,12 +1021,43 @@ impl Frame {
         })
     }
 
+    pub(super) fn new_messages_at(&self, payload: &Value) -> Option<[i64; 2]> {
+        fn pending(n: &Value) -> bool {
+            if !visible(n)
+                || matches!(
+                    role(n),
+                    "list" | "list item" | "text" | "document web" | "menu"
+                )
+            {
+                return false;
+            }
+            if role(n) == "button"
+                && name(n)
+                    .strip_suffix("条新消息")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .is_some_and(|v| v > 0)
+            {
+                return true;
+            }
+            children(n).any(pending)
+        }
+        let t = &payload["tree"];
+        let mut parts = Controls::default();
+        parts.visit(t);
+        let [list] = parts.transcripts.as_slice() else {
+            return None;
+        };
+        if !pending(t) {
+            return None;
+        }
+        self.window.point(Rect::parse(&t["bounds"])?, list, None)
+    }
     pub(super) fn switchable(&self) -> bool {
         self.ready().is_ok() && ((self.verified && self.require_empty().is_ok()) || self.vacant)
     }
     pub fn summary(&self) -> Value {
         json!({
-            "ok":true, "panel_open":self.panel_open, "logged_in":self.logged_in,"signed_out":self.signed_out,"login_state":self.login_state,"switchable":self.switchable(), "focused":self.window.focused,
+            "ok":true, "detached_verified":self.window.room.is_some()&&self.verified&&self.members.is_some()&&self.editor_text.is_some()&&self.send_enabled.is_some(), "panel_open":self.panel_open, "logged_in":self.logged_in,"signed_out":self.signed_out,"login_state":self.login_state,"switchable":self.switchable(), "focused":self.window.focused,
             "window_id":self.window.id, "popup":self.window.popup, "searching":self.searching,
             "active":self.active, "group":self.members.is_some(), "members":self.members,
             "verified":self.verified, "editable":self.require_group(&self.active).is_ok()

@@ -79,6 +79,21 @@ type State = {
   }
 }
 type Test = { matched: boolean; description: string; elapsed_ms: number; model: string }
+const runtimeDefaults: Options = {
+  window_monitor: true,
+  trace_enabled: true,
+  image_casual: true,
+  image_max_edge: 640,
+  image_capture_retries: 3,
+  image_followup_seconds: 600,
+  image_merge_ms: 3500,
+}
+const pictureFields = {
+  image_max_edge: ['分析图最长边', 384, 2048, '像素'],
+  image_capture_retries: ['原图重试次数', 0, 5, '次'],
+  image_merge_ms: ['图文合并等待', 500, 10000, '毫秒'],
+  image_followup_seconds: ['看图追问时长', 30, 3600, '秒'],
+} as const
 const tabs = [
   ['overview', '诊断总览', Activity],
   ['vision', '原图与视觉', ScanEye],
@@ -199,7 +214,14 @@ export function Diagnostics({ notify }: { notify: Notify }) {
       gen.current++
     }
   }, [chat, tick])
-  const diff = Object.fromEntries(Object.entries(draft).filter(([k, v]) => data?.settings[k] !== v))
+  const diff = Object.fromEntries(
+    Object.entries(draft).filter(([k, v]) => (data?.settings[k] ?? runtimeDefaults[k]) !== v),
+  )
+  const value = (key: string) => draft[key] ?? runtimeDefaults[key]
+  const invalid = Object.entries(pictureFields).find(([key, [, min, max]]) => {
+    const n = value(key)
+    return typeof n !== 'number' || !Number.isInteger(n) || n < min || n > max
+  })
   const dirty = Object.keys(diff).length > 0
   const recovery = useRecovery(chat, tab === 'overview' || tab === 'recovery')
   const updated = useRef(false)
@@ -239,7 +261,7 @@ export function Diagnostics({ notify }: { notify: Notify }) {
   }
   const move = (id: string) => setTab(id)
   const run = async (action: 'save' | 'test') => {
-    if (!data || busy || data.chat !== chat) return
+    if (!data || busy || data.chat !== chat || invalid) return
     if (
       action === 'save' &&
       draft.image_analyze &&
@@ -281,7 +303,7 @@ export function Diagnostics({ notify }: { notify: Notify }) {
       <input
         type="checkbox"
         role="switch"
-        checked={!!draft[key]}
+        checked={!!value(key)}
         onChange={(e) => set(key, e.target.checked)}
       />
     </label>
@@ -303,6 +325,37 @@ export function Diagnostics({ notify }: { notify: Notify }) {
       />
     </label>
   )
+  const pictureNumber = (key: keyof typeof pictureFields) => {
+    const [label, min, max, unit] = pictureFields[key]
+    const raw = value(key)
+    return (
+      <div className="dx-precise" key={key}>
+        <label htmlFor={'dx-' + key}>{label}</label>
+        <div>
+          <input
+            id={'dx-' + key}
+            type="number"
+            min={min}
+            max={max}
+            step={1}
+            aria-invalid={invalid?.[0] === key}
+            value={String(raw)}
+            onChange={(e) => set(key, e.target.value === '' ? '' : e.target.valueAsNumber)}
+          />
+          <span>{unit}</span>
+        </div>
+        <input
+          type="range"
+          aria-label={label + '滑块'}
+          aria-valuetext={raw + ' ' + unit}
+          min={min}
+          max={max}
+          value={Number(raw)}
+          onChange={(e) => set(key, e.target.valueAsNumber)}
+        />
+      </div>
+    )
+  }
   const a = data?.monitor.async
   const m = data?.recall?.evidence
   const ph = data?.photos
@@ -379,6 +432,14 @@ export function Diagnostics({ notify }: { notify: Notify }) {
               (stale ? ' · 刷新失败，数据可能过期' : dirty ? ' · 编辑中' : ' · 每 10 秒更新')
             : ''}
         </small>
+        <button
+          className="btn"
+          disabled={!!busy}
+          onClick={() => go('traces' + (chat ? '?chat=' + encodeURIComponent(chat) : ''))}
+        >
+          <Activity size={15} />
+          消息处理追踪
+        </button>
         <button
           className="btn"
           disabled={!!busy}
@@ -631,6 +692,11 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                           '仅处理新到达且发言人可确认的群图片。暂停接话后停止采集。',
                         )}
                         {toggle('image_analyze', '自动分析本群照片', '已保存的图片也可在照片库手动分析。')}
+                        {toggle(
+                          'image_casual',
+                          '自然看图回复',
+                          '按群聊语气回应图片，群里的接话规则仍然生效。',
+                        )}
                         <label className="dx-select">
                           分析引擎
                           <select
@@ -682,6 +748,19 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                         )}
                       </div>
                     </div>
+                    <div className="dx-picture">
+                      <h3>
+                        <Images size={17} />
+                        图片处理与追问
+                      </h3>
+                      <div className="dx-fields">
+                        {(Object.keys(pictureFields) as (keyof typeof pictureFields)[]).map(pictureNumber)}
+                      </div>
+                      <small>
+                        最长边只影响分析图，原图保留。重试设为 0
+                        时只尝试一次。图文合并用于等待补充文字，追问时长决定后续多久还能接着聊这张图。
+                      </small>
+                    </div>
                     {draft.image_engine !== 'ocr' && visionTest}
                   </>
                 )}
@@ -731,6 +810,12 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                           <Workflow size={17} />
                           本群处理队列
                         </h3>
+                        {toggle('window_monitor', '独立群窗口监听', '自动打开并监听这个群的独立窗口。')}
+                        {toggle(
+                          'trace_enabled',
+                          '记录消息处理过程',
+                          '记录阶段、发言人、耗时和结果，不记录消息正文。',
+                        )}
                         {number('async_queue_limit', '等待容量', 1, 32, '批')}
                         {number('async_queue_ttl_seconds', '排队有效期', 15, 600, '秒')}
                         {number('async_plan_timeout_seconds', '单次生成时限', 10, 180, '秒')}
@@ -791,6 +876,11 @@ export function Diagnostics({ notify }: { notify: Notify }) {
             )}
             {(tab !== 'overview' || dirty) && (
               <footer>
+                {invalid && (
+                  <p role="alert" className="dx-invalid">
+                    请在「原图与视觉」将{invalid[1][0]}设为 {invalid[1][1]} 至 {invalid[1][2]} 的整数。
+                  </p>
+                )}
                 <small>
                   {dirty
                     ? '共 ' + Object.keys(diff).length + ' 项未保存，保存后会重置本群待处理任务'
@@ -799,7 +889,11 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                 <button className="btn" disabled={!dirty || !!busy} onClick={() => setDraft(data.settings)}>
                   撤销
                 </button>
-                <button className="btn primary" disabled={!dirty || !!busy} onClick={() => run('save')}>
+                <button
+                  className="btn primary"
+                  disabled={!dirty || !!busy || !!invalid}
+                  onClick={() => run('save')}
+                >
                   <Save size={15} />
                   {busy === 'save' ? '正在保存…' : '保存本群设置'}
                 </button>

@@ -1,9 +1,9 @@
 x-agent-image: &agent-image
-  image: ${WECHAT_AGENT_IMAGE:-linux-wechat-agent:0.16.0}
+  image: ${WECHAT_AGENT_IMAGE:-linux-wechat-agent:0.17.0}
   pull_policy: never
 
 x-workspace-image: &workspace-image
-  image: ${WECHAT_WORKSPACE_IMAGE:-linux-wechat-workspace:0.16.0}
+  image: ${WECHAT_WORKSPACE_IMAGE:-linux-wechat-workspace:0.17.0}
   pull_policy: ${WECHAT_WORKSPACE_PULL_POLICY:-build}
   build:
     context: .

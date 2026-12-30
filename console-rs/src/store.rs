@@ -120,7 +120,12 @@ pub fn validate_policy(value: &Value) -> R<()> {
     let data = value.as_object().ok_or("群策略必须为对象")?;
     for (key, v) in data {
         let valid = match key.as_str() {
-            "image_capture" | "image_analyze" => v.is_boolean(),
+            "image_capture" | "image_analyze" | "image_casual" | "window_monitor"
+            | "trace_enabled" => v.is_boolean(),
+            "image_max_edge" => v.as_u64().is_some_and(|n| (384..=2048).contains(&n)),
+            "image_capture_retries" => v.as_u64().is_some_and(|n| n <= 5),
+            "image_followup_seconds" => v.as_u64().is_some_and(|n| (30..=3600).contains(&n)),
+            "image_merge_ms" => v.as_u64().is_some_and(|n| (500..=10000).contains(&n)),
             "image_engine" => matches!(v.as_str(), Some("local_vlm" | "ocr" | "custom")),
             "image_max_mb" => v.as_u64().is_some_and(|n| (1..=8).contains(&n)),
             "image_window_seconds" => v.as_u64().is_some_and(|n| (30..=300).contains(&n)),

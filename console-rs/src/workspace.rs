@@ -67,7 +67,7 @@ const REVISION_CHANGED: &str = "群成员数量或最近消息已变化，请刷
 // rooms. Only the automatic path has permission to return to a visible row,
 // without ever using search. The caller still verifies the original message.
 async fn automatic_frame(s: &Arc<App>, name: &str, window: &Value) -> R<Value> {
-    let mut frame = s.desktop.snapshot().await?;
+    let mut frame = s.desktop.delivery_snapshot(name, window).await?;
     if !window.is_u64() || frame["window_id"] != *window || crate::discovery::ambiguous(name) {
         return Err("微信窗口或群标识已变化，已保留草稿".into());
     }
@@ -96,18 +96,28 @@ pub async fn deliver(s: Arc<App>, input: Value, mode: &'static str) -> R<Value> 
 // @ was being answered. Permit only an exact append to the original transcript
 // witnessed by this room's queue. A native quote still has to prove both the
 // original author and full text in WeChat before the keyboard can be used.
-fn appended_to(original: &Value, live: &Value) -> bool {
+fn appended_to(original: &Value, live: &Value, anchor: usize) -> bool {
     let (Some(old), Some(now)) = (original["messages"].as_array(), live["messages"].as_array())
     else {
         return false;
     };
-    original["window_id"] == live["window_id"]
-        && original["active"] == live["active"]
-        && original["members"] == live["members"]
-        && !old.is_empty()
-        && now.len() > old.len()
-        && old.iter().zip(now).all(|(before, after)| {
-            before["text"] == after["text"]
+    if original["window_id"] != live["window_id"]
+        || original["active"] != live["active"]
+        || original["members"] != live["members"]
+        || old.is_empty()
+        || anchor >= old.len()
+    {
+        return false;
+    }
+    // A short detached viewport may discard old rows before the new
+    // question arrives. Require one unique overlap retaining the exact
+    // anchor, plus a separately witnessed append and a native quote.
+    let mut overlaps = (0..=anchor).filter(|&skip| {
+        let span = old.len() - skip;
+        (skip == 0 || original["detached_verified"] == true && live["detached_verified"] == true)
+            && now.len() > span
+            && old[skip..].iter().zip(now).all(|(before, after)| {
+                before["text"] == after["text"]
                 && before["kind"] == after["kind"]
                 && before["quoted_target"] == after["quoted_target"]
                 && before["quote_text"] == after["quote_text"]
@@ -116,7 +126,9 @@ fn appended_to(original: &Value, live: &Value) -> bool {
                 // changed name is never allowed; an absent name must still
                 // be certified by the native quote card.
                 && (before["sender"] == after["sender"] || text(after,"sender").is_empty())
-        })
+            })
+    });
+    overlaps.next().is_some() && overlaps.next().is_none()
 }
 
 async fn deliver_checked(
@@ -148,7 +160,7 @@ async fn deliver_checked(
         }
         automatic_frame(&s, name, &input["observed_window"]).await?
     } else {
-        s.desktop.snapshot().await?
+        s.desktop.live().await?
     };
     require(&frame, name)?;
     if text(&input, "revision") != revision(&frame) {
@@ -157,7 +169,7 @@ async fn deliver_checked(
         };
         if mode != "auto"
             || rule.chat != name
-            || !appended_to(original, &frame)
+            || !appended_to(original, &frame, turn.anchor)
             || !s.monitor.lock().await.jobs.verified(rule, &frame)
         {
             return Err(REVISION_CHANGED.into());
@@ -298,7 +310,7 @@ pub async fn open(s: &App, input: &Value) -> R<Value> {
     }
 }
 pub async fn capture(s: &App, input: &Value) -> R<Value> {
-    let frame = s.desktop.snapshot().await?;
+    let frame = s.desktop.live().await?;
     let chat = text(input, "chat");
     require(&frame, chat)?;
     if revision(&frame) != text(input, "revision") {
@@ -326,11 +338,26 @@ pub async fn capture(s: &App, input: &Value) -> R<Value> {
 
 pub async fn configure(s: &App, value: Value) -> R<Value> {
     let _lock = s.write.lock().await;
-    let r: Rule = serde_json::from_value(value["rule"].clone()).map_err(|_| "规则参数无效")?;
+    let mut r: Rule = serde_json::from_value(value["rule"].clone()).map_err(|_| "规则参数无效")?;
     r.validate()?;
+    // The runtime controls use a separate compare-and-set operation. An
+    // older settings tab must not overwrite a newer per-group runtime save.
+    if let Some(existing) = s.store.for_chat(&r.chat).await? {
+        if let Some(saved) = existing.policy.as_object() {
+            for (key, val) in saved {
+                if matches!(key.as_str(), "trace_enabled" | "window_monitor")
+                    || ["image_", "async_", "recovery_", "recall_"]
+                        .iter()
+                        .any(|p| key.starts_with(p))
+                {
+                    r.policy[key] = val.clone();
+                }
+            }
+        }
+    }
     let mut recheck = None;
     if r.mode != "off" {
-        let frame = s.desktop.snapshot().await?;
+        let frame = s.desktop.config_snapshot(&r.chat).await?;
         require(&frame, &r.chat)?;
         if r.mode == "auto" && value["confirm_chat"] != r.chat {
             return Err("开启自动发送需要输入完整群名".into());
@@ -590,6 +617,7 @@ pub(crate) async fn dispatch(s: &Arc<App>) -> R<Option<tokio::sync::oneshot::Rec
         .into_iter()
         .filter(|r| r.mode != "off" && !crate::discovery::ambiguous(&r.chat))
         .collect();
+    crate::trace::policies(&rules);
     if rules.is_empty() {
         let mut m = s.monitor.lock().await;
         m.recovery = Default::default();
@@ -661,7 +689,7 @@ pub(crate) async fn dispatch(s: &Arc<App>) -> R<Option<tokio::sync::oneshot::Rec
             m.next_poll = Some(policy::interval(&cfg));
             m.refreshed = Some(Instant::now());
         }
-        let frame = s.desktop.snapshot().await?;
+        let frame = s.desktop.config_snapshot(&rule.chat).await?;
         crate::photos::observe(s, &frame);
         (rule, frame, vec![])
     };
@@ -688,7 +716,10 @@ pub(crate) async fn dispatch(s: &Arc<App>) -> R<Option<tokio::sync::oneshot::Rec
         m.last_chat.clone_from(&rule.chat);
     }
 
-    if require(&frame, &rule.chat).is_err() || frame["editable"] != true || frame["draft"] == true {
+    if require(&frame, &rule.chat).is_err()
+        || (frame["editable"] != true && frame["detached_verified"] != true)
+        || frame["draft"] == true
+    {
         m.last = None;
         m.status = "请保持目标群打开，输入框为空".into();
         return Ok(None);
@@ -720,6 +751,11 @@ pub(crate) async fn dispatch(s: &Arc<App>) -> R<Option<tokio::sync::oneshot::Rec
             anchor: rows.len() - 1,
             transcript: rows,
         });
+    }
+    for turn in &mut turns {
+        let sender = text(&turn.newest, "sender");
+        let id = crate::trace::current(&rule.chat, sender);
+        turn.newest["trace_id"] = json!(id);
     }
     let batch = jobs::Batch {
         rule,
@@ -794,7 +830,28 @@ async fn process(s: &Arc<App>, batch: jobs::Batch) -> R<()> {
                 .to_string(),
             )
         };
-        match reply_one(s, &rule, &current, turn, epoch, recheck, request_id).await {
+        let sender = text(&turn.newest, "sender");
+        let started = Instant::now();
+        let linked = text(&turn.newest, "trace_id").to_owned();
+        let outcome = crate::trace::scope(
+            linked.clone(),
+            reply_one(s, &rule, &current, turn, epoch, recheck, request_id),
+        )
+        .await;
+        if outcome.is_err() {
+            crate::trace::scope(linked, async {
+                crate::trace::emit(
+                    &rule.chat,
+                    sender,
+                    "delivery",
+                    "error",
+                    "本轮未确认送达，检查决策、引用与投递记录，勿重复发送",
+                    started.elapsed().as_millis() as u64,
+                );
+            })
+            .await;
+        }
+        match outcome {
             Ok(Some(echo)) => echoes.push(echo),
             Ok(None) => {}
             // A duplicate body cannot be quoted. It must not suppress a
@@ -944,6 +1001,15 @@ async fn reply_one(
         .is_none()
         .then(|| (body.to_owned(), sender.to_owned()));
     let counts = s.store.receive(chat.clone(), message).await?;
+    let plan_start = Instant::now();
+    crate::trace::emit(
+        &chat,
+        sender,
+        "decision",
+        "wait",
+        "已登记收信，开始核对接话规则",
+        0,
+    );
     let mut delay = 0.;
     let checked_config;
     let mut lane = "active";
@@ -969,6 +1035,21 @@ async fn reply_one(
             result["skill_status"] = json!("skipped");
             result["reply"] = json!("这会儿好几个人一起问，表情先欠着 😄");
         }
+        let reply = result["decision"] == "reply";
+        crate::trace::emit(
+            &chat,
+            sender,
+            "decision",
+            if reply { "ok" } else { "skip" },
+            if !reply {
+                "本轮策略未触发回复"
+            } else if result["self_mention"] == true {
+                "已确认 @本人，直接回复"
+            } else {
+                "已触发本群回复策略"
+            },
+            plan_start.elapsed().as_millis() as u64,
+        );
         let mut decision = policy::decision(&result, &chat);
         quote = quote_for_turn(rule, newest, observed_tail, &decision);
         decision["message_source"] = json!(newest["message_source"].as_str().unwrap_or("desktop"));
@@ -1039,6 +1120,20 @@ async fn reply_one(
         .await?
     };
     let answer = text(&out, "text").trim();
+    crate::trace::emit(
+        &chat,
+        sender,
+        "reply",
+        if answer.is_empty() { "error" } else { "ok" },
+        if answer.is_empty() {
+            "生成结果为空"
+        } else if rule.mode != "auto" {
+            "仅保存草稿"
+        } else {
+            "已生成回复，等待投递核对"
+        },
+        plan_start.elapsed().as_millis() as u64,
+    );
     let pending = persona && rule.mode == "auto";
     let mut state = "cancelled";
     let outcome = async {
@@ -1067,12 +1162,14 @@ async fn reply_one(
                 "rule":rule,"confirmed":true,"text":answer,"checked_config":checked_config,"lane":lane,
                 "skill_id":out["skill_id"],"skill_signature":out["skill_signature"]});
             let direct=(lane=="direct").then_some((rule, frame, turn));
+            let start=Instant::now();
             let delivered=deliver_checked(s.clone(), input, "auto", direct).await?;
             if delivered["confirmed"]!=true {
                 state="uncertain";
                 return Err("自动投递未确认，请人工核对".into());
             }
             state="confirmed";
+            crate::trace::emit(&chat,sender,"delivery","ok",if delivered["confirmed_by"]=="native_quote_echo"{"微信已回显原生引用和正文"}else{"微信已回显回复正文"},start.elapsed().as_millis()as u64);
             if persona && newest["multiple_turns"]!=true {
                 crate::skills::append_sticker(s,rule,&out,&delivered,&checked_config).await;
             }

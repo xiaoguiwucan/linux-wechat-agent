@@ -263,6 +263,7 @@ function HistoryList({ page }: { page: Section }) {
             })}
           </div>
           <div className="hist-actions">
+            {page === 'logs' && <a className="btn" href="#traces"><Activity size={15}/>消息处理追踪</a>}
             <button
               className="btn"
               type="button"

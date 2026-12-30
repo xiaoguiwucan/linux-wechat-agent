@@ -1,11 +1,12 @@
 [package]
 name = "wechat-console"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2021"
 
 [dependencies]
 ab_glyph = "0.2"
 png = "0.17"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 percent-encoding = "2"
 libc = "0.2"
 base64 = "0.22"

@@ -274,7 +274,7 @@ pub async fn plan(
     let adjacent =
         live_policy(rule, recent, transcript)["followup_seconds"] == policy["followup_seconds"];
     let mut input = json!({"chat":chat,"text":body,"sender":sender,"self_mention":binding,
-        "policy":policy,"parts":newest["parts"],"merge_wait_ms":newest["merge_wait_ms"],
+        "policy":policy,"image_context":newest["image_context"],"parts":newest["parts"],"merge_wait_ms":newest["merge_wait_ms"],
         "merge_reason":newest["merge_reason"],"merge_target_ms":newest["merge_target_ms"]});
     let mut scoped = cfg.clone();
     scope::enrich(&mut scoped, &config(s)?, chat, sender, binding, body)?;

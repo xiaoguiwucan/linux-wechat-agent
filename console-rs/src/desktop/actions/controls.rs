@@ -48,6 +48,7 @@ impl Window {
             return Err("候选窗口比例无效".into());
         }
         Ok(Some(Self {
+            room: None,
             id,
             pid: Some(pid),
             rect,

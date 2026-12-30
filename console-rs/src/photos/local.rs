@@ -388,6 +388,13 @@ pub(crate) async fn recent_image(
             rows.push(id.clone());
         }
     }
+    // Only an independently verified row/author pair may select a
+    // particular original among multiple recent photos from this member.
+    if policy["image_context"].is_object() {
+        let exact = capture::followup_claim(title, sender, &policy["image_context"])?
+            .ok_or("图片尚未核验")?;
+        rows.retain(|uid| *uid == exact);
+    }
     if rows.len() != 1 {
         return Err(format!("未找到同一发言者 {seconds} 秒内唯一的图片"));
     }

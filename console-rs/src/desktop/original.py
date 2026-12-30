@@ -62,7 +62,7 @@ def historical_index(messages, proof):
     # The controller has already verified the author independently. Bind
     # that exact row using client-derived geometry AND adjacent raw labels.
     target = tuple(proof["rect"])
-    check(len(target) == 4 and target[2] >= 520 and target[3] >= 72)
+    check(len(target) == 4 and target[2] >= 180 and target[3] >= 72)
     check(0 < messages.get_child_count() <= 512)
     rows = [messages.get_child_at_index(i) for i in range(messages.get_child_count())]
     hits = [i for i, row in enumerate(rows)
@@ -83,15 +83,25 @@ def historical_index(messages, proof):
 
 def pinned(window, group, sender, timestamp, anchor):
     nodes = list(controls(window))
-    sessions, = named(nodes, ["list"], ["会话", "Chats"])
+    detached = window.get_name() not in ("微信", "WeChat")
     messages, = named(nodes, ["list"], ["消息", "Messages"])
-    session, = [n for n in children(sessions)
-                if showing(n) and n.get_state_set().contains(A.StateType.SELECTED)]
-    lines = session.get_name().strip().splitlines()
-    check(digest(lines[0].strip()) == group)
-    preview = "\n".join(lines[1:-1]).strip()
-    preview = re.sub(r"^\[[1-9]\d{0,5}条(?:未读消息)?\]\s+", "", preview)
-    author = re.fullmatch(r"([^:：\n]+)[:：][ \t　]*(.+)", preview)
+    if detached:
+        # Minimized Qt frames may disappear from the second AT-SPI connection.
+        # The Rust caller binds sender + sidebar and supplies exact row proof.
+        check(digest(window.get_name()) == group and timestamp == "history")
+    else:
+        sessions, = named(nodes, ["list"], ["会话", "Chats"])
+        session, = [n for n in children(sessions)
+                    if showing(n) and n.get_name().strip()
+                    and digest(n.get_name().strip().splitlines()[0].strip()) == group
+                    and n.get_state_set().contains(A.StateType.SELECTED)]
+        lines = session.get_name().strip().splitlines()
+        check(digest(lines[0].strip()) == group)
+        if len(lines) >= 4 and lines[-1].strip() in ("消息免打扰", "Mute Notifications", "Muted") and re.fullmatch(r"\d{1,2}:\d\d", lines[-2].strip()):
+            lines.pop()
+        preview = "\n".join(lines[1:-1]).strip()
+        preview = re.sub(r"^\[[1-9]\d{0,5}条(?:未读消息)?\]\s+", "", preview)
+        author = re.fullmatch(r"([^:：\n]+)[:：][ \t　]*(.+)", preview)
     index = messages.get_child_count()-1
     check(index >= 0)
     names = ("图片", "Image", "[图片]", "[Image]")
@@ -209,8 +219,10 @@ def run():
     os.environ["DISPLAY"] = ":"+display[1:]
     A.init()
     app, = [n for n in children(A.get_desktop(0)) if n.get_process_id() == int(pid)]
-    window, = [n for n in children(app) if showing(n)]
-    check(window.get_role_name() == "frame" and window.get_name() in ("微信", "WeChat"))
+    frames = [n for n in children(app) if showing(n)]
+    check(all(n.get_role_name() == "frame" for n in frames))
+    window, = [n for n in frames if n.get_state_set().contains(A.StateType.ACTIVE)]
+    check(window.get_name() in ("微信", "WeChat") or digest(window.get_name()) == group)
     check(window.get_state_set().contains(A.StateType.ACTIVE))
     scope = (group, sender, timestamp, anchor)
     selection = pinned(window, *scope)

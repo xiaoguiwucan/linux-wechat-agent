@@ -8,6 +8,9 @@ type R<T> = Result<T, String>;
 struct State {
     id: String,
     shared_original: Option<String>,
+    row_id: String,
+    source: Option<(Photo, CaptureProof)>,
+    shifted_id: Option<String>,
     capture_failed: bool,
     busy: bool,
     updated: Option<Instant>,
@@ -16,7 +19,7 @@ struct State {
 type Key = (String, String);
 type Ledger = HashMap<Key, State>;
 static STATE: LazyLock<Mutex<Ledger>> = LazyLock::new(Default::default);
-const MAX_WINDOW: Duration = Duration::from_secs(300);
+const MAX_WINDOW: Duration = Duration::from_secs(3600);
 
 fn register(states: &mut Ledger, key: &Key, uid: &str) -> bool {
     states.retain(|_, state| state.updated.is_some_and(|t| t.elapsed() <= MAX_WINDOW));
@@ -56,6 +59,7 @@ pub(super) fn max_bytes(policy: &Value) -> usize {
     clamp(policy, "image_max_mb", 8, 1, 8) as usize * 1_000_000
 }
 
+#[derive(Clone)]
 pub(super) struct Photo {
     pub(super) title: String,
     pub(super) sender: String,
@@ -65,9 +69,11 @@ pub(super) struct Photo {
     pub(super) anchor: String,
 }
 pub(super) fn available(frame: &Value) -> bool {
-    ["verified", "focused", "editable", "group", "logged_in"]
+    ["verified", "group", "logged_in"]
         .iter()
         .all(|k| frame[*k] == true)
+        && (frame["detached_verified"] == true
+            || (frame["focused"] == true && frame["editable"] == true))
         && ["searching", "draft", "popup", "panel_open"]
             .iter()
             .all(|k| frame[*k] == false)
@@ -140,52 +146,113 @@ impl Photo {
         }
         Ok(())
     }
-    fn matches(&self, frame: &Value) -> bool {
-        if let Some(other) = Self::parse(frame) {
-            return other.fingerprint == self.fingerprint;
-        }
-        // A command can reach WeChat while the collector waits for the desktop.
-        // The previous frame already attested the image author. Never infer
-        // authorship just from who happened to send the following text.
-        if !available(frame)
-            || frame["active"] != self.title
-            || self.anchor.is_empty()
-            || chrono::Utc::now().timestamp() - self.seen > 12
-        {
-            return false;
-        }
-        let Some(rows) = frame["messages"].as_array() else {
-            return false;
-        };
-        let Some(last) = rows.last() else {
-            return false;
-        };
-        if last["sender"] != self.sender
-            || last["kind"] != "text"
-            || last["own"] == true
-            || !crate::multichat::recent_clock(&sv(last, "time"))
-        {
-            return false;
-        }
-        let mut images = rows.iter().enumerate().rev().take(6).filter(|(_, r)| {
-            matches!(
-                r["text"].as_str(),
+}
+
+// A focus change can add or crop older rows. Match the overlapping
+// transcript immediately before a candidate, retaining picture positions,
+// but never treating an anonymous picture label as a text anchor.
+#[derive(Clone)]
+struct CaptureProof {
+    window: Option<u64>,
+    members: Option<u64>,
+    prior: Vec<String>,
+}
+impl CaptureProof {
+    fn picture(row: &Value) -> bool {
+        (row["kind"] == "image" || row["image_candidate"] == true)
+            && matches!(
+                row["text"].as_str(),
                 Some("图片" | "Image" | "[图片]" | "[Image]")
             )
+    }
+    fn history(rows: &[Value]) -> Vec<String> {
+        rows.iter()
+            .rev()
+            .take(6)
+            .map(|row| {
+                if Self::picture(row) {
+                    String::new()
+                } else if row["kind"] == "text"
+                    && row.get("quoted_target").is_none()
+                    && !matches!(
+                        row["text"].as_str(),
+                        None | Some("" | "图片" | "Image" | "[图片]" | "[Image]")
+                    )
+                {
+                    crate::store::hash(&sv(row, "text"))
+                } else {
+                    format!("#{}", crate::store::hash(&sv(row, "text")))
+                }
+            })
+            .collect()
+    }
+    fn new(frame: &Value) -> Self {
+        let rows = frame["messages"].as_array().expect("verified image row");
+        Self {
+            window: frame["window_id"].as_u64(),
+            members: frame["members"].as_u64(),
+            prior: Self::history(&rows[..rows.len() - 1]),
+        }
+    }
+    fn locate(&self, image: &Photo, frame: &Value) -> Option<usize> {
+        if !available(frame)
+            || frame["active"] != image.title
+            || self.window.is_some_and(|id| frame["window_id"] != id)
+            || self.members.is_some_and(|n| frame["members"] != n)
+        {
+            return None;
+        }
+        let rows = frame["messages"].as_array()?;
+        let last = rows.last()?;
+        let tail = Photo::parse(frame);
+        let exact = tail
+            .as_ref()
+            .is_some_and(|v| v.fingerprint == image.fingerprint);
+        if !exact
+            && (chrono::Utc::now().timestamp() - image.seen > 12
+                || last["own"] == true
+                || sv(last, "sender").is_empty()
+                || !crate::multichat::recent_clock(&sv(last, "time")))
+        {
+            return None;
+        }
+        let mut hits = rows.iter().enumerate().rev().take(8).filter(|(i, row)| {
+            if !Self::picture(row)
+                || row.get("quoted_target").is_some()
+                || row["own"] == true
+                || (!sv(row, "sender").is_empty() && row["sender"] != image.sender)
+            {
+                return false;
+            }
+            let at_tail = *i + 1 == rows.len();
+            if at_tail
+                && tail
+                    .as_ref()
+                    .is_none_or(|p| p.sender != image.sender || p.time != image.time)
+            {
+                return false;
+            }
+            let before = Self::history(&rows[..*i]);
+            let n = self.prior.len().min(before.len());
+            if self.prior[..n] != before[..n] {
+                return false;
+            }
+            if at_tail && exact {
+                // A repeated anonymous run with no visible text cannot
+                // distinguish an additional same-minute picture from a crop.
+                return n == 0 || before[..n].iter().any(|v| !v.is_empty());
+            }
+            let anchors = before[..n]
+                .iter()
+                .filter(|s| !s.is_empty() && !s.starts_with('#'))
+                .count();
+            if last["sender"] != image.sender {
+                return self.window.is_some() && self.members.is_some() && anchors >= 2;
+            }
+            anchors >= 1
         });
-        let Some((i, r)) = images.next() else {
-            return false;
-        };
-        i > 0
-            && i + 1 < rows.len()
-            && images.next().is_none()
-            && r.get("quoted_target").is_none()
-            && r["own"] != true
-            && (sv(r, "sender").is_empty() || r["sender"] == self.sender)
-            && rows[i - 1]["text"]
-                .as_str()
-                .is_some_and(|s| crate::store::hash(s) == self.anchor)
-            && rows[i + 1..].iter().all(|row| row["kind"] == "text")
+        let (i, _) = hits.next()?;
+        hits.next().is_none().then_some(i)
     }
 }
 
@@ -234,30 +301,163 @@ pub(crate) fn confirm_selection(
 }
 
 pub(super) fn busy(title: &str) -> bool {
+    capture_pending(title, "")
+}
+pub(crate) fn capture_pending(title: &str, sender: &str) -> bool {
     STATE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .any(|((group, _), s)| {
-            group == title && s.busy && s.updated.is_some_and(|t| t.elapsed() <= MAX_WINDOW)
+        .any(|((group, who), s)| {
+            group == title
+                && (sender.is_empty() || sender == who)
+                && s.busy
+                && s.updated.is_some_and(|t| t.elapsed() <= MAX_WINDOW)
         })
+}
+fn witness(states: &Ledger, title: &str, row_id: &str) -> Option<String> {
+    let mut found = states.iter().filter(|((group, _), s)| {
+        group == title
+            && !row_id.is_empty()
+            && s.row_id == row_id
+            && !s.capture_failed
+            && s.updated.is_some_and(|t| t.elapsed() <= MAX_WINDOW)
+    });
+    let ((_, who), _) = found.next()?;
+    found.next().is_none().then(|| who.clone())
+}
+// When the first text after a photo arrives Qt can replace the exact
+// timestamp with the preceding divider. A replacement ID may be linked
+// only to a previously verified tail in the same window and transcript.
+fn owner(states: &mut Ledger, frame: &Value, index: usize) -> Option<String> {
+    let rows = frame["messages"].as_array()?;
+    let row = rows.get(index)?;
+    if row["own"] == true || row.get("quoted_target").is_some() {
+        return None;
+    }
+    let id = crate::recovery::image_uid(frame, index)?;
+    let title = sv(frame, "active");
+    if let Some(who) = witness(states, &title, &id) {
+        return (sv(row, "sender").is_empty() || row["sender"] == who).then_some(who);
+    }
+    if !available(frame)
+        || index + 1 >= rows.len()
+        || rows.len() - index > 6
+        || states
+            .iter()
+            .any(|((group, _), s)| group == &title && s.row_id == id)
+    {
+        return None;
+    }
+    let mut candidates = states.iter_mut().filter(|((group, _), s)| {
+        group == &title
+            && s.updated
+                .is_some_and(|t| t.elapsed() <= Duration::from_secs(12))
+            && s.source.as_ref().is_some_and(|(image, proof)| {
+                proof.window.is_some()
+                    && proof.members.is_some()
+                    && proof.locate(image, frame) == Some(index)
+            })
+    });
+    let ((_, who), candidate) = candidates.next()?;
+    if candidates.next().is_some()
+        || candidate.capture_failed
+        || candidate.shifted_id.as_ref().is_some_and(|v| v != &id)
+        || (!sv(row, "sender").is_empty() && row["sender"] != *who)
+        || rows.last()?["sender"] != *who
+        || !crate::multichat::recent_clock(&sv(rows.last()?, "time"))
+        || rows[index + 1..].iter().any(|r| {
+            r["kind"] != "text"
+                || r["own"] == true
+                || r.get("quoted_target").is_some()
+                || (!sv(r, "sender").is_empty() && r["sender"] != *who)
+        })
+    {
+        return None;
+    }
+    candidate.shifted_id = Some(id);
+    Some(who.clone())
+}
+
+pub(crate) fn image_witness(frame: &Value, index: usize) -> Option<String> {
+    owner(
+        &mut STATE.lock().unwrap_or_else(|e| e.into_inner()),
+        frame,
+        index,
+    )
+}
+
+// A newer failed or pending claim must never fall back to an older photo.
+pub(crate) fn followup_claim(title: &str, sender: &str, context: &Value) -> R<Option<String>> {
+    let states = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let s = latest(&states, &(title.to_owned(), sender.to_owned()));
+    if context.is_object()
+        && (context["sender"] != sender
+            || sv(context, "uid").is_empty()
+            || s.is_none_or(|v| {
+                context["uid"] != v.row_id && v.shifted_id.as_deref() != context["uid"].as_str()
+            }))
+    {
+        return Err("图片行或发言人已变化".into());
+    }
+    match s {
+        Some(v) if v.capture_failed || v.busy => Err("最近图片暂未完成核验".into()),
+        Some(v) => Ok(Some(v.shared_original.as_ref().unwrap_or(&v.id).clone())),
+        None => Ok(None),
+    }
 }
 
 pub(crate) fn observe(s: &Arc<crate::App>, frame: &Value) {
+    if frame["detached"].as_array().is_some_and(|rooms| {
+        rooms
+            .iter()
+            .any(|v| v["active"] == frame["active"] && v["detached_verified"] == true)
+    }) {
+        return;
+    }
     let Some(image) = Photo::parse(frame) else {
         return;
     };
+    let proof = CaptureProof::new(frame);
     let uid = image.uid();
     let key = (image.title.clone(), image.sender.clone());
+    let row_id = frame["messages"]
+        .as_array()
+        .and_then(|rows| rows.len().checked_sub(1))
+        .and_then(|index| crate::recovery::image_uid(frame, index))
+        .unwrap_or_default();
     {
         let mut states = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if !row_id.is_empty() && latest(&states, &key).is_some_and(|v| v.row_id == row_id) {
+            return;
+        }
         if !register(&mut states, &key, &uid) {
             return;
         }
+        if let Some(v) = states.get_mut(&key) {
+            v.row_id = row_id;
+            v.source = Some((image.clone(), proof.clone()));
+        }
     }
     let app = Arc::clone(s);
-    tokio::spawn(async move {
-        let result = process(&app, &image).await;
+    let trace_id = crate::trace::current(&image.title, &image.sender);
+    tokio::spawn(crate::trace::scope(trace_id, async move {
+        let t = Instant::now();
+        let result = with_retry(&app, &image, &proof).await;
+        let (status, detail) = match &result {
+            Ok(Some(_)) => ("ok", "微信原图已核验入库"),
+            Ok(None) => ("skip", "已有原图或已被新消息取代"),
+            Err(e) if temporary(e) => ("error", e.as_str()),
+            Err(_) => ("error", "本次原图未完成核验，禁止沿用旧图片"),
+        };
+        crate::trace::emit(
+            &image.title,
+            &image.sender,
+            "capture",
+            status,
+            detail,
+            t.elapsed().as_millis() as u64,
+        );
         {
             let mut states = STATE.lock().unwrap_or_else(|e| e.into_inner());
             finish(&mut states, &key, &uid, result.as_ref().err().cloned());
@@ -274,7 +474,7 @@ pub(crate) fn observe(s: &Arc<crate::App>, frame: &Value) {
                 }
             }
         }
-    });
+    }));
 }
 
 pub(super) static JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
@@ -302,7 +502,66 @@ pub(super) fn authorize(config: &Value, rule: &crate::store::Rule, image: &Photo
     Ok(())
 }
 
-async fn process(s: &crate::App, image: &Photo) -> R<Option<String>> {
+fn temporary(reason: &str) -> bool {
+    matches!(
+        reason,
+        "微信有弹窗，请处理后重试"
+            | "微信窗口没有获得焦点，请先打开微信桌面"
+            | "Pelorus 连接失败或超时"
+            | "微信窗口未能置前"
+            | "微信未显示可核验的图片另存为菜单"
+            | "无法核对微信另存为控件"
+            | "微信未能导出完整图片，请检查桌面状态"
+            | "群目录尚未就绪"
+            | "图片暂未就绪"
+    )
+}
+async fn with_retry(s: &crate::App, image: &Photo, proof: &CaptureProof) -> R<Option<String>> {
+    let Some(rule) = s.store.for_chat(&image.title).await?.filter(enabled) else {
+        return Ok(None);
+    };
+    crate::trace::emit(
+        &image.title,
+        &image.sender,
+        "capture",
+        "wait",
+        "等待核对微信原图",
+        0,
+    );
+    let retries = clamp(&rule.policy, "image_capture_retries", 3, 0, 5);
+    let start = Instant::now();
+    for attempt in 0..=retries {
+        if !current(image) {
+            return Ok(None);
+        }
+        match process(s, image, &rule, proof).await {
+            Err(error)
+                if temporary(&error)
+                    && attempt < retries
+                    && start.elapsed() < Duration::from_secs(12) =>
+            {
+                crate::trace::emit(
+                    &image.title,
+                    &image.sender,
+                    "capture",
+                    "wait",
+                    &format!("第 {} 次重试，{error}", attempt + 1),
+                    start.elapsed().as_millis() as u64,
+                );
+                tokio::time::sleep(Duration::from_millis(420 << attempt.min(3))).await;
+            }
+            other => return other,
+        }
+    }
+    Err("图片导出未成功".to_owned())
+}
+
+async fn process(
+    s: &crate::App,
+    image: &Photo,
+    initial: &crate::store::Rule,
+    proof: &CaptureProof,
+) -> R<Option<String>> {
     let chat;
     let uid = image.uid();
     {
@@ -315,6 +574,9 @@ async fn process(s: &crate::App, image: &Photo) -> R<Option<String>> {
         let Some(rule) = s.store.for_chat(&image.title).await?.filter(enabled) else {
             return Ok(None);
         };
+        if json!(rule) != json!(initial) {
+            return Err("群配置已变化，停止采集".into());
+        }
         authorize(&s.models.settings()?, &rule, image)?;
         chat = crate::scope::group_id(&image.title)?;
         if chat != crate::maintenance::workspace_id(&image.title) {
@@ -322,15 +584,11 @@ async fn process(s: &crate::App, image: &Photo) -> R<Option<String>> {
         }
         let db = mem_db(&chat)?.ok_or("群目录尚未就绪")?;
         image.verify_member(&db, &chat)?;
-        if db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM messages WHERE message_uid=?1 AND chat_username=?2)",
-                params![uid, chat],
-                |r| r.get::<_, bool>(0),
-            )
-            .map_err(db_err)?
-        {
-            return Ok(None);
+        if let Some((_, owner)) = local::verified_history(&crate::runtime(), &db, &chat, &uid)? {
+            if owner != image.sender {
+                return Err("已有原图归属不符".into());
+            }
+            return Ok(Some(chat));
         }
         drop(db);
         let bytes = s
@@ -341,7 +599,7 @@ async fn process(s: &crate::App, image: &Photo) -> R<Option<String>> {
                 &image.time,
                 &image.anchor,
                 max_bytes(&rule.policy),
-                |v| image.matches(v),
+                |v| proof.locate(image, v),
             )
             .await?;
         if !current(image) {
@@ -462,6 +720,38 @@ pub(crate) fn diagnostics(title: &str) -> Value {
 mod tests {
     use super::*;
     #[test]
+    fn retry_only_transient_and_witness_does_not_cross_senders() {
+        for e in [
+            "微信有弹窗，请处理后重试",
+            "微信窗口没有获得焦点，请先打开微信桌面",
+            "微信未显示可核验的图片另存为菜单",
+            "微信未能导出完整图片，请检查桌面状态",
+        ] {
+            assert!(temporary(e))
+        }
+        for e in [
+            "微信图片超过本群限制",
+            "无法核对唯一发言人，请同步本群成员",
+            "群、作者或图片行已变化，已丢弃",
+            "输入框已有草稿",
+        ] {
+            assert!(!temporary(e))
+        }
+        let mut states = Ledger::default();
+        for n in ["甲", "乙"] {
+            let key = ("群".to_owned(), n.to_owned());
+            register(&mut states, &key, n);
+            states.get_mut(&key).unwrap().row_id = "row".to_owned();
+            if n == "甲" {
+                assert_eq!(witness(&states, "群", "row").as_deref(), Some("甲"))
+            }
+        }
+        assert!(witness(&states, "群", "row").is_none());
+        assert!(witness(&states, "别群", "row").is_none());
+        assert!(witness(&states, "群", "other").is_none());
+    }
+
+    #[test]
     fn capture_requires_explicit_active_policy_and_fresh_bound_incoming_row() {
         let mut r = crate::store::Rule {
             mode: "auto".into(),
@@ -486,19 +776,74 @@ mod tests {
         let frame = json!({"active":"值班群","verified":true,"focused":true,"editable":true,"group":true,"logged_in":true,"searching":false,"draft":false,"popup":false,"panel_open":false,
             "messages":[{"text":"最近一条","kind":"text"},{"kind":"image","text":"[图片]","time":time,"sender":"小明"}]});
         let image = Photo::parse(&frame).unwrap();
-        assert!(image.matches(&frame));
-        let mut follow = frame.clone();
-        follow["messages"][1] = json!({"kind":"text","text":"图片","sender":""});
+        let proof = CaptureProof::new(&frame);
+        let matches = |f: &Value| proof.locate(&image, f).is_some();
+        assert!(matches(&frame));
+        let mut background = frame.clone();
+        background["focused"] = json!(false);
+        background["editable"] = json!(false);
+        assert!(!matches(&background));
+        background["detached_verified"] = json!(true);
+        assert!(matches(&background));
+        background["draft"] = json!(true);
+        assert!(!matches(&background));
+        let mut original = frame.clone();
+        original["window_id"] = json!(52);
+        original["members"] = json!(10);
+        let mut many = original.clone();
+        many["messages"] = json!([{"kind":"text","text":"顶部"},{"kind":"text","text":"前文"},{"kind":"text","text":"锚点"},
+            {"kind":"text","text":"图片","image_candidate":true},
+            {"kind":"image","text":"[图片]","sender":"小明","time":time}]);
+        let target = Photo::parse(&many).unwrap();
+        let pin = CaptureProof::new(&many);
+        many["messages"].as_array_mut().unwrap().remove(0);
+        assert_eq!(pin.locate(&target, &many), Some(3));
+        many["messages"][3] = json!({"kind":"text","text":"图片","image_candidate":true});
+        many["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"kind":"text","text":"看下","sender":"小明","time":time}));
+        assert_eq!(pin.locate(&target, &many), Some(3));
+        let mut multi_ledger = Ledger::default();
+        let key = (target.title.clone(), target.sender.clone());
+        register(&mut multi_ledger, &key, &target.uid());
+        multi_ledger.get_mut(&key).unwrap().source = Some((target.clone(), pin.clone()));
+        assert_eq!(owner(&mut multi_ledger, &many, 3), Some("小明".to_owned()));
+        assert!(owner(&mut multi_ledger, &many, 2).is_none());
+        many["messages"][4]["sender"] = json!("另一人");
+        assert!(owner(&mut multi_ledger, &many, 3).is_none());
+        assert_eq!(pin.locate(&target, &many), Some(3));
+        many["messages"][3]["sender"] = json!("另一人");
+        assert_eq!(pin.locate(&target, &many), None);
+        many["messages"][3]["sender"] = json!("");
+        many["messages"].as_array_mut().unwrap().drain(0..2);
+        assert_eq!(pin.locate(&target, &many), None);
+        let mut states = Ledger::default();
+        let key = (image.title.clone(), image.sender.clone());
+        register(&mut states, &key, &image.uid());
+        let v = states.get_mut(&key).unwrap();
+        v.row_id = crate::recovery::image_uid(&original, 1).unwrap();
+        v.source = Some((image.clone(), CaptureProof::new(&original)));
+        let mut follow = original.clone();
+        follow["messages"][1] =
+            json!({"kind":"text","text":"图片","sender":"","image_candidate":true});
         follow["messages"]
             .as_array_mut()
             .unwrap()
             .push(json!({"kind":"text","text":"看图","sender":"小明","time":time}));
-        assert!(image.matches(&follow));
+        assert!(matches(&follow));
+        follow["messages"][1]["image_candidate"] = json!(true);
+        follow["messages"][1]["time"] = json!("2000年1月1日 11:22");
+        assert_eq!(owner(&mut states, &follow, 1), Some(image.sender.clone()));
+        follow["window_id"] = json!(53);
+        assert!(owner(&mut states, &follow, 1).is_none());
+        follow["window_id"] = json!(52);
         follow["messages"][2]["sender"] = json!("小李");
-        assert!(!image.matches(&follow));
+        assert!(!matches(&follow));
+        assert!(owner(&mut states, &follow, 1).is_none());
         follow["messages"][2]["sender"] = json!("小明");
         follow["messages"][0]["text"] = json!("不同前文");
-        assert!(!image.matches(&follow));
+        assert!(!matches(&follow));
         for (key, val) in [
             ("draft", json!(true)),
             ("popup", json!(true)),
@@ -507,7 +852,7 @@ mod tests {
         ] {
             let mut changed = frame.clone();
             changed[key] = val;
-            assert!(!image.matches(&changed));
+            assert!(!matches(&changed));
         }
         for (key, val) in [
             ("sender", json!("小李")),
@@ -519,7 +864,7 @@ mod tests {
         ] {
             let mut changed = frame.clone();
             changed["messages"][1][key] = val;
-            assert!(!image.matches(&changed));
+            assert!(!matches(&changed));
         }
     }
     #[test]

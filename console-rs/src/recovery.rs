@@ -60,7 +60,16 @@ impl Sample {
             window: frame["window_id"]
                 .as_u64()
                 .filter(|_| frame["signed_out"] != true && frame["logged_in"] == true),
-            safe: frame["switchable"] == true && frame["draft"] == false,
+            safe: frame["draft"] == false
+                && frame["popup"] != true
+                && (frame["switchable"] == true
+                    || frame["detached"].as_array().is_some_and(|a| {
+                        a.iter().any(|r| {
+                            r["detached_verified"] == true
+                                && r["draft"] == false
+                                && r["panel_open"] == false
+                        })
+                    })),
             sessions: frame["sessions"].as_array().cloned().unwrap_or_default(),
         }
     }
@@ -225,6 +234,28 @@ async fn inspect(s: &App, t: &Ticket, rules: &[Rule]) -> R<Option<Selection>> {
         return Ok(None);
     };
     let frame = s.desktop.snapshot().await?;
+    if rules
+        .iter()
+        .any(|r| r.chat == t.name && r.policy["window_monitor"] != false)
+        && !crate::discovery::ambiguous(&t.name)
+        && frame["popup"] != true
+        && !s.monitor.lock().await.reserved(&frame, rules)
+    {
+        let room = s.desktop.room_snapshot(&t.name).await?;
+        if room["detached_verified"] == true {
+            if room["draft"] != false
+                || room["popup"] != false
+                || room["panel_open"] != false
+                || room["searching"] != false
+            {
+                return Ok(None);
+            }
+            return Ok(Some(Selection {
+                frame: room,
+                origin: None,
+            }));
+        }
+    }
     if frame["switchable"] != true || frame["draft"] != false || frame["panel_open"] == true {
         return Ok(None);
     }

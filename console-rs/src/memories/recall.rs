@@ -32,6 +32,9 @@ struct Query {
     now: i64,
     days: i64,
     image_window: i64,
+    current_photo: Option<String>,
+    photo_blocked: bool,
+    paired: bool,
     half_life: f64,
     min_confidence: f64,
     min_score: u64,
@@ -54,7 +57,19 @@ impl Query {
         .into_iter()
         .filter_map(|(kind, key)| (cfg[key] != false).then_some(kind))
         .collect();
+        let paired = input["image_context"].is_object();
+        let claim = crate::photos::followup_claim(
+            &sv(&input["chat"]),
+            &sv(&input["sender"]),
+            &input["image_context"],
+        );
+        let photo_blocked = claim.is_err()
+            || (paired
+                && (cfg["image_casual"] == false || input["sender"] != cfg["recall_sender"]));
         Self {
+            paired,
+            photo_blocked,
+            current_photo: claim.ok().flatten(),
             chat: sv(&cfg["recall_chat_id"]),
             sender: sv(&cfg["recall_sender"]),
             body: clip(body, 256),
@@ -62,10 +77,10 @@ impl Query {
             now,
             sources,
             days: cfg["recall_days"].as_i64().unwrap_or(30).clamp(1, 365),
-            image_window: cfg["image_window_seconds"]
+            image_window: cfg["image_followup_seconds"]
                 .as_i64()
-                .unwrap_or(120)
-                .clamp(30, 300),
+                .unwrap_or(600)
+                .clamp(30, 3600),
             half_life: cfg["recall_half_life_days"]
                 .as_u64()
                 .unwrap_or(14)
@@ -93,6 +108,19 @@ pub(crate) async fn recall(cfg: &mut Value, input: &Value, d: &Value) -> Value {
     cfg["recall_ranked"] = json!(false);
     let enabled = cfg["recall_enabled"] != false;
     let report = |status: &str, reason: &str, items: Vec<Value>| {
+        let level = match status {
+            "hit" => "ok",
+            "unavailable" => "error",
+            _ => "skip",
+        };
+        crate::trace::emit(
+            &sv(&input["chat"]),
+            &sv(&input["sender"]),
+            "recall",
+            level,
+            reason,
+            start.elapsed().as_millis() as u64,
+        );
         json!({
             "status":status,"enabled":enabled,"reason":reason,"count":items.len(),"items":items,
             "elapsed_ms":start.elapsed().as_millis()
@@ -173,6 +201,9 @@ fn ids(raw: &str) -> Vec<String> {
 // Count originals, including pending analyses, before inspecting the cache.
 fn image_followup(body: &str) -> bool {
     let text = body.trim();
+    if crate::photos::visual_detail(text) {
+        return true;
+    }
     text.chars().count() <= 48
         && [
             "这是啥",
@@ -193,6 +224,19 @@ fn image_followup(body: &str) -> bool {
             "图上",
             "图中",
             "图片里",
+            "刚才那张",
+            "刚刚那张",
+            "刚才那只",
+            "刚刚那只",
+            "它吃什么",
+            "它会咬",
+            "这是什么牌子",
+            "这张拍",
+            "图里的",
+            "这张里",
+            "图上的",
+            "刚发的图",
+            "刚发的照片",
         ]
         .iter()
         .any(|cue| text.contains(cue))
@@ -200,17 +244,22 @@ fn image_followup(body: &str) -> bool {
 fn nearby_photo(store: &Connection, q: &Query) -> rusqlite::Result<Option<String>> {
     if !crate::maintenance::is_workspace(&q.chat)
         || !q.sources.contains("image")
-        || !image_followup(&q.body)
+        || q.photo_blocked
+        || !(q.paired || image_followup(&q.body))
     {
         return Ok(None);
     }
-    store.query_row(
+    // Only a currently paired message can disambiguate two nearby
+    // photos. An unqualified follow-up still requires a unique candidate.
+    let paired = q.current_photo.as_deref().filter(|_| q.paired);
+    let id:Option<String>=store.query_row(
         "SELECT CASE WHEN COUNT(*)=1 THEN MAX(message_uid) END FROM messages
         WHERE chat_username=?1 AND sender_display_name=?2 AND type_label='image'
-        AND source_message_db='wechat_capture' AND create_time BETWEEN ?3 AND ?4",
-        params![q.chat, q.sender, q.now - q.image_window, q.now],
+        AND source_message_db='wechat_capture' AND create_time BETWEEN ?3 AND ?4 AND (?5 IS NULL OR message_uid=?5)",
+        params![q.chat, q.sender, q.now - q.image_window, q.now,paired],
         |r| r.get(0),
-    )
+    )?;
+    Ok(id.filter(|uid| q.current_photo.as_ref().is_none_or(|v| v == uid)))
 }
 
 fn retrieve(ai: &Connection, store: &Connection, q: &Query) -> ResultList {
@@ -549,10 +598,16 @@ fn rank_with_photo(q: &Query, pool: Vec<Candidate>, nearby: Option<&str>) -> (St
             && ["图片", "照片", "截图"].iter().any(|s| q.body.contains(s)));
     let mut ranked = vec![];
     for item in pool {
+        if item.kind == "image"
+            && (q.paired || (image_followup(&q.body) && !picture_request))
+            && Some(item.id.as_str()) != nearby
+        {
+            continue;
+        }
         let text = canonical(&item.text);
         let matched = keys.iter().filter(|s| text.contains(*s)).count();
         let (relevance, reason) = if item.kind == "image" && Some(item.id.as_str()) == nearby {
-            (0.96, "同群同一发言者在图片关联时间内只有一张已核实的图片")
+            (0.96, "已核实同群同一发言者在关联时间内的图片")
         } else if item.kind == "group" && group_recall(&q.body) {
             (0.95, "明确回顾本群，已核对消息时间")
         } else if matched > 0 {
@@ -685,6 +740,18 @@ mod tests {
             .execute("UPDATE messages SET source_message_db='wechat_capture'", [])
             .unwrap();
         assert!(retrieve(&ai, &source, &q).unwrap().0.contains("大狗"));
+        q.body = "她穿的什么颜色？".into();
+        ai.execute(
+            "UPDATE image_understanding_cache SET summary='一名穿黄上衣的女性' ",
+            [],
+        )
+        .unwrap();
+        assert!(retrieve(&ai, &source, &q).unwrap().0.contains("黄上衣"));
+        ai.execute(
+            "UPDATE image_understanding_cache SET summary='户外有一只大狗'",
+            [],
+        )
+        .unwrap();
         q.image_window = 59;
         assert!(retrieve(&ai, &source, &q).unwrap().1.is_empty());
         q.image_window = 120;
@@ -709,6 +776,34 @@ mod tests {
         q.sender = "其他成员".into();
         assert!(retrieve(&ai, &source, &q).unwrap().1.is_empty());
     }
+    #[test]
+    fn photo_claim_does_not_fall_back_or_echo_a_different_image() {
+        let (_tmp, ai, source, mut q) = setup();
+        q.sources.retain(|k| *k == "image");
+        q.body = "刚才那只是什么".into();
+        for (id, ts, desc) in [("first", 410, "第一张猫"), ("second", 300, "第二张狗")] {
+            message(&source, &q, id, "image", "[图片]", ts);
+            ai.execute("INSERT INTO image_understanding_cache(cache_key,message_uid,chat_username,summary,created_at,updated_at)
+                 VALUES(?1,?1,?2,?3,'','')",params![id,q.chat,desc]).unwrap();
+        }
+        source
+            .execute("UPDATE messages SET source_message_db='wechat_capture'", [])
+            .unwrap();
+        assert!(retrieve(&ai, &source, &q).unwrap().1.is_empty());
+        q.current_photo = Some("second".into());
+        q.paired = true;
+        let answer = retrieve(&ai, &source, &q).unwrap().0;
+        assert!(answer.contains("第二张狗") && !answer.contains("第一张猫"));
+        q.image_window = 180;
+        assert!(retrieve(&ai, &source, &q).unwrap().1.is_empty());
+        q.image_window = 600;
+        q.photo_blocked = true;
+        assert!(retrieve(&ai, &source, &q).unwrap().1.is_empty());
+        q.photo_blocked = false;
+        q.sender = "别人".into();
+        assert!(retrieve(&ai, &source, &q).unwrap().1.is_empty());
+    }
+
     #[test]
     fn recall_rechecks_speaker_chat_current_message_and_captured_photos() {
         let (root, ai, source, mut q) = setup();

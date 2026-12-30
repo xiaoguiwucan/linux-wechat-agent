@@ -97,9 +97,13 @@ def children(node, limit):
 
 
 def find_list(app):
-    frame, = (n for n in children(app, 32) if n and n.get_role_name() == "frame"
-              and n.get_state_set().contains(Atspi.StateType.SHOWING))
-    todo, found = [frame], []
+    # Detached rooms are also visible frames of this WeChat process.
+    # Only the main frame may provide the sidebar. Qt may omit its
+    # accessible name when minimized. Never walk detached chat histories.
+    todo = [n for n in children(app, 32) if n and n.get_role_name() == "frame"
+            and (n.get_name() or "") in ("微信", "WeChat", "")
+            and n.get_state_set().contains(Atspi.StateType.SHOWING)]
+    found = []
     for _ in range(900):
         if not todo:
             item, = found
@@ -110,7 +114,7 @@ def find_list(app):
             if node.get_name() in ("会话", "会话列表", "聊天列表", "Chats", "Conversations"):
                 found.append(node)
         elif role in ("panel", "frame", "filler", "split pane", "layered pane", "root pane", "section"):
-            todo.extend(n for n in children(node, 64) if n)
+            todo.extend(n for n in children(node, 64) if n and n.get_state_set().contains(Atspi.StateType.SHOWING))
     raise ValueError("layout")
 
 

@@ -83,6 +83,13 @@ impl Frame {
             && self.editor_text.as_deref() == Some("")
             && self.send_enabled == Some(false)
     }
+    pub(in crate::desktop) fn author_of_card(&self, body: &str) -> Option<String> {
+        let s = self.quote_label.as_deref()?.strip_prefix("引用 ")?;
+        let author = [" 的消息 : ", " 的消息 ： "]
+            .iter()
+            .find_map(|sep| s.strip_suffix(body)?.strip_suffix(sep))?;
+        (super::valid_sender(author) && self.remove_point().is_some()).then(|| author.to_owned())
+    }
     pub(in crate::desktop) fn remove_point(&self) -> Option<[i64; 2]> {
         self.quote_remove
             .filter(|_| self.editor_text.as_deref() == Some("") && self.send_enabled == Some(false))

@@ -302,6 +302,12 @@ pub(super) fn writer_input(cfg: &Value, input: &Value, d: &Value, seed: &[u8; 16
         clip(text(cfg,"instruction"),1200),context(&cfg["style_prompt"]),personality(cfg,sender,seed),
         response_scope(body),super::natural::instruction(cfg,input,d),clip(text(cfg,"safety_policy"),1000)
     );
+    if cfg["natural_voice"] != false
+        && cfg["image_casual"] != false
+        && (input["image_context"].is_object() || cfg["recall_ranked"] == true)
+    {
+        system.push_str("\n聊图片时只答群友这次问的细节，像在群里一起看图。泛问就用一句短话点出主体和正在做的事。追问颜色、动作、文字时直接说答案，只说这次新增的信息，别从头介绍整张图，不用“就是一张”“画面里一位女性”“前面说的就是”等图注或纠正对方的套话。看不清的字、平台、身份和关系不猜，不硬加笑话或反问。");
+    }
     if cfg["natural_voice"] != false {
         match text(d, "atmosphere") {
             "busy" => {

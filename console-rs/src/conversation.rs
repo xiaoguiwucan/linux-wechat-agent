@@ -450,6 +450,17 @@ fn local(cfg: &Value, input: &Value) -> Value {
     } else {
         turn.relation(cfg, body)
     };
+    let rel = if rel != Relation::Same
+        && !task_transition
+        && turn.link == Link::Answered
+        && !current.public
+        && !language::public_help(body)
+        && crate::photos::visual_followup(cfg, input)
+    {
+        Relation::Same
+    } else {
+        rel
+    };
     let social = turn.social_turn(cfg, body);
     let continuing = rel == Relation::Same || social || task_transition;
     let pending_help = continuing && turn.link == Link::PendingGroup;

@@ -1,7 +1,9 @@
 mod capture;
 mod history;
 mod local;
-pub(crate) use capture::{confirm_selection, diagnostics, observe};
+pub(crate) use capture::{
+    capture_pending, confirm_selection, diagnostics, followup_claim, image_witness, observe,
+};
 pub(crate) use history::{backfill, history_stored};
 pub(crate) use local::{gallery_path, ocr, recent_image, stored_image, use_local_ocr};
 use rusqlite::types::{Value as Sv, ValueRef};
@@ -363,6 +365,176 @@ fn public(v: &Value) -> Value {
     }
     v
 }
+// A short question can refer to a feature omitted from the last spoken
+// reply. Do not interpret unrelated questions as requests to see a photo.
+pub(crate) fn visual_detail(body: &str) -> bool {
+    let t = body.trim();
+    if t.chars().count() > 48
+        || t.contains(['@', '＠'])
+        || [
+            "换个话题",
+            "另外问",
+            "不说这个",
+            "题外话",
+            "明天",
+            "今天穿",
+            "我穿",
+            "穿什么好",
+            "你觉得我",
+            "我买",
+            "大家",
+            "你们",
+        ]
+        .iter()
+        .any(|v| t.contains(v))
+    {
+        return false;
+    }
+    let asks = [
+        "吗",
+        "呢",
+        "什么",
+        "啥",
+        "哪",
+        "几",
+        "有没",
+        "怎么",
+        "？",
+        "?",
+        "是男是女",
+        "多大",
+    ]
+    .iter()
+    .any(|v| t.contains(v));
+    let points = [
+        "他", "她", "它", "这", "那", "图", "上面", "里面", "左边", "右边", "背景", "衣服", "上衣",
+        "裤子", "裙子", "鞋子", "手里", "头发", "帽子", "屏幕",
+    ]
+    .iter()
+    .any(|v| t.contains(v));
+    let feature = [
+        "颜色",
+        "啥色",
+        "什么色",
+        "穿",
+        "戴",
+        "拿着",
+        "手里",
+        "头发",
+        "衣服",
+        "帽子",
+        "写着",
+        "写的",
+        "文字",
+        "几个",
+        "几个人",
+        "几只",
+        "背景",
+        "左边",
+        "右边",
+        "在干嘛",
+        "在干什么",
+        "在做什么",
+        "表情",
+        "动作",
+        "品种",
+    ]
+    .iter()
+    .any(|v| t.contains(v));
+    asks && ((points && feature)
+        || ["什么颜色", "啥颜色", "啥色", "什么色"]
+            .iter()
+            .any(|v| t.trim_end_matches(['呢', '呀', '啊', '?', '？']) == *v))
+}
+
+fn caption_evidence(
+    store: &Connection,
+    ai: &Connection,
+    chat: &str,
+    sender: &str,
+    range: std::ops::RangeInclusive<i64>,
+    expected: Option<&str>,
+) -> rusqlite::Result<bool> {
+    let mut q = store.prepare(
+        "SELECT message_uid,content_sha256 FROM messages
+        WHERE chat_username=?1 AND sender_display_name=?2 AND source_message_db='wechat_capture'
+        AND type_label='image' AND create_time BETWEEN ?3 AND ?4 LIMIT 2",
+    )?;
+    let mut rows = q.query(params![chat, sender, range.start(), range.end()])?;
+    let Some(row) = rows.next()? else {
+        return Ok(false);
+    };
+    let (id, sha) = (txt(row, 0), txt(row, 1));
+    if rows.next()?.is_some()
+        || id.is_empty()
+        || sha.len() != 64
+        || expected.is_some_and(|uid| uid != id)
+    {
+        return Ok(false);
+    }
+    ai.query_row("SELECT summary FROM image_understanding_cache WHERE chat_username=?1 AND message_uid=?2 AND media_sha256=?3 ORDER BY updated_at DESC LIMIT 1",
+        params![chat,id,sha],|row|Ok(!stale_summary(&txt(row,0))))
+}
+
+// The caller verifies the previous answered turn and the session window.
+// This additional read-only check never opens a desktop or starts inference.
+pub(crate) fn visual_followup(cfg: &Value, input: &Value) -> bool {
+    if !visual_detail(&sv(input, "text"))
+        || cfg["image_casual"] == false
+        || cfg["image_capture"] != true
+        || cfg["image_analyze"] != true
+        || cfg["recall_enabled"] == false
+        || cfg["recall_images"] == false
+        || cfg["recall_min_score_pct"].as_u64().is_some_and(|n| n > 96)
+        || cfg["sender_allowed"] != true
+        || cfg["sender_ambiguous"] != false
+        || input["interrupted"] == true
+        || input["image_context"]["blocked"] == true
+    {
+        return false;
+    }
+    let (title, sender, chat) = (
+        sv(input, "chat"),
+        sv(input, "sender"),
+        sv(cfg, "recall_chat_id"),
+    );
+    if title.is_empty()
+        || sender.is_empty()
+        || cfg["recall_sender"] != sender
+        || chat != crate::maintenance::workspace_id(&title)
+    {
+        return false;
+    }
+    let Ok(expected) = followup_claim(&title, &sender, &input["image_context"]) else {
+        return false;
+    };
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let root = crate::runtime();
+    let Ok(store) =
+        Connection::open_with_flags(crate::maintenance::source_path(&root, &chat), flags)
+    else {
+        return false;
+    };
+    let Ok(ai) = Connection::open_with_flags(root.join("ai-memory/ai_memory.sqlite"), flags) else {
+        return false;
+    };
+    if store.busy_timeout(Duration::from_millis(12)).is_err()
+        || ai.busy_timeout(Duration::from_millis(12)).is_err()
+    {
+        return false;
+    }
+    let at = chrono::Utc::now().timestamp();
+    caption_evidence(
+        &store,
+        &ai,
+        &chat,
+        &sender,
+        at - clamp(cfg, "image_followup_seconds", 600, 30, 3600)..=at,
+        expected.as_deref(),
+    )
+    .unwrap_or(false)
+}
+
 pub(crate) fn stale_summary(s: &str) -> bool {
     let t = s.trim();
     t.chars().count() < 2
@@ -954,6 +1126,16 @@ async fn run_vision(
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
+    // Recheck after acquiring the per-message claim. A queued gallery
+    // job may have been completed by a live question in the meantime.
+    if automatic {
+        if let Some((summary, model)) = cached_caption(&ai_db()?, chat, &m.uid, settings, &bytes) {
+            return Ok(
+                json!({"ok":true,"message_uid":m.uid,"chat_username":chat,"analysis_status":"success",
+                "summary":summary,"model":model,"cached":true}),
+            );
+        }
+    }
     let t0 = Instant::now();
     let prompt = format!("{}\n{}", sv(settings, "prompt"), PROMPT);
     let local = use_local_ocr(settings);
@@ -976,7 +1158,7 @@ async fn run_vision(
     } else {
         crate::skills::vision_model(settings)?
     };
-    let details = json!({"prompt_hash":format!("{:x}",Sha256::digest(&prompt)),"tags": tags, "resolve_method": "direct_media_message", "media_sha256": sha,
+    let details = json!({"prompt_hash":caption_key(settings),"tags": tags, "resolve_method": "direct_media_message", "media_sha256": sha,
         "llm": {"model": model, "elapsed_ms": elapsed},
         "media": {"message_uid": m.uid, "type_label": m.type_label, "media_type": m.media_type, "media_path": m.media_path,
             "mime_type": mime, "width": m.width, "height": m.height, "status": m.status}});
@@ -1008,6 +1190,23 @@ impl Drop for Analysis {
             .remove(&(self.0.clone(), self.1.clone()));
     }
 }
+fn caption_key(settings: &Value) -> String {
+    let prompt = format!("{}\n{}", sv(settings, "prompt"), PROMPT);
+    if use_local_ocr(settings) || settings["image_max_edge"].is_null() {
+        return crate::store::hash(&prompt);
+    }
+    crate::store::hash(
+        &json!([
+            prompt,
+            settings["image_max_edge"],
+            settings["max_tokens"],
+            settings["base_url"],
+            settings["profile_id"]
+        ])
+        .to_string(),
+    )
+}
+
 fn cached_caption(
     db: &Connection,
     chat: &str,
@@ -1021,7 +1220,7 @@ fn cached_caption(
         crate::skills::vision_model(settings).ok()?
     };
     let sha = format!("{:x}", Sha256::digest(bytes));
-    let prompt = crate::store::hash(&format!("{}\n{}", sv(settings, "prompt"), PROMPT));
+    let prompt = caption_key(settings);
     let summary:String=db.query_row(
         "SELECT summary FROM image_understanding_cache WHERE chat_username=?1 AND message_uid=?2
              AND media_sha256=?3 AND model=?4 AND prompt_hash=?5 ORDER BY updated_at DESC LIMIT 1",
@@ -1049,6 +1248,35 @@ pub(crate) async fn cached_reply(
     }
     let (summary, model) = cached_caption(&ai_db().ok()?, chat, uid, settings, bytes)?;
     Some(json!({"source":"gallery","model":model,"description":summary,"bytes":bytes.len()}))
+}
+// A live miss goes through the same claim and cache as the gallery,
+// rather than starting an unrelated vision request without a memory record.
+pub(crate) async fn reply_caption(
+    s: &crate::App,
+    chat: &str,
+    uid: &str,
+    settings: &Value,
+    bytes: &[u8],
+) -> Result<Value, String> {
+    let result = analyze(s, settings, chat, uid, true).await;
+    if result["ok"] != true {
+        if let Some(hit) = cached_reply(chat, uid, settings, bytes).await {
+            return Ok(hit);
+        }
+        return Err(sv(&result, "error"));
+    }
+    // A fresh byte/identity/model key match is required before using a
+    // caption read from disk, even when the file changed during analysis.
+    let (summary, model) =
+        cached_caption(&ai_db()?, chat, uid, settings, bytes).ok_or("待回复图片已变化")?;
+    let source = if result["cached"] == true {
+        "gallery"
+    } else if use_local_ocr(settings) {
+        "ocr"
+    } else {
+        "vision"
+    };
+    Ok(json!({"source":source,"model":model,"description":summary,"bytes":bytes.len()}))
 }
 #[cfg(test)]
 #[tokio::test]
@@ -1079,11 +1307,29 @@ async fn analyze(
         }
         Err(e) => return json!({"ok": false, "message_uid": uid, "error": e}),
     };
-    match run_vision(s, settings, &media, chat, automatic).await {
+    let started = Instant::now();
+    let result = run_vision(s, settings, &media, chat, automatic).await;
+    let elapsed = started.elapsed().as_millis() as u64;
+    let (status, reason) = match &result {
+        Ok(v) if v["cached"] == true => ("ok", "已复用同群同图分析"),
+        Ok(_) => ("ok", "图片分析完成并写入记忆"),
+        Err(_) => ("error", "图片分析未完成"),
+    };
+    let sender = media.content.strip_suffix(":\n[图片]").unwrap_or_default();
+    crate::trace::emit(&media.chat_name, sender, "vision", status, reason, elapsed);
+    match result {
         Ok(v) => v,
         Err(e) => {
-            let _ = record_run(chat, uid, "failed", &e, "", &sv(settings, "model"), 0);
-            json!({"ok": false, "message_uid": uid, "chat_username": chat, "analysis_status": "failed", "error": e})
+            let _ = record_run(
+                chat,
+                uid,
+                "failed",
+                &e,
+                "",
+                &sv(settings, "model"),
+                elapsed as i64,
+            );
+            json!({"ok":false,"message_uid":uid,"chat_username":chat,"analysis_status":"failed","error":e})
         }
     }
 }
@@ -1301,6 +1547,52 @@ async fn auto_run(s: &crate::App, p: &Value) -> Result<Value, String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn visual_followup_requires_detail_question_and_one_matching_analyzed_photo() {
+        for v in [
+            "她穿的什么颜色？",
+            "他手里拿的什么？",
+            "啥颜色呢",
+            "这只什么品种",
+        ] {
+            assert!(visual_detail(v), "{v}")
+        }
+        for v in [
+            "她什么时候来",
+            "明天穿什么颜色？",
+            "大家觉得她穿什么好？",
+            "@乙 她穿的什么颜色？",
+            "天气怎么样",
+        ] {
+            assert!(!visual_detail(v), "{v}")
+        }
+        let store = Connection::open_in_memory().unwrap();
+        let ai = Connection::open_in_memory().unwrap();
+        store.execute_batch("CREATE TABLE messages(message_uid TEXT,content_sha256 TEXT,chat_username TEXT,sender_display_name TEXT,source_message_db TEXT,type_label TEXT,create_time INTEGER);
+            INSERT INTO messages VALUES('a',hex(zeroblob(32)),'group','甲','wechat_capture','image',100)").unwrap();
+        ai.execute_batch("CREATE TABLE image_understanding_cache(chat_username TEXT,message_uid TEXT,media_sha256 TEXT,summary TEXT,updated_at TEXT);
+            INSERT INTO image_understanding_cache VALUES('group','a',hex(zeroblob(32)),'黄色上衣','')").unwrap();
+        let matches = |group: &str, sender: &str, id: &str| {
+            caption_evidence(&store, &ai, group, sender, 90..=180, Some(id)).unwrap_or(false)
+        };
+        assert!(matches("group", "甲", "a"));
+        assert!(!matches("group", "乙", "a"));
+        assert!(!matches("other", "甲", "a"));
+        assert!(!matches("group", "甲", "b"));
+        store.execute_batch("INSERT INTO messages VALUES('b',hex(zeroblob(32)),'group','甲','wechat_capture','image',110)").unwrap();
+        assert!(!matches("group", "甲", "a"));
+    }
+
+    #[test]
+    fn cache_respects_vision_size_and_service() {
+        let mut set = json!({"vision_engine":"remote","image_max_edge":640,"base_url":"https://models.example","prompt":"测试"});
+        let first = caption_key(&set);
+        set["image_max_edge"] = json!(1024);
+        assert_ne!(caption_key(&set), first);
+        set["image_max_edge"] = json!(640);
+        set["base_url"] = json!("https://example.org");
+        assert_ne!(caption_key(&set), first);
+    }
     #[test]
     fn gallery_caption_is_bound_to_exact_group_message_model_bytes_and_prompt() {
         let c = Connection::open_in_memory().unwrap();

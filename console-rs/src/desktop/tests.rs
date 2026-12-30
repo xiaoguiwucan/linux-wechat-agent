@@ -80,6 +80,142 @@ fn payload() -> Value {
     json!({"id":4,"tree":root,"rect":bounds})
 }
 
+fn muted_room() -> (Value, Value, Value) {
+    let mut d = desktop();
+    d["windows"][0]["minimized"] = json!(true);
+    let mut sibling = d["windows"][0].clone();
+    sibling["minimized"] = json!(false);
+    sibling["id"] = json!(18);
+    sibling["title"] = json!("演练甲群");
+    d["windows"].as_array_mut().unwrap().push(sibling);
+    let mut main = payload();
+    main["tree"]["children"][3]["children"][0]["name"] =
+        json!("演练甲群\n[14条] 小禾: 好的\n09:45\n消息免打扰\n");
+    let mut child = payload();
+    child["id"] = json!(18);
+    child["title"] = json!("演练甲群");
+    child["tree"]["name"] = json!("演练甲群");
+    child["tree"]["children"][1]["name"] = json!("输入");
+    child["tree"]["children"].as_array_mut().unwrap().remove(3);
+    (d, main, child)
+}
+
+#[test]
+fn detached_room_attests_a_muted_preview_while_main_is_minimized() {
+    let (mut d, main, mut child) = muted_room();
+    let main = Frame::parse(Window::parse(&d).unwrap(), &main).unwrap();
+    assert!(main.ready().is_err());
+    let pin = main.window.room(&d, "演练甲群").unwrap().unwrap();
+    let row = main.session("演练甲群").unwrap();
+    let f = Frame::project(pin.clone(), &child, Some(row)).unwrap();
+    let s = f.summary();
+    assert_eq!(s["detached_verified"], true);
+    assert_eq!(s["sessions"][0]["unread"], 14);
+    assert_eq!(s["messages"][2]["sender"], "小禾");
+    assert_eq!(s["messages"][2]["time"], "09:45");
+    assert!(f.require_group("演练甲群").is_ok());
+    assert!(f.require_group("其他群").is_err());
+    child["tree"]["children"][0]["children"][0]["name"] = json!("不同的群");
+    assert!(Frame::project(pin, &child, Some(row)).is_err());
+    let duplicate = d["windows"][1].clone();
+    d["windows"].as_array_mut().unwrap().push(duplicate);
+    assert!(main.window.room(&d, "演练甲群").is_err());
+    d["windows"].as_array_mut().unwrap().truncate(1);
+    assert!(Window::parse(&d).is_err());
+}
+
+#[tokio::test]
+async fn detached_poll_and_live_validate_only_the_focused_room() {
+    let (desktop, main, room) = muted_room();
+    let service = Router::new()
+        .route(
+            "/api/pelorus/desktop",
+            get(move || {
+                let v = desktop.clone();
+                async move { Json(v) }
+            }),
+        )
+        .route(
+            "/api/pelorus/window/4/tree",
+            get(move || {
+                let v = main.clone();
+                async move { Json(v) }
+            }),
+        )
+        .route(
+            "/api/pelorus/window/18/tree",
+            get(move || {
+                let v = room.clone();
+                async move { Json(v) }
+            }),
+        );
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ep = Endpoint::new(
+        &format!("http://{}", socket.local_addr().unwrap()),
+        "mock".into(),
+        "sample".into(),
+        Duration::from_secs(2),
+    );
+    tokio::spawn(async move { axum::serve(socket, service).await.unwrap() });
+    let driver = Desktop {
+        endpoint: Arc::new(ep),
+        lock: Arc::new(RwLock::new(())),
+    };
+    let rules = [crate::store::Rule {
+        chat: "演练甲群".into(),
+        mode: "auto".into(),
+        ..Default::default()
+    }];
+    let observed = driver.poll_rooms(&rules).await.unwrap();
+    assert_eq!(observed["detached"][0]["window_id"], 18);
+    assert_eq!(driver.live().await.unwrap()["active"], "演练甲群");
+    assert!(driver
+        .delivery_snapshot("演练甲群", &json!(19))
+        .await
+        .is_err());
+    assert_eq!(
+        driver
+            .delivery_snapshot("演练甲群", &json!(18))
+            .await
+            .unwrap()["window_id"],
+        18
+    );
+}
+
+#[tokio::test]
+async fn readback_waits_for_qt_dialog_without_reissuing_an_export() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&seen);
+    let service=Router::new()
+        .route("/api/pelorus/desktop",get(move||{
+            let before=counter.fetch_add(1,Ordering::Relaxed);
+            async move{
+                let mut d=desktop();
+                if before<2{
+                    d["windows"].as_array_mut().unwrap().push(json!({"id":8,"app_id":"wechat","parent":4,"type":"dialog","mapped":true,"modal":true}))
+                }
+                Json(d)
+            }
+        }))
+        .route("/api/pelorus/window/4/tree",get(||async{Json(payload())}));
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ep = Endpoint::new(
+        &format!("http://{}", socket.local_addr().unwrap()),
+        "test".into(),
+        "sample".into(),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    tokio::spawn(async move { axum::serve(socket, service).await.unwrap() });
+    let mut pin = Window::parse(&desktop()).unwrap();
+    let after = ep.after_export(&pin).await.unwrap();
+    after.require_group("演练甲群").unwrap();
+    assert!(seen.load(Ordering::Relaxed) >= 3);
+    pin.id = 33;
+    assert!(ep.after_export(&pin).await.is_err());
+}
+
 fn read(data: &Value) -> Frame {
     Frame::parse(Window::parse(&desktop()).unwrap(), data).unwrap()
 }

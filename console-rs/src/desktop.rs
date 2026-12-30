@@ -4,6 +4,7 @@
 mod actions;
 mod catalog;
 mod quote;
+mod rooms;
 pub(crate) use quote::Quote;
 mod roster;
 pub(crate) use actions::popup_cli;
@@ -125,17 +126,37 @@ impl Endpoint {
     }
 
     async fn frame(&self, pin: Option<&Window>) -> Result<Frame, String> {
-        let window = self.window().await?;
+        let window = self.pinned_window(pin).await?;
         if let Some(initial) = pin {
             window.require_same(initial)?;
         }
         let path = format!("/window/{}/tree", window.id);
-        Frame::parse(window, &self.request(&path, None).await?)
+        let payload = self.request(&path, None).await?;
+        self.project(&window, &payload).await
+    }
+
+    // Saving a file can finish before Qt unmaps its dialog. Wait for
+    // readback only. A moved window, different process or changed row
+    // must still fail the caller's pre/post identity checks.
+    async fn after_export(&self, pin: &Window) -> Result<Frame, String> {
+        for ms in [65, 120, 210, 350, 550] {
+            let now = self.pinned_window(Some(pin)).await?;
+            if !now.popup && now.focused {
+                break;
+            }
+            if now.id != pin.id || now.process_id() != pin.process_id() {
+                return Err("获取图片时窗口已变化".into());
+            }
+            sleep(Duration::from_millis(ms)).await;
+        }
+        self.frame(Some(pin)).await
     }
 
     async fn tool(&self, window: &Window, name: &str, arguments: Value) -> Result<(), String> {
         // Window geometry and focus can change while AT-SPI enumerates rows.
-        self.window().await?.require_same(window)?;
+        self.pinned_window(Some(window))
+            .await?
+            .require_same(window)?;
         let body = json!({"name":name,"arguments":arguments});
         let reply = self.request("/tool", Some(body)).await?;
         if reply["failed"] != false || !reply["text"].is_string() {
@@ -186,29 +207,35 @@ impl Desktop {
         stamp: &str,
         anchor: &str,
         limit: usize,
-        verify: impl Fn(&Value) -> bool,
+        verify: impl Fn(&Value) -> Option<usize>,
     ) -> Result<Vec<u8>, String> {
         let _write = self.lock.write().await;
         let ep = self.endpoint()?;
-        let before = ep.frame(None).await?;
+        let before = ep.active_room(title, None).await?;
         before.require_group(title)?;
         before.require_empty()?;
-        if !verify(&before.summary()) {
-            return Err("原图对应消息已经变化".into());
-        }
+        let before_view = before.summary();
+        let row = verify(&before_view).ok_or("原图对应消息已经变化")?;
+        let len = before_view["messages"]
+            .as_array()
+            .ok_or("缺少群窗图片行")?
+            .len();
         let pid = before.window.process_id().ok_or("无法核对微信进程")?;
-        let bytes = crate::native_admin::save_photo(
-            pid,
-            title,
-            sender,
-            PhotoSource::Latest { stamp, anchor },
-            limit,
-        )
-        .await?;
-        let after = ep.frame(Some(&before.window)).await?;
+        // Bind the actual observed row, not the last photo in the list:
+        // another image may have arrived while we waited for the lease.
+        let proof = if before.window.room.is_some() || row + 1 != len {
+            Some(before.photo_row(row).ok_or("图片位置无法核对")?)
+        } else {
+            None
+        };
+        let source = proof
+            .map(PhotoSource::History)
+            .unwrap_or(PhotoSource::Latest { stamp, anchor });
+        let bytes = crate::native_admin::save_photo(pid, title, sender, source, limit).await?;
+        let after = ep.after_export(&before.window).await?;
         after.require_group(title)?;
         after.require_empty()?;
-        if !verify(&after.summary()) {
+        if verify(&after.summary()).is_none() {
             return Err("获取图片时会话或消息已变化，已丢弃".into());
         }
         Ok(bytes)
@@ -242,7 +269,9 @@ impl Desktop {
                 .cloned()
                 .ok_or_else(|| "历史图片不在当前可见列表".into())
         };
-        let before = ep.frame(None).await?;
+        let before = ep
+            .active_room(title, expected["window_id"].as_u64())
+            .await?;
         let proof = check(&before)?;
         let pid = before.window.process_id().ok_or("无法核对微信进程")?;
         let bytes = crate::native_admin::save_photo(
@@ -253,7 +282,7 @@ impl Desktop {
             limit,
         )
         .await?;
-        let after = ep.frame(Some(&before.window)).await?;
+        let after = ep.after_export(&before.window).await?;
         if check(&after)? != proof {
             return Err("图片位置或邻近消息已变化，已丢弃".into());
         }
@@ -262,6 +291,11 @@ impl Desktop {
 
     pub async fn open(&self, name: &str) -> Result<Value, String> {
         validate_name(name)?;
+        if !cfg!(test) {
+            if let Some(room) = self.existing_room(name).await? {
+                return Ok(room);
+            }
+        }
         let _write = self.lock.write().await;
         let client = self.endpoint()?;
         let initial = client.frame(None).await?;
@@ -383,7 +417,7 @@ impl Desktop {
             }
             Ok(())
         };
-        let mut frame = client.frame(None).await?;
+        let mut frame = client.focused_frame(name).await?;
         check_chat(&frame)?;
         frame.require_empty()?;
         let pin = frame.window.clone();
@@ -468,7 +502,7 @@ impl Desktop {
     ) -> Result<Value, String> {
         let _lock = self.lock.write().await;
         let client = self.endpoint()?;
-        let mut frame = client.frame(None).await?;
+        let mut frame = client.focused_frame(chat).await?;
         let check = |frame: &Frame| -> Result<(), String> {
             frame.require_group(chat)?;
             if crate::workspace::revision(&frame.summary()) != revision {

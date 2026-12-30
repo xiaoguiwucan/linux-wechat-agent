@@ -75,7 +75,7 @@ async fn context(app: &crate::App, query: &Value) -> R<(String, String, Value)> 
     if cfg["enabled"] != true {
         return Err("本群已关闭".into());
     }
-    let frame = app.desktop.snapshot().await?;
+    let frame = app.desktop.room_snapshot(&title).await?;
     verify_frame(&frame, &title)?;
     Ok((chat, title, frame))
 }

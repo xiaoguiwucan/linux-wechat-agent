@@ -86,7 +86,7 @@
   padding: 0 10px;
   font-size: 12px;
 }
-.hist-actions .btn:first-child,
+.hist-actions button.btn:first-of-type,
 .hist-pages .btn {
   width: 34px;
   padding: 0;
@@ -400,4 +400,10 @@
     gap: 5px;
     flex-shrink: 0;
   }
+}
+
+.hist-actions { flex-wrap:wrap }
+.hist-actions a.btn { text-decoration:none; color:var(--green) }
+@container (max-width: 430px) {
+  .hist-actions a.btn { flex:auto; min-height:36px }
 }

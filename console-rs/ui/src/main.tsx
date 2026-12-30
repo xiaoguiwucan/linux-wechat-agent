@@ -47,6 +47,7 @@ import { Inbox } from './Inbox'
 import { Talk } from './Talk'
 import { Persona } from './Persona'
 import { Diagnostics } from './Diagnostics'
+import { Traces } from './Traces'
 import { Notifications } from './Notifications'
 import { ReplyLab } from './ReplyLab'
 import { DataVault } from './DataVault'
@@ -75,6 +76,7 @@ const items = [
   { id: 'notifications', name: '通知设置', icon: Bell, area: '系统管理' },
   { id: 'services', name: '服务状态', icon: Activity, area: '系统管理' },
   { id: 'logs', name: '运行日志', icon: ScrollText, area: '系统管理' },
+  { id: 'traces', name: '消息处理追踪', icon: Workflow, area: '系统管理' },
   { id: 'settings', name: '系统设置', icon: Settings2, area: '系统管理' },
 ]
 const primary = [
@@ -86,7 +88,7 @@ const groups = [
   ['automation', 'talk', 'persona', 'models', 'test'],
   ['memory', 'database', 'photos'],
   ['tools', 'skills'],
-  ['settings', 'diagnostics', 'notifications', 'services', 'logs'],
+  ['settings', 'diagnostics', 'notifications', 'services', 'logs', 'traces'],
 ]
 const parents = Object.fromEntries(groups.flatMap(([first, ...others]) => others.map((id) => [id, first])))
 const keywords: Record<string, string> = {
@@ -98,6 +100,7 @@ const keywords: Record<string, string> = {
   tools: '工具 搜索 联网 技能',
   diagnostics: '诊断 原图 图片 视觉 召回 长期记忆 队列 异步 掉线 补收 断线 重连',
   services: '诊断 健康 同步',
+  traces: '追踪 跟踪 消息处理 流程 阶段 原图 耗时 错误 排查 多群 群窗口 监听',
 }
 const quickItems = [
   ...items,
@@ -693,6 +696,7 @@ function App() {
           {id === 'tools' && <Tools />}
           {id === 'talk' && <Talk notify={notify} />}
           {id === 'persona' && <Persona notify={notify} />}
+          {id === 'traces' && <Traces />}
           {id === 'diagnostics' && <Diagnostics key={location.hash} notify={notify} />}
           {id === 'notifications' && <Notifications notify={notify} />}
           {id === 'test' && <ReplyLab notify={notify} />}

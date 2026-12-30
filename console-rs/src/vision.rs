@@ -14,7 +14,85 @@ pub(crate) fn defaults(id: &str, config: &Value) -> Value {
     json!({"image_capture":false, "image_analyze":legacy,
         "image_engine": if !legacy {"local_vlm"} else if crate::photos::use_local_ocr(s) {"ocr"} else {"custom"},
         "image_max_mb":8,"image_window_seconds":120,"image_max_tokens":192,
-        "image_timeout_seconds":45,"image_prompt":""})
+        "image_timeout_seconds":45,"image_prompt":"","image_max_edge":640,
+        "image_capture_retries":3,"image_followup_seconds":600,"image_merge_ms":3500,
+        "image_casual":true,"window_monitor":true,"trace_enabled":true})
+}
+
+// Bound decoder memory and CPU separately from the model worker. Only
+// the model input changes. The original file, checksum and OCR stay intact.
+static RESIZE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+fn resized(bytes: Vec<u8>, edge: u32) -> R<Option<(&'static str, Vec<u8>)>> {
+    use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
+    use std::io::Cursor;
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| "无法识别视觉图片")?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().map_err(|_| "图片头不可读")?;
+    let (w, h) = decoder.dimensions();
+    if w == 0
+        || h == 0
+        || w.saturating_mul(h) > 24_000_000
+        || decoder.total_bytes() > 128 * 1024 * 1024
+    {
+        return Err("图片尺寸不适合视觉模型".into());
+    }
+    if w.max(h) <= edge {
+        return Ok(None);
+    }
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let decoded = DynamicImage::from_decoder(decoder).map_err(|_| "无法读取图像像素")?;
+    let mut small = decoded.thumbnail(edge, edge);
+    drop(decoded);
+    small.apply_orientation(orientation);
+    let mut out = Vec::new();
+    let mime = if small.color().has_alpha() {
+        small
+            .write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
+            .map_err(|_| "图片转换失败")?;
+        "image/png"
+    } else {
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 86)
+            .encode_image(&small.to_rgb8())
+            .map_err(|_| "图片转换失败")?;
+        "image/jpeg"
+    };
+    if out.len() > 8_000_000 {
+        return Err("视觉模型输入过大".into());
+    }
+    Ok(Some((mime, out)))
+}
+
+pub(crate) async fn model_input(
+    settings: &Value,
+    mime: &str,
+    bytes: &[u8],
+) -> R<Option<(&'static str, Vec<u8>)>> {
+    let Some(edge) = settings["image_max_edge"].as_u64() else {
+        return Ok(None);
+    };
+    if !matches!(mime, "image/jpeg" | "image/png" | "image/webp") {
+        return Ok(None);
+    }
+    if bytes.len() > 8_000_000 {
+        return Err("视觉图片超过限制".into());
+    }
+    let permit = RESIZE.acquire().await.map_err(|_| "图片转换已暂停")?;
+    let bytes = bytes.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        resized(bytes, edge.clamp(384, 2048) as u32)
+    })
+    .await
+    .map_err(|_| "图片转换未能完成")?
 }
 
 fn local_url() -> String {
@@ -48,6 +126,8 @@ fn resolve(config: &Value, p: &Value) -> R<Value> {
         }
         _ => return Err("未选择有效的图片引擎".into()),
     }
+    set["image_max_edge"] = json!(p["image_max_edge"].as_u64().unwrap_or(640).clamp(384, 2048));
+    set["image_max_mb"] = json!(p["image_max_mb"].as_u64().unwrap_or(8).clamp(1, 8));
     if let Some(v) = p.get("image_max_tokens") {
         set["max_tokens"] = v.clone();
     }
@@ -71,9 +151,10 @@ fn filter(p: &Value) -> Value {
     let mut v = json!({});
     if let Some(o) = p.as_object() {
         for (k, val) in o {
-            if ["image_", "recall_", "async_", "recovery_"]
-                .iter()
-                .any(|prefix| k.starts_with(prefix))
+            if matches!(k.as_str(), "trace_enabled" | "window_monitor")
+                || ["image_", "recall_", "async_", "recovery_"]
+                    .iter()
+                    .any(|prefix| k.starts_with(prefix))
             {
                 v[k] = val.clone();
             }
@@ -229,6 +310,53 @@ pub(crate) async fn test(s: &App, title: &str) -> R<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn model_only_shrinks_oversized_images_without_mutating_the_source() {
+        let original = sample().unwrap();
+        let set = json!({"image_max_edge":640});
+        assert!(model_input(&set, "image/png", &original)
+            .await
+            .unwrap()
+            .is_none());
+        let (mime, changed) = resized(original.clone(), 192).unwrap().unwrap();
+        assert_eq!(mime, "image/jpeg");
+        let img = image::load_from_memory(&changed).unwrap();
+        assert_eq!((img.width(), img.height()), (192, 128));
+        assert_eq!(original, sample().unwrap());
+        assert!(resized(vec![0; 64], 192).is_err());
+        let p = defaults("group", &json!({}));
+        assert_eq!(p["image_max_edge"], 640);
+        assert_eq!(p["image_capture_retries"], 3);
+        assert_eq!(p["image_followup_seconds"], 600);
+        assert_eq!(filter(&p)["window_monitor"], true);
+        assert_eq!(filter(&p)["trace_enabled"], true);
+    }
+
+    #[tokio::test]
+    async fn wide_jpeg_respects_per_group_edge() {
+        let img = image::RgbImage::from_fn(1920, 1080, |x, y| {
+            image::Rgb([(x % 245) as u8, (y % 251) as u8, 103])
+        });
+        let mut bytes = vec![];
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90)
+            .encode_image(&img)
+            .unwrap();
+        let started = Instant::now();
+        let (mime, data) = model_input(&json!({"image_max_edge":640}), "image/jpeg", &bytes)
+            .await
+            .unwrap()
+            .unwrap();
+        eprintln!(
+            "vision resize 1920x1080 -> 640x360: {} ms, {} -> {} bytes",
+            started.elapsed().as_millis(),
+            bytes.len(),
+            data.len()
+        );
+        let out = image::load_from_memory(&data).unwrap();
+        assert_eq!(mime, "image/jpeg");
+        assert_eq!((out.width(), out.height()), (640, 360));
+        assert!(data.len() < bytes.len());
+    }
     #[test]
     fn isolated_settings_and_guarded_writes() {
         let cfg = json!({"skills":{"image_understanding":{"use_active_profile":true,"profile_id":"private","api_key":"secret","auto_analyze_image_messages":true,"auto_analyze_chats":["a"]}}});

@@ -107,6 +107,11 @@ export type Overrides = Partial<Record<NumericKey, number>> &
     quote_mode?: QuoteMode
   }
 
+// These independent settings are owned by Diagnostics. Editing or resetting
+// a reply rule must leave them intact, including explicit false and zero.
+const runtimeKey = (key: string) =>
+  key === 'window_monitor' || key === 'trace_enabled' || /^(image|async|recall|recovery)_/.test(key)
+
 // A missing value inherits the default. Preserve explicit false and zero and
 // canonicalize the member map so a round trip through Rust does not look dirty.
 export function overrides(input?: Overrides): Overrides {
@@ -119,7 +124,7 @@ export function overrides(input?: Overrides): Overrides {
     'quote_mode',
     ...switches,
     ...Object.keys(fields),
-    ...Object.keys(input ?? {}).filter(k => /^(image|async|recall|recovery)_/.test(k)).sort(),
+    ...Object.keys(input ?? {}).filter(runtimeKey).sort(),
   ] as (keyof Overrides)[]
   const result: Overrides = Object.fromEntries(
     keys.filter((key) => input?.[key] != null && input[key] !== '').map((key) => [key, input![key]]),
@@ -239,7 +244,11 @@ export function GroupPolicy({
     <section className="au-custom" aria-label="本群独立策略">
       <div className="au-head">
         <h3>本群独立策略</h3>
-        <button type="button" disabled={!Object.keys(value).length} onClick={() => onChange({})}>
+        <button
+          type="button"
+          disabled={!Object.keys(value).some((key) => !runtimeKey(key))}
+          onClick={() => onChange(Object.fromEntries(Object.entries(value).filter(([key]) => runtimeKey(key))))}
+        >
           <RotateCcw size={13} />
           恢复继承
         </button>

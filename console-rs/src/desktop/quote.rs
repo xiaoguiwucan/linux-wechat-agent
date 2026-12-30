@@ -23,9 +23,18 @@ impl Endpoint {
         q: &Quote,
         check: &impl Fn(&Frame) -> Result<(), String>,
     ) -> Result<Frame, String> {
+        self.open_card(pin, q, check, false).await
+    }
+    pub(super) async fn open_card(
+        &self,
+        pin: &Window,
+        q: &Quote,
+        check: &impl Fn(&Frame) -> Result<(), String>,
+        author_only: bool,
+    ) -> Result<Frame, String> {
         let path = format!("/window/{}/tree", pin.id);
         let payload = self.request(&path, None).await?;
-        let start = Frame::parse(pin.clone(), &payload)?;
+        let start = self.project(pin, &payload).await?;
         check(&start)?;
         let (at, query) = start.quote_point(&payload, q)?;
         self.tool(pin, "click", json!({"at":at,"button":"right"}))
@@ -52,7 +61,9 @@ impl Endpoint {
             sleep(Duration::from_millis(ms)).await;
             let f = self.frame(Some(pin)).await?;
             check(&f)?;
-            if f.empty_card(q) && f.editor_focused() {
+            if (f.empty_card(q) || (author_only && f.author_of_card(&q.text).is_some()))
+                && f.editor_focused()
+            {
                 return Ok(f);
             }
             if f.require_empty().is_err() && f.remove_point().is_none() {

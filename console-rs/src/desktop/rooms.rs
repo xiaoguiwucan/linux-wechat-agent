@@ -1,0 +1,437 @@
+//! Read each chat through its own verified top-level window. Only bring a
+//! window forward under the exclusive desktop lease, never for a normal poll.
+use super::{Desktop, Endpoint, Frame, Quote, Window};
+use crate::{
+    store::Rule,
+    trace,
+    workspace::{revision, text},
+};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::time::sleep;
+type R<T> = Result<T, String>;
+static ATTEMPTS: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
+fn permit(key: String, secs: u64) -> bool {
+    if std::env::var("WORKSPACE_READ_ONLY_TEST").as_deref() == Ok("1") {
+        return false;
+    }
+    let mut map = ATTEMPTS.lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, t| t.elapsed().as_secs() < 180);
+    if map.get(&key).is_some_and(|t| t.elapsed().as_secs() < secs) {
+        return false;
+    }
+    map.insert(key, Instant::now());
+    true
+}
+impl Endpoint {
+    pub(super) async fn pinned_window(&self, pin: Option<&Window>) -> R<Window> {
+        let Some(title) = pin.and_then(|w| w.room.as_deref()) else {
+            return self.window().await;
+        };
+        let d = self.request("/desktop", None).await?;
+        Window::parse(&d)?
+            .room(&d, title)?
+            .ok_or_else(|| "独立群窗已关闭".into())
+    }
+    async fn read_main(&self, w: Window) -> R<Frame> {
+        let path = format!("/window/{}/tree", w.id);
+        Frame::parse(w, &self.request(&path, None).await?)
+    }
+    pub(super) async fn project(&self, w: &Window, payload: &Value) -> R<Frame> {
+        if let Some(title) = w.room.as_ref() {
+            let main = self.read_main(self.window().await?).await?;
+            Frame::project(w.clone(), payload, Some(main.session(title)?))
+        } else {
+            Frame::parse(w.clone(), payload)
+        }
+    }
+    async fn front(&self, w: &Window) -> R<Window> {
+        if w.popup {
+            return Err("微信有弹窗，请处理后重试".into());
+        }
+        if w.focused {
+            return Ok(w.clone());
+        }
+        let mut expected = w.clone();
+        expected.focused = true;
+        let result = self
+            .request(
+                "/tool",
+                Some(json!({"name":"look","arguments":{"window":w.id}})),
+            )
+            .await?;
+        if result["failed"] != false {
+            return Err("微信窗口未能置前".into());
+        }
+        sleep(Duration::from_millis(70)).await;
+        self.pinned_window(Some(w)).await?.require_same(&expected)?;
+        Ok(expected)
+    }
+    pub(super) async fn active_room(&self, title: &str, id: Option<u64>) -> R<Frame> {
+        let d = self.request("/desktop", None).await?;
+        let main = Window::parse(&d)?;
+        if id == Some(main.id.into()) {
+            return self.read_main(main).await;
+        }
+        let Some(w) = main.room(&d, title)? else {
+            if id.is_some() {
+                return Err("原群窗不存在，已停止操作".into());
+            }
+            return self.read_main(main).await;
+        };
+        if id.is_some_and(|raw| raw != u64::from(w.id)) {
+            return Err("群窗已更换".into());
+        }
+        let before = self
+            .project(
+                &w,
+                &self
+                    .request(&format!("/window/{}/tree", w.id), None)
+                    .await?,
+            )
+            .await?;
+        let snap = before.summary();
+        if snap["detached_verified"] != true
+            || snap["draft"] != false
+            || snap["panel_open"] != false
+            || snap["searching"] != false
+        {
+            return Err("群窗未就绪或有草稿".into());
+        }
+        let focused = self.front(&w).await?;
+        let frame = self.frame(Some(&focused)).await?;
+        frame.require_group(title)?;
+        frame.require_empty()?;
+        Ok(frame)
+    }
+    pub(super) async fn focused_frame(&self, title: &str) -> R<Frame> {
+        let d = self.request("/desktop", None).await?;
+        let main = Window::parse(&d)?;
+        if main.focused {
+            return self.read_main(main).await;
+        }
+        let room = main
+            .room(&d, title)?
+            .filter(|w| w.focused)
+            .ok_or("目标窗口失去焦点")?;
+        self.frame(Some(&room)).await
+    }
+    async fn open_room(&self, title: &str, main: &Frame) -> R<()> {
+        let w = self.front(&main.window).await?;
+        let before = self.frame(Some(&w)).await?;
+        if !before.switchable() || before.summary()["panel_open"] != false {
+            return Err("主窗口忙，稍后重试".into());
+        }
+        let at = before.session(title)?.point.ok_or("目标群当前不可见")?;
+        if main.session(title)?.point != Some(at) {
+            return Err("会话位置变化，稍后重试".into());
+        }
+        self.tool(&w, "click", json!({"at":at,"count":2})).await?;
+        sleep(Duration::from_millis(260)).await;
+        let d = self.request("/desktop", None).await?;
+        let main = Window::parse(&d)?;
+        let w = main.room(&d, title)?.ok_or("微信未确认打开独立群窗")?;
+        let v = self
+            .project(
+                &w,
+                &self
+                    .request(&format!("/window/{}/tree", w.id), None)
+                    .await?,
+            )
+            .await?
+            .summary();
+        if v["detached_verified"] != true {
+            return Err("群窗标题与会话不符".into());
+        }
+        Ok(())
+    }
+}
+impl Desktop {
+    pub(crate) async fn live(&self) -> R<Value> {
+        let _r = self.lock.read().await;
+        let ep = self.endpoint()?;
+        let d = ep.request("/desktop", None).await?;
+        let main = ep.read_main(Window::parse(&d)?).await?;
+        if !main.window.focused {
+            if let Some(title) = d["windows"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|w| {
+                    w["focused"] == true
+                        && w["type"] == "normal"
+                        && w["pid"].as_u64() == main.window.process_id()
+                })
+                .and_then(|w| w["title"].as_str())
+            {
+                if let (Ok(Some(w)), Ok(row)) = (main.window.room(&d, title), main.session(title)) {
+                    let payload = ep.request(&format!("/window/{}/tree", w.id), None).await?;
+                    if let Ok(room) = Frame::project(w, &payload, Some(row)) {
+                        let mut v = room.summary();
+                        if v["detached_verified"] == true {
+                            let mut sessions = main.summary()["sessions"].take();
+                            if let Some(items) = sessions.as_array_mut() {
+                                for s in items {
+                                    s["selected"] = json!(s["name"] == title)
+                                }
+                            }
+                            v["sessions"] = sessions;
+                            return Ok(v);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(main.summary())
+    }
+    /// Read detached history without focusing, switching, or typing.
+    pub(crate) async fn room_snapshot(&self, title: &str) -> R<Value> {
+        let _r = self.lock.read().await;
+        let ep = self.endpoint()?;
+        let d = ep.request("/desktop", None).await?;
+        let main = ep.read_main(Window::parse(&d)?).await?;
+        let Some(w) = main.window.room(&d, title)? else {
+            return Ok(main.summary());
+        };
+        let payload = ep.request(&format!("/window/{}/tree", w.id), None).await?;
+        Ok(Frame::project(w, &payload, Some(main.session(title)?))?.summary())
+    }
+    pub(super) async fn existing_room(&self, title: &str) -> R<Option<Value>> {
+        let _w = self.lock.write().await;
+        let ep = self.endpoint()?;
+        let d = ep.request("/desktop", None).await?;
+        let main = Window::parse(&d)?;
+        let Some(w) = main.room(&d, title)? else {
+            return Ok(None);
+        };
+        let f = ep.active_room(title, Some(w.id.into())).await?;
+        Ok(Some(f.opened("detached")))
+    }
+    pub(crate) async fn config_snapshot(&self, title: &str) -> R<Value> {
+        if !cfg!(test) {
+            if let Some(v) = self.existing_room(title).await? {
+                return Ok(v);
+            }
+        }
+        self.snapshot().await
+    }
+    pub(crate) async fn delivery_snapshot(&self, name: &str, id: &Value) -> R<Value> {
+        let _w = self.lock.write().await;
+        let id = id.as_u64().ok_or("缺少窗口编号")?;
+        Ok(self
+            .endpoint()?
+            .active_room(name, Some(id))
+            .await?
+            .summary())
+    }
+    pub(crate) async fn poll_rooms(&self, rules: &[Rule]) -> R<Value> {
+        if rules.iter().all(|r| r.policy["window_monitor"] == false) {
+            for r in rules {
+                trace::window(&r.chat, "skip", "使用主窗口会话预览")
+            }
+            return self.poll_snapshot().await;
+        }
+        let ep = self.endpoint()?;
+        let _lease = self.lock.write().await;
+        let d = ep.request("/desktop", None).await?;
+        let main = ep.read_main(Window::parse(&d)?).await?;
+        let mut frame = main.summary();
+        if frame["logged_in"] != true {
+            if main.return_tab.is_some() {
+                drop(_lease);
+                return self.poll_snapshot().await;
+            }
+            return Ok(frame);
+        }
+        let mut rooms = Vec::new();
+        let mut opened = false;
+        for r in rules {
+            let title = &r.chat;
+            if r.policy["window_monitor"] == false {
+                trace::window(title, "skip", "使用主窗口会话预览");
+                continue;
+            }
+            let w = match main.window.room(&d, title) {
+                Ok(Some(w)) => w,
+                Ok(None) => {
+                    trace::window(title, "wait", "等待自动打开独立群窗，保留会话预览");
+                    if !opened
+                        && !cfg!(test)
+                        && r.mode == "auto"
+                        && frame["popup"] == false
+                        && frame["draft"] == false
+                        && frame["searching"] == false
+                        && main.session(title).is_ok()
+                        && permit(format!("open/{}/{title}", main.window.id), 15)
+                    {
+                        opened = true;
+                        if let Err(e) = ep.open_room(title, &main).await {
+                            trace::window(title, "error", &e)
+                        }
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    trace::window(title, "error", &e);
+                    continue;
+                }
+            };
+            let found = async {
+                let payload = ep.request(&format!("/window/{}/tree", w.id), None).await?;
+                let f = Frame::project(w.clone(), &payload, Some(main.session(title)?))?;
+                let mut summary = f.summary();
+                if summary["detached_verified"] != true {
+                    return Err("无法确认群标题及输入框".to_owned());
+                }
+                // This badge can point *back* to the first unread message.
+                // Never steal focus or scroll if the actual tail is current.
+                let has_tail = summary["messages"]
+                    .as_array()
+                    .and_then(|a| a.last())
+                    .is_some_and(|row| !text(row, "sender").is_empty());
+                if let Some(at) = f.new_messages_at(&payload).filter(|_| {
+                    !has_tail
+                        && crate::multichat::recent_clock(text(&summary["sessions"][0], "time"))
+                }) {
+                    if !opened
+                        && summary["popup"] == false
+                        && summary["draft"] == false
+                        && summary["panel_open"] == false
+                        && permit(format!("tail/{}/{}", w.id, revision(&summary)), 12)
+                    {
+                        let pin = ep.front(&w).await?;
+                        let now = ep.frame(Some(&pin)).await?;
+                        now.require_group(title)?;
+                        now.require_empty()?;
+                        ep.tool(
+                            &pin,
+                            "scroll",
+                            json!({"direction":"down","amount":15,"at":at}),
+                        )
+                        .await?;
+                        sleep(Duration::from_millis(100)).await;
+                        summary = ep.frame(Some(&pin)).await?.summary();
+                    }
+                    trace::window(title, "wait", "存在未读消息，正在核对最新位置");
+                } else if summary["draft"] == true
+                    || summary["popup"] == true
+                    || summary["panel_open"] == true
+                {
+                    trace::window(title, "wait", "保留群窗草稿、面板或弹窗");
+                } else {
+                    trace::window(title, "ok", "已核对群标题、消息列表及输入框")
+                }
+                Ok::<_, String>(summary)
+            }
+            .await;
+            match found {
+                Ok(mut v) => {
+                    ep.attest(&mut v, r).await;
+                    rooms.push(v)
+                }
+                Err(e) => trace::window(title, "error", &e),
+            }
+        }
+        if let Some(r) = rules
+            .iter()
+            .find(|r| frame["active"] == r.chat && rooms.iter().all(|v| v["active"] != r.chat))
+        {
+            ep.attest(&mut frame, r).await;
+        }
+        if !rooms.is_empty() {
+            frame["detached"] = json!(rooms)
+        }
+        Ok(frame)
+    }
+}
+
+impl Endpoint {
+    // Only a natively attested card can supply a missing author. Never type
+    // or submit anything during this check. Keep the transcript immutable.
+    async fn attest(&self, frame: &mut Value, r: &Rule) {
+        if frame["draft"] != false
+            || frame["panel_open"] != false
+            || frame["popup"] != false
+            || frame["verified"] != true
+            || frame["searching"] != false
+        {
+            return;
+        }
+        let Some(rows) = frame["messages"].as_array().filter(|a| a.len() >= 2) else {
+            return;
+        };
+        let i = rows.len() - 2;
+        let (a, b) = (&rows[i], &rows[i + 1]);
+        let body = text(a, "text");
+        let sender = text(b, "sender");
+        if b["kind"] != "image"
+            || sender.is_empty()
+            || a["kind"] != "text"
+            || !text(a, "sender").is_empty()
+            || r.self_name.is_empty()
+            || !crate::conversation::bound_mention(body, &r.self_name)
+            || !crate::multichat::recent_clock(text(b, "time"))
+            || (!text(a, "time").is_empty() && !crate::multichat::recent_clock(text(a, "time")))
+            || rows.iter().filter(|v| v["text"] == body).count() != 1
+        {
+            return;
+        }
+        let key = format!("check/{}/{}", revision(frame), text(b, "time"));
+        if !permit(key, 150) {
+            return;
+        }
+        let result = async {
+            let f = self
+                .active_room(&r.chat, frame["window_id"].as_u64())
+                .await?;
+            let pin = &f.window;
+            let check = |cur: &Frame| -> R<()> {
+                cur.require_group(&r.chat)?;
+                if cur.summary()["messages"] != frame["messages"] {
+                    return Err("消息已变化".into());
+                }
+                Ok(())
+            };
+            check(&f)?;
+            f.require_empty()?;
+            let q = Quote {
+                sender: sender.into(),
+                text: body.into(),
+            };
+            let opened = self.open_card(pin, &q, &check, true).await?;
+            let author = opened.author_of_card(body).ok_or("未核实提问者")?;
+            let card = self.frame(Some(pin)).await?;
+            check(&card)?;
+            if !card.editor_focused()
+                || card.author_of_card(body).as_ref() != Some(&author)
+                || card.remove_point() != opened.remove_point()
+            {
+                return Err("引用卡片已改变".to_string());
+            }
+            let point = card.remove_point().ok_or("引用栏已变化")?;
+            self.tool(pin, "click", json!({"at":point})).await?;
+            sleep(Duration::from_millis(80)).await;
+            let done = self.frame(Some(pin)).await?;
+            check(&done)?;
+            done.require_empty()?;
+            Ok::<_, String>(author)
+        }
+        .await;
+        if let Ok(author) = result {
+            frame["verified_authors"][i.to_string()] = json!(author);
+        } else {
+            trace::emit(
+                &r.chat,
+                "",
+                "merge",
+                "wait",
+                "提问者核验未通过，等待独立消息证据",
+                0,
+            );
+        }
+    }
+}

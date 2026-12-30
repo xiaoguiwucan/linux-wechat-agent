@@ -41,6 +41,52 @@ fn native_clock_newlines_and_own_quote_are_handled_without_losing_at() {
     let alt = format!("甲: @风\u{2005}\r\n  {clock}  \r\n");
     assert_eq!(preview(&alt).unwrap().0.body, "@风\u{2005}");
 }
+
+#[test]
+fn muted_atspi_row_keeps_the_author_and_body_and_does_not_replay_status_changes() {
+    let mut feed = Feed::default();
+    let room = Rule {
+        self_name: "演示助手".into(),
+        ..rule("模拟项目组")
+    };
+    feed.configure(std::slice::from_ref(&room));
+    let mut local = chrono::Local::now();
+    if local.offset().local_minus_utc() == 0
+        && std::env::var("TZ").is_ok_and(|tz| tz == "Asia/Shanghai")
+    {
+        local += chrono::Duration::hours(8);
+    }
+    let clock = local.format("%H:%M");
+    let body = "@演示助手\u{2005}这是正文";
+    let previous = format!("[13条] 乙: 上一条\n{clock}\n消息免打扰\n");
+    let active = format!("[14条] 甲: {body}\n{clock}\n");
+    let muted = format!("{active}消息免打扰\n");
+    let at = Instant::now();
+    let event = |old: &str, new: &str| json!({"kind":"atspi","chat":room.chat,"at":100,"previous":old,"preview":new});
+    feed.input(&event(&active, &muted), 100, at);
+    feed.input(&event(&muted, &active), 100, at);
+    assert_eq!(feed.status(&room.chat)["events"], 0);
+    feed.input(&event(&previous, &muted), 100, at);
+    let hint = Hint {
+        sender: "甲".into(),
+        body: body.into(),
+    };
+    assert!(feed.get(&room).unwrap().claim(&hint, at));
+    assert!(!feed.get(&room).unwrap().claim(&hint, at));
+    assert_eq!(preview(&muted.replace('\n', "\r\n")).unwrap().0.body, body);
+    for label in ["Mute Notifications", "Muted"] {
+        assert_eq!(preview(&format!("{active}{label}\n")).unwrap().0.body, body);
+    }
+    assert_eq!(
+        preview(&format!("甲: 消息免打扰\n{clock}\n消息免打扰\n"))
+            .unwrap()
+            .0
+            .body,
+        "消息免打扰"
+    );
+    assert!(preview("[14条] 甲: 旧消息\n昨天 09:45\n消息免打扰\n").is_none());
+    assert!(preview("[14条] 甲: 缺少时钟\n消息免打扰\n").is_none());
+}
 fn notice(room: &str, body: &str) -> Value {
     json!({"kind":"notifications","chat":room,"preview":body,"at":100})
 }

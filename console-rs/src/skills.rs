@@ -936,6 +936,10 @@ pub async fn vision(
     prompt: &str,
 ) -> Result<String, String> {
     let (base, key, model) = profile(settings, true)?;
+    let resized = crate::vision::model_input(settings, mime, bytes).await?;
+    let (mime, bytes) = resized
+        .as_ref()
+        .map_or((mime, bytes), |(kind, data)| (*kind, data.as_slice()));
     let body = json!({
         "model": model,
         "max_tokens": numf(settings.get("max_tokens"), 256.).clamp(64.,8192.) as u64,

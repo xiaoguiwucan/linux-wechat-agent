@@ -1892,6 +1892,13 @@ export function Automation({ live, overview, onChange, notify }: Props) {
           </fieldset>
         </section>
       )}
+      {page === 'records' && edit.chat && !isNew && (
+        <div className="au-head" style={{ marginBottom: 10 }}>
+          <a href={'#traces?chat=' + encodeURIComponent(edit.chat)}>
+            本群消息处理追踪 <ArrowUpRight size={14}/>
+          </a>
+        </div>
+      )}
       <div id="au-view-records" hidden={page !== 'records'} className={persona ? 'au-grid' : ''}>
         {persona && <History key={edit.chat} feed={feed} />}
         {page === 'records' && (

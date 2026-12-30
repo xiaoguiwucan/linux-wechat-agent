@@ -60,15 +60,26 @@ fn enabled(rule: &Rule) -> bool {
 }
 
 fn preview(line: &str) -> Option<(Hint, bool)> {
-    // Qt's accessible name on Linux ends in "HH:mm\n". Mirror the native
-    // list parser, preserving spaces and WeChat's U+2005 mention terminator.
+    // Qt's accessibility row ends in "HH:mm\n", optionally followed by
+    // the mute indicator on its own line. Keep all message whitespace,
+    // including WeChat's U+2005 mention terminator. A status line alone
+    // can never substitute for a fresh clock or make old unread text new.
     let line = line.trim_end_matches(['\n', '\r']);
+    let (line, muted) = line
+        .rsplit_once('\n')
+        .filter(|(_, status)| {
+            matches!(status.trim(), "消息免打扰" | "Mute Notifications" | "Muted")
+        })
+        .map_or((line, false), |(raw, _)| (raw.trim_end_matches('\r'), true));
     let (body, recent) = line
         .rsplit_once('\n')
         .filter(|(_, last)| crate::multichat::recent_clock(last.trim()))
         .map_or((line, false), |(body, _)| {
             (body.strip_suffix('\r').unwrap_or(body), true)
         });
+    if muted && !recent {
+        return None;
+    }
     let (hint, unread, _) = session_hint(body, "")?;
     Some((hint, recent || unread))
 }
@@ -266,6 +277,22 @@ pub(crate) fn take_matching(rule: &Rule, hint: &Hint) -> bool {
     state()
         .get(rule)
         .is_some_and(|room| room.claim(hint, Instant::now()))
+}
+
+// A photo can replace the preview before the next poll. Only the newest
+// unconsumed independent text event can corroborate the immediately preceding
+// row, whose uniqueness and direction the scheduler verifies separately.
+pub(crate) fn recent_author(rule: &Rule, body: &str) -> Option<String> {
+    let mut feed = state();
+    let room = feed.get(rule)?;
+    let event = room.pending(Instant::now())?;
+    if event.digest != hash(body) {
+        return None;
+    }
+    event.matched = true;
+    let sender = event.sender.clone();
+    room.matched += 1;
+    Some(sender)
 }
 
 pub(crate) fn waiting(rule: &Rule) -> bool {

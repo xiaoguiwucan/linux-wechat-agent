@@ -27,6 +27,7 @@ mod report;
 mod scope;
 mod skills;
 mod store;
+mod trace;
 mod vault;
 mod vision;
 mod workspace;
@@ -72,7 +73,7 @@ async fn view(
     result(match page.as_str() {
         "health" => Ok(json!({"ok":true,"version":VERSION,"runtime":"rust"})),
         "groups" => directory::view(&s, &params).await.map(discovery::annotate),
-        "live" => s.desktop.snapshot().await.map(workspace::annotated),
+        "live" => s.desktop.live().await.map(workspace::annotated),
         "models" => s.models.list().await,
         "rule" => s.store.rule().await.map(|r| json!({"rule":r})),
         "merge-queue" => Ok(s.monitor.lock().await.merge_feed()),
@@ -86,6 +87,10 @@ async fn view(
         },
         "recovery" => recovery::status(&s, text(&params, "chat")).await,
         "recovery-history" => recovery::history(&s, &params).await,
+        "traces" => Ok(trace::view(
+            &s.store.rules().await.unwrap_or_default(),
+            text(&params, "chat"),
+        )),
         "diagnostics" => vision::diagnostics(&s, text(&params, "chat")).await,
         "policy" => policy::settings(&s, text(&params, "chat")).await,
         "overview" => {

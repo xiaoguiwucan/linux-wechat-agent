@@ -68,6 +68,41 @@ async function main() {
     }
     const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
     let upload, patch
+    let traceFailure = false
+    const traceChats = []
+    const allEvents = [
+      {
+        id: 8,
+        stage: 'delivery',
+        status: 'error',
+        detail: '投递前发现草稿，已停止',
+        elapsed_ms: 510,
+        trace_id: 'round-2',
+      },
+      { id: 7, stage: 'reply', status: 'ok', detail: '完成回复生成', elapsed_ms: 1620, trace_id: 'round-2' },
+      { id: 6, stage: 'vision', status: 'ok', detail: '完成图片分析', elapsed_ms: 860, trace_id: 'round-2' },
+      { id: 5, stage: 'receive', status: 'ok', detail: '接收到图片', elapsed_ms: 47, trace_id: 'round-2' },
+      {
+        id: 4,
+        stage: 'merge',
+        status: 'wait',
+        detail: '等待同一位群友补充文字',
+        elapsed_ms: 1100,
+        trace_id: 'round-1',
+        chat: '甲群',
+      },
+      { id: 3, stage: 'window', status: 'ok', detail: '已核对群窗口', elapsed_ms: 10, trace_id: '' },
+      { id: 2, stage: 'decision', status: 'skip', detail: '不是当前对话对象', elapsed_ms: 4, trace_id: '' },
+      {
+        id: 1,
+        stage: 'recall',
+        status: 'ok',
+        detail: '仅甲群可见的阶段',
+        elapsed_ms: 196,
+        trace_id: 'round-2',
+        chat: '甲群',
+      },
+    ].map((row) => ({ at: '2026-12-29T07:16:1' + row.id + 'Z', chat: '乙群', sender: '小林', ...row }))
     let changed = false,
       retry = false
     const count = (name) => gets.filter((path) => path === name).length
@@ -103,6 +138,19 @@ async function main() {
         return route.fulfill({ path: path.join(root, name === '/' ? 'index.html' : name.slice(1)) })
       }
       gets.push(name)
+      if (name === '/v1/deliveries') return json({ items: [] })
+      if (name === '/v1/traces') {
+        traceChats.push(url.searchParams.get('chat'))
+        if (traceFailure) return route.fulfill({ status: 503, json: { error: '暂时无法读取事件' } })
+        // Include another group's rows even in a scoped result to verify isolation.
+        return json({
+          items: allEvents,
+          windows: [
+            { chat: '甲群', status: 'wait', detail: '正在打开独立群窗口' },
+            { chat: '乙群', status: 'ok', detail: '正在监听独立窗口' },
+          ],
+        })
+      }
       if (name === '/v1/recovery')
         return json({
           chat: url.searchParams.get('chat'),
@@ -136,10 +184,17 @@ async function main() {
         const expected = patch?.chat === chat ? patch.settings : {}
         return json({
           chat,
-          version: '0.16.0',
+          version: 'offline',
           mode: 'auto',
           expected,
           settings: {
+            window_monitor: true,
+            trace_enabled: true,
+            image_max_edge: 640,
+            image_capture_retries: 3,
+            image_followup_seconds: 600,
+            image_merge_ms: 3500,
+            image_casual: true,
             image_capture: false,
             image_analyze: false,
             image_engine: 'local_vlm',
@@ -391,6 +446,107 @@ async function main() {
       }
     }
     console.log('PASS  功能诊断、分群视觉与召回、队列独立保存和移动端布局')
+    const shots = process.env.WECHAT_UI_PREVIEW_DIR
+    async function preview(name, locator) {
+      if (!shots) return
+      fs.mkdirSync(shots, { recursive: true })
+      await page.locator('.toast').first().waitFor({ state: 'hidden', timeout: 10000 })
+      await locator.evaluate((el) => el.scrollIntoView({ block: 'center' }))
+      await locator.screenshot({ path: path.join(shots, name + '.png'), animations: 'disabled' })
+    }
+    await click('原图与视觉')
+    const num = (name) => page.getByRole('spinbutton', { name, exact: true })
+    const sw = (name) => page.getByRole('switch', { name: new RegExp(name) })
+    assert.equal(await num('分析图最长边').inputValue(), '640')
+    await num('分析图最长边').fill('2049')
+    assert.ok(await page.getByRole('button', { name: '保存本群设置' }).isDisabled())
+    await click('多群调度')
+    await page.getByText(/设为 384 至 2048/).waitFor()
+    await sw('独立群窗口监听').uncheck()
+    await sw('记录消息处理过程').uncheck()
+    await click('原图与视觉')
+    await num('分析图最长边').fill('960')
+    await num('原图重试次数').fill('0')
+    await num('看图追问时长').fill('900')
+    await num('图文合并等待').fill('4200')
+    await page.getByRole('slider', { name: '图文合并等待滑块' }).press('ArrowRight')
+    await sw('自然看图回复').uncheck()
+    await click('保存本群设置')
+    await page.waitForFunction(
+      () =>
+        document.querySelector('.dx footer')?.innerText.includes('乙群') &&
+        document.querySelector('.dx footer .primary')?.disabled,
+    )
+    assert.deepEqual(patch, {
+      chat: '乙群',
+      expected: {},
+      settings: {
+        window_monitor: false,
+        trace_enabled: false,
+        image_max_edge: 960,
+        image_capture_retries: 0,
+        image_followup_seconds: 900,
+        image_merge_ms: 4201,
+        image_casual: false,
+      },
+    })
+    assert.equal(await num('原图重试次数').inputValue(), '0')
+    await page.getByLabel('诊断群组').selectOption('甲群')
+    await page.waitForFunction(() => document.querySelector('.dx footer')?.innerText.includes('甲群'))
+    assert.equal(await num('原图重试次数').inputValue(), '3')
+    await page.setViewportSize({ width: 1440, height: 1450 })
+    await preview('trace-settings', page.locator('.dx'))
+    await page.getByLabel('诊断群组').selectOption('乙群')
+    await page.waitForFunction(() => document.querySelector('.dx footer')?.innerText.includes('乙群'))
+    await click('消息处理追踪')
+    const board = page.locator('.trace-page')
+    const list = board.getByRole('list', { name: '事件列表' })
+    const timeline = board.getByRole('list', { name: '同一追踪的阶段' })
+    await list.getByText('完成图片分析').waitFor()
+    assert.equal(traceChats.at(-1), '乙群')
+    assert.doesNotMatch(await board.innerText(), /仅甲群可见的阶段|正在打开独立群窗口/)
+    assert.equal(await timeline.locator('li').count(), 4)
+    assert.match(await timeline.innerText(), /接收到图片[\s\S]*图片分析[\s\S]*生成回复[\s\S]*微信投递/)
+    assert.match(await timeline.innerText(), /1.62 秒/)
+    assert.match(await timeline.innerText(), /15:16:18/)
+    await list.getByText('已核对群窗口').click()
+    assert.equal(await timeline.locator('li').count(), 1)
+    await board.getByText('错误 1', { exact: true }).click()
+    assert.equal(await list.locator('li').count(), 1)
+    await page.getByLabel('处理阶段').selectOption('vision')
+    await click('清除筛选')
+    await page.getByLabel('追踪群聊').selectOption('')
+    await list.getByText('仅甲群可见的阶段').waitFor()
+    assert.equal(traceChats.at(-1), null)
+    assert.equal(await timeline.locator('li').count(), 4)
+    await page.getByLabel('处理结果').selectOption('wait')
+    assert.equal(await list.locator('li').count(), 1)
+    await page.getByLabel('处理结果').selectOption('')
+    await preview('traces-desktop', board)
+    for (const width of [320, 360, 390, 768, 1090, 1180, 1440]) {
+      await page.setViewportSize({ width, height: 1900 })
+      assert.ok(
+        await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1),
+        'trace overflow ' + width,
+      )
+      if (width === 390) await preview('traces-phone', board)
+    }
+    await board.getByLabel('每 5 秒刷新').uncheck()
+    traceFailure = true
+    await click('刷新追踪')
+    await board.getByText(/暂时无法读取事件/).waitFor()
+    assert.ok(await list.getByText('接收到图片').isVisible())
+    traceFailure = false
+    await board.getByRole('button', { name: '重试' }).click()
+    await board.getByText(/暂时无法读取事件/).waitFor({ state: 'hidden' })
+    await list.getByText('完成图片分析').click()
+    await board.getByText('检查本群设置').click()
+    await num('原图重试次数').waitFor()
+    assert.equal(await page.getByLabel('诊断群组').inputValue(), '乙群')
+    await menu('logs')
+    await page.locator('.hist-actions').getByText('消息处理追踪').click()
+    await list.getByText('仅甲群可见的阶段').waitFor()
+    console.log('PASS  消息追踪入口、分群参数、范围限制、跨群隔离、耗时、刷新重试和手机布局')
     assert.deepEqual(errors, [])
     console.log('PASS  慢网下即时导航、分区读取、写后失效、失败重试、同名群隔离、原图归属与提取结果')
   } finally {

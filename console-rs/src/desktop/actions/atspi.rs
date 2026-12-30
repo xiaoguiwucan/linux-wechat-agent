@@ -246,7 +246,8 @@ impl Reader {
                 continue;
             }
             match self.label(n, true)?.as_str() {
-                "frame" if self.rect(n)? == rect && frame.replace(n).is_none() => {}
+                "frame" if self.rect(n)? != rect => {}
+                "frame" if frame.replace(n).is_none() => {}
                 "popup menu" if menu.replace(n).is_none() => {}
                 _ => return Err("ambiguous"),
             }

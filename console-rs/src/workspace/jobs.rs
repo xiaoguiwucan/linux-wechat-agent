@@ -392,6 +392,21 @@ mod tests {
     }
 
     #[test]
+    fn detached_append_needs_a_unique_overlapping_anchor() {
+        let old = json!({"window_id":7,"active":"演练群","members":3,"detached_verified":true,
+          "messages":[{"text":"旧话题"},{"text":"问题甲","kind":"text","sender":"甲"}]});
+        let mut new = old.clone();
+        new["messages"] = json!([{"text":"问题甲","kind":"text","sender":""},{"text":"问题乙","kind":"text","sender":"乙"}]);
+        assert!(appended_to(&old, &new, 1));
+        assert!(!appended_to(&old, &new, 0));
+        new["messages"][0]["sender"] = json!("乙");
+        assert!(!appended_to(&old, &new, 1));
+        new["messages"][0]["sender"] = json!("甲");
+        new["window_id"] = json!(5);
+        assert!(!appended_to(&old, &new, 1));
+    }
+
+    #[test]
     fn an_append_requires_a_witness_and_preserves_the_earlier_body_sender_and_members() {
         let old = json!({"window_id":7,"active":"演练群","members":3,
             "messages":[{"sender":"甲","kind":"text","text":"原句"}]});
@@ -400,7 +415,7 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(json!({"sender":"乙","kind":"text","text":"另一个问题"}));
-        assert!(appended_to(&old, &live));
+        assert!(appended_to(&old, &live, 0));
         assert!(!Queues::default().verified(&job("a", true).batch.rule, &live));
         for (pointer, bad) in [
             ("/members", json!(4)),
@@ -412,7 +427,7 @@ mod tests {
         ] {
             let mut changed = live.clone();
             *changed.pointer_mut(pointer).unwrap() = bad;
-            assert!(!appended_to(&old, &changed), "{pointer}");
+            assert!(!appended_to(&old, &changed, 0), "{pointer}");
         }
     }
 }

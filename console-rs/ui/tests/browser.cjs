@@ -1085,12 +1085,15 @@ async function browserTest() {
     await showSettings()
     await details.getByText('本群补充 · 先给结论').waitFor()
     assert.deepEqual(rules[8], { rule: { ...rules[7].rule, policy: personal } })
+    const runtime = { window_monitor: false, trace_enabled: true, image_capture_retries: 0, image_merge_ms: 2500 }
+    managed.set(other, { ...managed.get(other), policy: { ...personal, ...runtime } })
     await page.reload()
     await showSettings()
     await details.getByText('本群补充 · 先给结论').waitFor()
     assert.equal(await field('活跃度').inputValue(), 'active')
     assert.equal(await field('连续对话时长（秒）').inputValue(), '180')
     await button('恢复继承').click()
+    assert.ok(await button('恢复继承').isDisabled())
     assert.equal(await field('活跃度').inputValue(), '')
     assert.equal(await field('会话保留时长（秒）').inputValue(), '')
     await simulate()
@@ -1105,7 +1108,7 @@ async function browserTest() {
     await field('语义判断').selectOption('false')
     await save.click()
     await details.getByText('180 秒').waitFor({ state: 'hidden' })
-    assert.deepEqual(rules[9].rule.policy, { ...personal, followup_seconds: 0, semantic: false })
+    assert.deepEqual(rules[9].rule.policy, { ...runtime, ...personal, followup_seconds: 0, semantic: false })
     await follow()
     await field('连续对话').check()
     await field('连续对话时长（秒）').fill('120')
@@ -1209,6 +1212,7 @@ async function browserTest() {
     await showSettings()
     await details.getByText('熟悉大家的记录员').waitFor()
     const advancedPolicy = {
+      ...runtime,
       ...personal,
       semantic: false,
       followup_seconds: 120,

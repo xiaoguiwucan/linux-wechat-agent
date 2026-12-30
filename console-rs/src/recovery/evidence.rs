@@ -227,7 +227,11 @@ pub(super) fn visible(frame: &Value, t: &Ticket, r: &Rule, after: i64) -> R<(Vec
         || frame["verified"] != true
         || frame["group"] != true
         || frame["draft"] != false
-        || frame["switchable"] != true
+        || (frame["switchable"] != true
+            && (frame["detached_verified"] != true
+                || frame["popup"] != false
+                || frame["panel_open"] != false
+                || frame["searching"] != false))
         || !frame["window_id"].is_u64()
         || crate::discovery::ambiguous(&r.chat)
     {
