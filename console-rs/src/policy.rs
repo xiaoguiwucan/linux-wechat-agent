@@ -173,6 +173,38 @@ fn matches_inbound(saved: &Value, visible: &[Value]) -> bool {
     }
 }
 
+fn linked_photo_inbound(
+    rule: &crate::store::Rule,
+    q: &Value,
+    sent: &Value,
+    earlier: &[Value],
+) -> bool {
+    let Some((photo, before)) = earlier.split_last() else {
+        return false;
+    };
+    let sender = text(q, "sender");
+    if q["delivery"] != "confirmed"
+        || !sent["reply_to"].is_i64()
+        || sent["reply_to"] != q["id"]
+        || text(q, "paired_image").is_empty()
+        || sender.is_empty()
+        || !(photo["kind"] == "image" || photo["image_candidate"] == true)
+        || photo["own"] == true
+        || !photo["quoted_target"].is_null()
+        || (!text(photo, "sender").is_empty() && photo["sender"] != sender)
+        || (!before.is_empty() && !matches_inbound(q, before))
+    {
+        return false;
+    }
+    matches!(
+        crate::photos::followup_claim(
+            &rule.chat,
+            sender,
+            &json!({"sender":sender,"uid":q["paired_image"]})
+        ),
+        Ok(Some(_))
+    )
+}
 fn live_policy(rule: &crate::store::Rule, recent: &Value, transcript: &[Value]) -> Value {
     let mut policy = rule.policy.clone();
     if policy["followup_seconds"].as_u64().unwrap_or(0) == 0 {
@@ -206,7 +238,9 @@ fn live_policy(rule: &crate::store::Rule, recent: &Value, transcript: &[Value]) 
                         !text(current, "sender").is_empty()
                             && current["sender"] == q["sender"]
                             && q["kind"] == "received"
-                            && (earlier.is_empty() || matches_inbound(q, earlier))
+                            && (earlier.is_empty()
+                                || matches_inbound(q, earlier)
+                                || linked_photo_inbound(rule, q, sent, earlier))
                     }
                     None => earlier.is_empty() && prev["own"] == true,
                 }
@@ -338,6 +372,23 @@ pub async fn plan(
                 }
                 output["reply"] = v["reply"].clone();
                 output["send_delay_seconds"] = v["send_delay_seconds"].clone();
+            }
+            Err(reason)
+                if output["lane"] == "direct"
+                    && output["self_mention"] == true
+                    && matches!(
+                        reason.as_str(),
+                        "模型响应超时，请检查服务或增加超时时间"
+                            | "模型连接失败，请检查地址、网络和证书"
+                            | "模型响应超时，未收到完整内容"
+                            | "回复生成超时，请检查模型状态"
+                    ) =>
+            {
+                // A transport outage is different from a rejected answer,
+                // unclear identity, disabled skill, or revoked permission.
+                output["reply"] = json!("刚才连不上，等会儿再问我一下吧");
+                output["reason"] = json!("明确 @ 本人，模型连接失败，改用简短提示");
+                output["send_delay_seconds"] = json!(1.0);
             }
             Err(reason) => {
                 output["decision"] = json!("silent");

@@ -1021,6 +1021,15 @@ impl Frame {
         })
     }
 
+    pub(super) fn transcript_point(&self, payload: &Value) -> Option<[i64; 2]> {
+        let t = &payload["tree"];
+        let mut parts = Controls::default();
+        parts.visit(t);
+        let [list] = parts.transcripts.as_slice() else {
+            return None;
+        };
+        self.window.point(Rect::parse(&t["bounds"])?, list, None)
+    }
     pub(super) fn new_messages_at(&self, payload: &Value) -> Option<[i64; 2]> {
         fn pending(n: &Value) -> bool {
             if !visible(n)

@@ -5,7 +5,7 @@ use crate::{store::Rule, workspace::text, App};
 use chrono::{SecondsFormat, Utc};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -52,24 +52,50 @@ fn unique<'a>(rows: &'a [Value], name: &str) -> Option<&'a Value> {
 pub(crate) struct Sample {
     window: Option<u64>,
     sessions: Vec<Value>,
-    safe: bool,
+    main_safe: bool,
+    main_blocked: bool,
+    detached: BTreeMap<String, bool>,
 }
 impl Sample {
+    fn safe(&self, rule: &Rule) -> bool {
+        if rule.policy["room_isolation"] == false && self.main_blocked {
+            return false;
+        }
+        self.detached
+            .get(&rule.chat)
+            .copied()
+            .unwrap_or(self.main_safe)
+    }
     pub(crate) fn read(frame: &Value) -> Self {
+        let mut detached = BTreeMap::new();
+        for child in frame["detached"].as_array().into_iter().flatten() {
+            let title = text(child, "active");
+            if title.is_empty() {
+                continue;
+            }
+            let safe = child["detached_verified"] == true
+                && child["desktop_read_only"] != true
+                && ["draft", "popup", "panel_open", "searching"]
+                    .iter()
+                    .all(|k| child[*k] == false);
+            // Duplicate titles must not be arbitrated by iteration order.
+            detached
+                .entry(title.to_owned())
+                .and_modify(|v| *v = false)
+                .or_insert(safe);
+        }
+        let main_blocked = frame["draft"] != false
+            || frame["popup"] == true
+            || frame["panel_open"] == true
+            || frame["searching"] == true
+            || frame["desktop_read_only"] == true;
         Self {
             window: frame["window_id"]
                 .as_u64()
                 .filter(|_| frame["signed_out"] != true && frame["logged_in"] == true),
-            safe: frame["draft"] == false
-                && frame["popup"] != true
-                && (frame["switchable"] == true
-                    || frame["detached"].as_array().is_some_and(|a| {
-                        a.iter().any(|r| {
-                            r["detached_verified"] == true
-                                && r["draft"] == false
-                                && r["panel_open"] == false
-                        })
-                    })),
+            main_safe: !main_blocked && frame["switchable"] == true,
+            main_blocked,
+            detached,
             sessions: frame["sessions"].as_array().cloned().unwrap_or_default(),
         }
     }
@@ -122,6 +148,10 @@ pub(crate) struct State {
     queue: VecDeque<Ticket>,
     current: Option<String>,
     heartbeat: Option<Instant>,
+    // Retain the highest unread badge across a temporary desktop modal.
+    blocked: BTreeMap<String, Value>,
+    // Muted rooms can replace the preview without changing a numeric badge.
+    preview: BTreeMap<String, String>,
 }
 
 impl State {
@@ -137,28 +167,82 @@ impl State {
     pub(crate) fn forget(&mut self, chat: &str) {
         self.queue.retain(|t| t.name != chat);
         self.seen.remove(chat);
+        self.blocked.remove(chat);
+        self.preview.remove(chat);
     }
     pub(crate) fn observe(&mut self, sample: Option<Sample>, rules: &[Rule]) {
         let window = sample.as_ref().and_then(|s| s.window);
         if window != self.window {
             self.window = window;
             self.seen.clear();
+            self.blocked.clear();
+            self.preview.clear();
             self.heartbeat = None;
             self.queue.retain(|t| t.manual);
         }
-        let Some(s) = sample.filter(|s| s.safe && s.window.is_some()) else {
+        let Some(s) = sample.filter(|s| s.window.is_some()) else {
             return;
         };
+        self.blocked
+            .retain(|k, _| rules.iter().any(|r| r.chat == *k && enabled(r)));
         for rule in rules.iter().filter(|r| enabled(r)) {
             let name = &rule.chat;
-            if self.seen.contains(name) {
-                continue;
-            }
             let Some(row) = unique(&s.sessions, name) else {
                 continue;
             };
+            let digest = crate::store::hash(&json!([row["preview"], row["time"]]).to_string());
+            let changed = self
+                .preview
+                .insert(name.clone(), digest.clone())
+                .is_some_and(|v| v != digest);
+            if !s.safe(rule) {
+                let unread = row["unread"].as_u64().unwrap_or(0);
+                if unread > 0 || (changed && !text(row, "preview").is_empty()) {
+                    let entry = self
+                        .blocked
+                        .entry(name.clone())
+                        .or_insert_with(|| row.clone());
+                    if entry["unread"].as_u64().unwrap_or(0) <= unread {
+                        *entry = row.clone();
+                    }
+                }
+                continue;
+            }
+            if self.seen.contains(name) && !self.blocked.contains_key(name) {
+                continue;
+            }
+            // Never discard a newly observed gap behind an in-flight scan or
+            // photo retry. On the next safe sample it can be scheduled anew.
+            if self.current.as_ref() == Some(name) {
+                continue;
+            }
+            let queued = self.queue.iter_mut().find(|t| &t.name == name);
+            if queued
+                .as_ref()
+                .is_some_and(|t| t.manual || t.retry.is_some())
+            {
+                continue;
+            }
+            let blocked = self.blocked.remove(name);
+            // Clearing a badge also strips its "[N条]" prefix. Preserve the
+            // entire original evidence together, never transplant its count
+            // or sender onto a later, unrelated preview.
+            let row = blocked
+                .as_ref()
+                .filter(|old| {
+                    old["unread"].as_u64().unwrap_or(0) > row["unread"].as_u64().unwrap_or(0)
+                })
+                .unwrap_or(row);
             self.seen.insert(name.clone());
-            if self.current.as_ref() != Some(name) && !self.queue.iter().any(|t| &t.name == name) {
+            if let Some(t) = queued {
+                if blocked.is_some()
+                    && t.original.as_ref().is_none_or(|v| {
+                        v["unread"].as_u64().unwrap_or(0) <= row["unread"].as_u64().unwrap_or(0)
+                    })
+                {
+                    *t = Ticket::new(name, Some(row), false);
+                }
+            } else {
                 self.queue.push_back(Ticket::new(name, Some(row), false));
             }
         }
@@ -233,6 +317,9 @@ async fn inspect(s: &App, t: &Ticket, rules: &[Rule]) -> R<Option<Selection>> {
     let Ok(_lock) = s.write.try_lock() else {
         return Ok(None);
     };
+    if s.desktop.exporting() {
+        return Ok(None);
+    }
     let frame = s.desktop.snapshot().await?;
     if rules
         .iter()
@@ -310,6 +397,9 @@ async fn restore(s: &App, selection: &Selection, rules: &[Rule]) {
     let Ok(_lock) = s.write.try_lock() else {
         return;
     };
+    if s.desktop.exporting() {
+        return;
+    }
     let Ok(current) = s.desktop.snapshot().await else {
         return;
     };
@@ -491,6 +581,64 @@ async fn process(s: &Arc<App>, t: &mut Ticket) -> R<bool> {
             }
         }
     }
+    if let Some(window) = &selected {
+        let pages = rule.policy["recovery_pages"]
+            .as_u64()
+            .unwrap_or(3)
+            .clamp(1, 8) as usize;
+        let target = t
+            .original
+            .as_ref()
+            .and_then(|r| r["unread"].as_u64())
+            .unwrap_or(0) as usize;
+        let visible = window.frame["messages"].as_array().map_or(0, Vec::len);
+        // Preserve indexes on the actual visible page. Older rows are solely
+        // historical evidence and must never trigger sending or photo actions.
+        if pages > 1
+            && visible > 0
+            && target > visible
+            && window.frame["detached_verified"] == true
+            && error.starts_with("未读 ")
+            && !s.monitor.lock().await.reserved(&window.frame, &rules)
+        {
+            let need = target.min(limit(rule));
+            match s.desktop.earlier(&window.frame, pages, need).await {
+                Ok(mut older) if !older.is_empty() => {
+                    let offset = older.len();
+                    let mut combined = window.frame.clone();
+                    older.extend(window.frame["messages"].as_array().unwrap().iter().cloned());
+                    combined["messages"] = json!(older);
+                    if let Ok((rows, warning)) = evidence::visible(&combined, t, rule, after) {
+                        let mut prefix = Vec::new();
+                        for mut item in rows
+                            .into_iter()
+                            .filter(|v| v.index.is_some_and(|n| n < offset))
+                        {
+                            item.index = None;
+                            prefix.push(item);
+                        }
+                        let n = prefix.len();
+                        prefix.append(&mut native);
+                        native = prefix;
+                        error = warning;
+                        crate::trace::emit(
+                            &rule.chat,
+                            "",
+                            "receive",
+                            "ok",
+                            &format!("历史翻页新增 {n} 个待核对位置，不触发自动回复"),
+                            0,
+                        );
+                    }
+                }
+                Err(reason) => crate::trace::emit(&rule.chat, "", "receive", "skip", &reason, 0),
+                _ => {}
+            }
+        }
+    }
+    if !error.is_empty() {
+        crate::trace::emit(&rule.chat, "", "receive", "skip", &error, 0);
+    }
     let r = rule.clone();
     let at = t.at;
     let archive = tokio::task::spawn_blocking(move || evidence::archive(&r, after, at))
@@ -539,7 +687,12 @@ pub(crate) async fn watch(s: Arc<App>) {
                 && state.heartbeat.is_none_or(|t| t.elapsed().as_secs() >= 20)
             {
                 state.heartbeat = Some(Instant::now());
-                state.seen.clone()
+                state
+                    .seen
+                    .iter()
+                    .filter(|name| !state.blocked.contains_key(*name))
+                    .cloned()
+                    .collect()
             } else {
                 BTreeSet::new()
             };

@@ -332,7 +332,13 @@
     padding: 10px;
   }
   .dx-top small {
-    margin-right: auto;
+    order: 1;
+    flex-basis: 100%;
+    font-size: 12px;
+  }
+  .dx-top .btn {
+    flex: 1 1 auto;
+    justify-content: center;
   }
   .dx-panel {
     width: 100%;
@@ -387,4 +393,85 @@
   margin: 0;
   color: #ab4738;
   font-size: 13px;
+}
+
+.dx-wide,
+.dx-precise > small {
+  grid-column: 1/-1;
+}
+.dx-precise > small {
+  line-height: 1.45;
+}
+.dx-precise > small span {
+  display: block;
+  font-size: 12px;
+  color: #537063;
+  margin-top: 2px;
+}
+.dx .dx-select > span {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.dx-select textarea[aria-invalid='true'] {
+  border-color: #ab4738;
+}
+.dx-invalid button {
+  margin-left: 10px;
+  text-decoration: underline;
+  font-weight: 600;
+}
+.dx-habits .dx-tip {
+  margin: 10px 0 20px;
+}
+.dx-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  background: #f1f8f4;
+  border-radius: 9px;
+  margin-top: 10px;
+}
+.dx-note > svg {
+  color: var(--green);
+  flex-shrink: 0;
+  margin-top: 3px;
+}
+.dx-note small {
+  color: #35624f;
+}
+.dx h3.dx-subtitle {
+  margin-top: 24px;
+}
+.dx-picture .dx-fields {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+@media (max-width: 1200px) {
+  .dx-picture .dx-fields {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .dx-tabs {
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .dx-tabs button {
+    min-height: 43px;
+  }
+}
+@media (max-width: 640px) {
+  .dx-picture .dx-fields {
+    grid-template-columns: 1fr;
+  }
+  .dx-tabs {
+    gap: 0 4px;
+  }
+  .dx-precise > small span {
+    display: inline-block;
+    margin-left: 4px;
+  }
+  .dx-precise input[type='number'] {
+    font-size: 16px;
+    width: 88px;
+  }
 }

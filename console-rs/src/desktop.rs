@@ -3,6 +3,7 @@
 
 mod actions;
 mod catalog;
+mod pages;
 mod quote;
 mod rooms;
 pub(crate) use quote::Quote;
@@ -211,6 +212,7 @@ impl Desktop {
     ) -> Result<Vec<u8>, String> {
         let _write = self.lock.write().await;
         let ep = self.endpoint()?;
+        let _photo = rooms::Export::start(title);
         let before = ep.active_room(title, None).await?;
         before.require_group(title)?;
         before.require_empty()?;
@@ -253,6 +255,7 @@ impl Desktop {
     ) -> Result<Vec<u8>, String> {
         let _write = self.lock.write().await;
         let ep = self.endpoint()?;
+        let _photo = rooms::Export::start(title);
         let check = |f: &Frame| -> Result<Value, String> {
             f.require_group(title)?;
             f.require_empty()?;

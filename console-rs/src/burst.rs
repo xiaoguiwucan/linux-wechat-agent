@@ -313,6 +313,9 @@ impl Batch {
     pub(crate) fn age(&self, now: Instant) -> Duration {
         now.saturating_duration_since(self.last)
     }
+    pub(crate) fn observed_rows(&self) -> usize {
+        self.evidence.len()
+    }
     // An image occupies one position in the transcript. Preserve it as a
     // boundary so no later message can shift a proof onto a neighbouring row.
     pub(crate) fn observe_image(
@@ -334,9 +337,15 @@ impl Batch {
         self.reason = "图片已到，核对原图和发言人".into();
         self.evidence.iter().any(Option::is_some)
     }
-    pub(crate) fn await_image(&mut self, delay: Duration) {
-        if !self.interrupted && self.wait < delay {
-            self.wait = delay.min(self.options.maximum);
+    pub(crate) fn await_image(&mut self, delay: Duration, explicit: bool) {
+        if !self.interrupted && (explicit || self.wait < delay) {
+            // An explicitly addressed picture question has a separate
+            // upload deadline. It must survive a shorter text-only cap.
+            let elapsed = self.last.saturating_duration_since(self.first);
+            if explicit {
+                self.options.maximum = self.options.maximum.max(elapsed + delay);
+            }
+            self.wait = delay.min(self.options.maximum.saturating_sub(elapsed));
             self.reason = "等待同一位群友补充图片".into();
         }
     }

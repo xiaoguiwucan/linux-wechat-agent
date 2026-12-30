@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 mod jobs;
+mod reliable;
 type R<T> = Result<T, String>;
 pub fn text<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or_default()
@@ -137,6 +138,15 @@ async fn deliver_checked(
     mode: &'static str,
     direct: Option<(&Rule, &Value, &crate::burst::Turn)>,
 ) -> R<Value> {
+    // An ongoing file export already holds the input lease. Do not
+    // hold the workspace lock while waiting for it to release the mouse.
+    let started = Instant::now();
+    while mode == "auto" && s.desktop.exporting() {
+        if started.elapsed() >= Duration::from_secs(12) {
+            return Err("微信有弹窗，请处理后重试".into());
+        }
+        tokio::time::sleep(Duration::from_millis(90)).await;
+    }
     let _lock = s.write.lock().await;
     let id = text(&input, "request_id").to_owned();
     let name = text(&input, "chat").to_owned();
@@ -178,6 +188,13 @@ async fn deliver_checked(
             .as_array()
             .and_then(|a| a.last())
             .ok_or(REVISION_CHANGED)?;
+        if crate::multichat::image_question_wait(rule, text(&turn.newest, "text")).is_some()
+            && (last["kind"] == "image" || last["image_candidate"] == true)
+        {
+            // This is a different upload from the one used for generation.
+            // A native quote would not make a stale visual answer correct.
+            return Err("生成后又有图片到达，停止发送旧草稿".into());
+        }
         let quote = quote_for_turn(rule, &turn.newest, last, &json!({"require_quote":true}))?
             .ok_or(REVISION_CHANGED)?;
         input["quote"] = json!(quote);
@@ -345,11 +362,7 @@ pub async fn configure(s: &App, value: Value) -> R<Value> {
     if let Some(existing) = s.store.for_chat(&r.chat).await? {
         if let Some(saved) = existing.policy.as_object() {
             for (key, val) in saved {
-                if matches!(key.as_str(), "trace_enabled" | "window_monitor")
-                    || ["image_", "async_", "recovery_", "recall_"]
-                        .iter()
-                        .any(|p| key.starts_with(p))
-                {
+                if crate::vision::runtime_key(key) {
                     r.policy[key] = val.clone();
                 }
             }
@@ -740,7 +753,8 @@ pub(crate) async fn dispatch(s: &Arc<App>) -> R<Option<tokio::sync::oneshot::Rec
         return Ok(None);
     }
     let seed = hash(&format!(
-        "auto/{}/{}/{}",
+        "auto/{}/{}/{}/{}",
+        (chrono::Utc::now().timestamp() + 28800).div_euclid(86400),
         rule.chat,
         revision(&frame),
         text(rows.last().unwrap(), "time")
@@ -777,7 +791,7 @@ async fn process(s: &Arc<App>, batch: jobs::Batch) -> R<()> {
         epoch,
         seed,
         recheck,
-        ..
+        received,
     } = batch;
     if !s.monitor.lock().await.unchanged(&rule.chat, epoch) {
         return Err("接话规则已变更，取消排队任务".into());
@@ -835,7 +849,15 @@ async fn process(s: &Arc<App>, batch: jobs::Batch) -> R<()> {
         let linked = text(&turn.newest, "trace_id").to_owned();
         let outcome = crate::trace::scope(
             linked.clone(),
-            reply_one(s, &rule, &current, turn, epoch, recheck, request_id),
+            reply_one(
+                s,
+                &rule,
+                &current,
+                turn,
+                epoch,
+                recheck,
+                (request_id, received),
+            ),
         )
         .await;
         if outcome.is_err() {
@@ -938,6 +960,9 @@ fn quote_for_turn(rule: &Rule, newest: &Value, tail: &Value, decision: &Value) -
         "off" => false,
         _ => {
             required
+                || (rule.policy["quote_direct"] == true && decision["self_mention"] == true)
+                || (rule.policy["quote_image"] != false
+                    && !text(&newest["image_context"], "uid").is_empty())
                 || decision["parallel_count"].as_u64().unwrap_or(0) > 1
                 || newest["quoted_target"].is_string()
         }
@@ -955,14 +980,9 @@ async fn reply_one(
     turn: &crate::burst::Turn,
     epoch: u64,
     recheck: Option<i64>,
-    request_id: String,
+    (request_id, received): (String, Instant),
 ) -> R<Option<String>> {
-    let observed_tail = frame["messages"]
-        .as_array()
-        .and_then(|a| a.last())
-        .ok_or(REVISION_CHANGED)?;
     let newest = &turn.newest;
-    let transcript = &turn.transcript;
     // A named sender remains mandatory even when no keyword is configured.
     let body = text(newest, "text");
     let sender = text(newest, "sender");
@@ -997,10 +1017,31 @@ async fn reply_one(
         return Ok(None);
     }
     let persona = rule.strategy == "persona";
-    let message = recheck
-        .is_none()
-        .then(|| (body.to_owned(), sender.to_owned()));
-    let counts = s.store.receive(chat.clone(), message).await?;
+    let guarded = reliable::direct(rule, newest);
+    let counts = if guarded {
+        let proof = reliable::proof(rule, frame, turn);
+        let Some(counts) = s
+            .store
+            .receive_direct(&chat, sender, body, proof, &request_id, recheck)
+            .await?
+        else {
+            crate::trace::emit(
+                &chat,
+                sender,
+                "decision",
+                "skip",
+                "已登记过同一条直接提问，不重复生成或提交",
+                0,
+            );
+            return Ok(None);
+        };
+        counts
+    } else {
+        let message = recheck
+            .is_none()
+            .then(|| (body.to_owned(), sender.to_owned()));
+        s.store.receive(chat.clone(), message).await?
+    };
     let plan_start = Instant::now();
     crate::trace::emit(
         &chat,
@@ -1010,26 +1051,43 @@ async fn reply_one(
         "已登记收信，开始核对接话规则",
         0,
     );
+    let (mut result, replacement) = if persona {
+        let source = reliable::Source {
+            recent: &recent,
+            counts,
+            recheck: recheck.is_some(),
+            received,
+        };
+        match reliable::plan(s, rule, frame, turn, epoch, source).await {
+            Ok(planned) => planned,
+            Err(e) => {
+                if guarded {
+                    let failed = json!({"request_id":request_id,"time":chrono::Utc::now().to_rfc3339(),"chat":chat,
+                        "sender":sender,"message":body,"parts":newest["parts"],"self_mention":true,
+                        "lane":"direct","decision":"silent","delivery":"cancelled",
+                        "reason":"生成或等待图片时核验中断，未提交微信"});
+                    s.store.log_decision(chat.clone(), failed).await?;
+                }
+                return Err(e);
+            }
+        }
+    } else {
+        (Value::Null, None)
+    };
+    let (frame, turn) = replacement
+        .as_ref()
+        .map(|(f, t)| (f, t))
+        .unwrap_or((frame, turn));
+    let newest = &turn.newest;
+    let observed_tail = frame["messages"]
+        .as_array()
+        .and_then(|a| a.last())
+        .ok_or(REVISION_CHANGED)?;
     let mut delay = 0.;
     let checked_config;
     let mut lane = "active";
     let quote;
     let out = if persona {
-        let mut result = jobs::plan(
-            s,
-            rule,
-            epoch,
-            policy::plan(
-                s,
-                rule,
-                newest,
-                &recent,
-                counts,
-                recheck.is_some(),
-                transcript,
-            ),
-        )
-        .await?;
         if newest["multiple_turns"] == true && result["sticker_label"].is_string() {
             result["sticker_label"] = Value::Null;
             result["skill_status"] = json!("skipped");
@@ -1051,6 +1109,18 @@ async fn reply_one(
             plan_start.elapsed().as_millis() as u64,
         );
         let mut decision = policy::decision(&result, &chat);
+        // Keep only the verified row key. A later follow-up may still see
+        // the image between the original question and our confirmed echo.
+        if result["skill_id"] == "image-understanding"
+            && result["skill_status"] == "success"
+            && newest["image_context"]["position"] == "after"
+            && newest["image_context"]["sender"] == sender
+        {
+            decision["paired_image"] = newest["image_context"]["uid"].clone();
+        }
+        if replacement.is_some() {
+            decision["late_image"] = json!(true);
+        }
         quote = quote_for_turn(rule, newest, observed_tail, &decision);
         decision["message_source"] = json!(newest["message_source"].as_str().unwrap_or("desktop"));
         if result["decision"] == "reply" {
@@ -1163,7 +1233,7 @@ async fn reply_one(
                 "skill_id":out["skill_id"],"skill_signature":out["skill_signature"]});
             let direct=(lane=="direct").then_some((rule, frame, turn));
             let start=Instant::now();
-            let delivered=deliver_checked(s.clone(), input, "auto", direct).await?;
+            let delivered=reliable::submit(s, input, direct).await?;
             if delivered["confirmed"]!=true {
                 state="uncertain";
                 return Err("自动投递未确认，请人工核对".into());
@@ -1181,17 +1251,12 @@ async fn reply_one(
         // must not leave a misleading permanent "pending" in the workbench.
         if matches!(state, "cancelled" | "failed") {
             s.store.mark_decision(&request_id, state).await?;
-            if let Ok(summary) = s.store.summary().await {
-                if let Some(receipt) = summary["items"]
-                    .as_array()
-                    .and_then(|a| a.iter().find(|v| v["id"] == request_id))
-                {
-                    state = match text(receipt, "state") {
-                        "confirmed" => "confirmed",
-                        "failed" => "failed",
-                        _ => "uncertain",
-                    };
-                }
+            if let Some(receipt) = s.store.delivery_state(&request_id).await? {
+                state = match receipt.as_str() {
+                    "confirmed" => "confirmed",
+                    "failed" => "failed",
+                    _ => "uncertain",
+                };
             }
         }
         let mut m = s.monitor.lock().await;

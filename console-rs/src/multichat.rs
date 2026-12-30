@@ -5,6 +5,7 @@ mod media;
 #[cfg(test)]
 mod tests;
 mod windows;
+pub(crate) use media::{image_question_wait, verified_late_image};
 
 use crate::{
     burst::{Batch, Intervals, Options, Turn},
@@ -29,7 +30,8 @@ struct Pending {
     batch: Batch,
     members: Option<u64>,
     image_tail: bool,
-    has_image: bool,
+    live: bool,
+    images: media::Images,
 }
 
 #[derive(Clone, Default)]
@@ -47,7 +49,7 @@ struct Chat {
     image: Option<(String, String)>,
     image_pending: bool,
     image_added: usize,
-    image_at: Option<Instant>,
+    image_at: Option<(Instant, u64)>,
     intervals: Intervals,
     activity: VecDeque<Instant>,
     ahead: VecDeque<(Hint, Instant)>,
@@ -59,6 +61,7 @@ pub(crate) struct Scheduler {
     window: Option<u64>,
     sampled: Option<Instant>,
     paused: bool,
+    read_only: bool,
     // Only the row names are needed to detect a chat promoted into view.
     sidebar: Vec<String>,
     active: String,
@@ -99,7 +102,7 @@ fn tail(frame: &Value) -> Option<&Value> {
     frame["messages"].as_array()?.last()
 }
 
-fn appended(old: &[String], new: &[String]) -> usize {
+pub(crate) fn appended(old: &[String], new: &[String]) -> usize {
     (1..=old.len().min(new.len()))
         .rev()
         .find(|&n| old[old.len() - n..] == new[..n])
@@ -121,9 +124,21 @@ fn usable(frame: &Value) -> bool {
 
 fn source_ready(frame: &Value) -> bool {
     frame["signed_out"] != true
+        && frame["popup"] != true
+        && frame["searching"] != true
+        && frame["draft"] != true
         && frame["window_id"].is_u64()
         && (frame["switchable"] == true || frame["detached_verified"] == true)
         && frame["sessions"].as_array().is_some_and(|s| !s.is_empty())
+}
+
+fn recovery_period(rule: &Rule) -> Duration {
+    Duration::from_secs(
+        rule.policy["room_recovery_seconds"]
+            .as_u64()
+            .unwrap_or(15)
+            .clamp(5, 120),
+    )
 }
 
 pub(crate) fn recent_clock(clock: &str) -> bool {
@@ -208,6 +223,31 @@ impl Scheduler {
     // before each switch. It must not consume an arrival or clear a badge
     // while the message watcher has not yet examined the change.
     pub(crate) fn needs_poll(&self, frame: &Value, rules: &[Rule]) -> bool {
+        // A detached recovery snapshot has its own window id and transcript,
+        // but the parent owns the pending queues for *all* monitored chats.
+        let active = text(frame, "active");
+        let detached = frame["detached_verified"] == true;
+        let cursor = if detached {
+            let Some(child) = self.windows.get(active) else {
+                return true;
+            };
+            if !usable(frame)
+                || frame["desktop_read_only"] == true
+                || child.paused
+                || child.read_only
+            {
+                return true;
+            }
+            child.as_ref()
+        } else {
+            self
+        };
+        if cursor.window != frame["window_id"].as_u64()
+            || self.late > 0
+            || self.windows.values().any(|child| child.late > 0)
+        {
+            return true;
+        }
         let rows = frame["sessions"]
             .as_array()
             .map(Vec::as_slice)
@@ -216,13 +256,14 @@ impl Scheduler {
             .iter()
             .filter(|r| r.mode != "off" && !crate::discovery::ambiguous(&r.chat))
             .any(|rule| {
-                if self.window != frame["window_id"].as_u64() || self.late > 0 {
-                    return true;
-                }
                 let Some(slot) = self.chats.get(&rule.chat) else {
                     return true;
                 };
-                if slot.pending.is_some() || slot.image_pending || !slot.ahead.is_empty() {
+                if slot.pending.is_some()
+                    || slot.image_pending
+                    || !slot.ahead.is_empty()
+                    || crate::feed::waiting(rule)
+                {
                     return true;
                 }
                 let Some(row) = rows.iter().find(|s| s["name"] == rule.chat) else {
@@ -231,15 +272,15 @@ impl Scheduler {
                 if row["duplicate"] == true {
                     return false;
                 }
-                crate::feed::waiting(rule)
-                    || !slot.visible
+                !slot.visible
                     || !slot.initialized
                     || row["unread"].as_u64().unwrap_or_default() > slot.unread
                     || session_hint(text(row, "preview"), &rule.self_name)
                         .is_some_and(|(h, _, _)| Some(&h) != slot.previous.as_ref())
-                    || (frame["active"] == rule.chat
-                        && self.active == rule.chat
-                        && self.transcript != lines(frame))
+                    || (active == rule.chat
+                        && (detached || !self.windows.contains_key(active))
+                        && cursor.active == rule.chat
+                        && cursor.transcript != lines(frame))
             })
     }
 
@@ -251,9 +292,9 @@ impl Scheduler {
         let now = self.now();
         let deadline = self
             .chats
-            .values()
-            .filter(|c| c.visible)
-            .filter_map(|c| c.pending.as_ref().map(|p| p.batch.remaining(now)))
+            .iter()
+            .filter(|(name, c)| c.visible && !self.windows.get(*name).is_some_and(|w| w.read_only))
+            .filter_map(|(_, c)| c.pending.as_ref().map(|p| p.batch.remaining(now)))
             .min();
         let delay = if self.late > 0
             || self.windows.values().any(|w| w.late > 0)
@@ -410,7 +451,12 @@ impl Scheduler {
         let turn = if rule.strategy == "persona" {
             // Keep the Pelorus snapshot unmodified for the final delivery check.
             let mut evidence = selected.clone();
-            crate::feed::enrich(rule, &mut evidence);
+            crate::feed::enrich(
+                rule,
+                &mut evidence,
+                pending.batch.observed_rows(),
+                pending.live,
+            );
             let rows = evidence["messages"]
                 .as_array()
                 .map(Vec::as_slice)
@@ -433,7 +479,7 @@ impl Scheduler {
                 );
                 return Ok(None);
             };
-            media::annotate(rule, &selected, &mut turn, pending.has_image);
+            media::annotate(rule, &selected, &mut turn, &pending.images);
             turn
         } else {
             Vec::new()
@@ -455,10 +501,16 @@ impl Scheduler {
         self.hold_image = false;
         let instant = self.now();
         let window = frame["window_id"].as_u64();
+        let recovering = frame["detached_verified"] == true && self.paused && self.window == window;
+        let ttl = if recovering {
+            rules.first().map_or(GRACE, recovery_period)
+        } else {
+            GRACE
+        };
         let stale = self.paused
             && self
                 .sampled
-                .is_some_and(|at| instant.saturating_duration_since(at) >= GRACE);
+                .is_some_and(|at| instant.saturating_duration_since(at) >= ttl);
         if self.window != window || stale || frame["signed_out"] == true {
             *self = Self::default();
             self.window = window;
@@ -481,6 +533,8 @@ impl Scheduler {
         }
         self.sampled = Some(instant);
         self.paused = false;
+        let was_read_only = self.read_only;
+        self.read_only = frame["desktop_read_only"] == true;
         let sessions = frame["sessions"].as_array().unwrap();
         let active = text(frame, "active");
         let now = if rules.iter().any(|r| r.chat == active) {
@@ -494,6 +548,15 @@ impl Scheduler {
         } else {
             0
         };
+        // A same-body repeat needs an actual extra row after the old tail.
+        // A redrawn badge, an independent wakeup or scrolling back to the
+        // previous tail cannot by themselves prove a second occurrence.
+        let repeated = added > 0
+            && self.transcript.last() == now.last()
+            && now.last().is_some_and(|body| {
+                now.iter().filter(|s| *s == body).count()
+                    > self.transcript.iter().filter(|s| *s == body).count()
+            });
         // A compact room can lose every old row in one polling interval.
         // Require a changed preview and a fresh clock in addition to the
         // independently matching live tail, never infer the whole viewport.
@@ -514,6 +577,23 @@ impl Scheduler {
         self.transcript = now;
         for rule in rules {
             let slot = self.chats.entry(rule.chat.clone()).or_default();
+            if was_read_only
+                && slot.pending.as_ref().is_some_and(|p| {
+                    p.batch.age(instant) > recovery_period(rule)
+                        && p.batch.remaining(instant).is_zero()
+                })
+            {
+                slot.pending = None;
+                slot.ahead.clear();
+                crate::trace::emit(
+                    &rule.chat,
+                    "",
+                    "merge",
+                    "skip",
+                    "群窗持续只读，已超出实时续接时限，保留历史核对",
+                    0,
+                );
+            }
             let mut rows = sessions.iter().filter(|s| s["name"] == rule.chat);
             let Some(row) = rows.next() else {
                 if slot
@@ -604,7 +684,7 @@ impl Scheduler {
                 && (changed || (foreground && new_tail && tail(frame).is_some_and(media::image)));
             slot.image = image;
             if fresh && (known || promoted) {
-                slot.image_at = Some(instant);
+                slot.image_at = window.map(|w| (instant, w));
                 slot.image_added = if foreground {
                     added.max(self.late_rows).max(1)
                 } else if known {
@@ -628,7 +708,23 @@ impl Scheduler {
             }
             slot.ahead
                 .retain(|(_, at)| instant.saturating_duration_since(*at) < Duration::from_secs(2));
-            if !known && !promoted && slot.pending.is_none() {
+            // After a long blockage, only a fresh independent event still
+            // matching the one named live row may cross the new baseline.
+            let restored = recovering
+                && !known
+                && foreground
+                && recent_clock(clock)
+                && hint.as_ref().is_some_and(|(h, _, _)| {
+                    matches_tail(frame, h)
+                        && self
+                            .transcript
+                            .iter()
+                            .filter(|line| **line == h.body)
+                            .count()
+                            == 1
+                        && crate::feed::take_matching(rule, h)
+                });
+            if !known && !promoted && !restored && slot.pending.is_none() {
                 // First sight and ordinary scrolling only establish a baseline.
                 slot.displayed = slot.previous.clone();
                 slot.intervals.boundary();
@@ -701,11 +797,11 @@ impl Scheduler {
                 slot.status = "等待聊天记录同步";
                 continue;
             }
-            let independent = crate::feed::take_matching(rule, &hint);
+            let independent = restored || crate::feed::take_matching(rule, &hint);
             let incoming = if foreground {
                 // Scrolling back down the same conversation can also create
                 // a transcript overlap. Its unchanged tail is not a new event.
-                let fresh = slot.displayed.as_ref() != Some(&hint);
+                let fresh = slot.displayed.as_ref() != Some(&hint) || repeated;
                 let matched = matches_tail(frame, &hint);
                 if matched {
                     slot.displayed = Some(hint.clone());
@@ -761,16 +857,22 @@ impl Scheduler {
                     batch: Batch::new(rule, instant),
                     members: None,
                     image_tail: false,
-                    has_image: false,
+                    live: foreground,
+                    images: media::Images::default(),
                 });
                 pending.image_tail = false;
-                pending.has_image |= media::preceding(rule, slot, rows, added, instant);
+                pending.live &= foreground;
+                let earlier = slot.image_at.is_some_and(|(at, w)| {
+                    Some(w) == window
+                        && instant.saturating_duration_since(at) <= media::interval(rule)
+                });
+                pending.images.advance(frame, added);
+                if foreground && rule.policy["image_capture"] == true && Options::enabled(rule) {
+                    pending.images.record(frame, added + usize::from(earlier));
+                }
                 let n = pending
                     .batch
                     .observe(rule, &hint, priority, rows, added, instant);
-                if !pending.has_image && media::expects_image(rule, &hint.body) {
-                    pending.batch.await_image(media::interval(rule));
-                }
                 crate::trace::emit(
                     &rule.chat,
                     &hint.sender,
@@ -782,6 +884,13 @@ impl Scheduler {
                 pending
                     .batch
                     .adapt(&mut slot.intervals, &hint.sender, added == 1);
+                if pending.images.is_empty() && media::expects_image(rule, &hint.body) {
+                    let direct = image_question_wait(rule, &hint.body);
+                    pending.batch.await_image(
+                        direct.unwrap_or_else(|| media::interval(rule)),
+                        direct.is_some(),
+                    );
+                }
                 pending.hint = hint;
                 if foreground {
                     let members = frame["members"].as_u64();
@@ -847,6 +956,7 @@ impl Scheduler {
                     || !slot.ahead.is_empty()
                     || slot.image_pending
                     || source.paused
+                    || source.read_only
                     || source.late > 0
                     || source.hold_image
                 {
@@ -855,7 +965,7 @@ impl Scheduler {
                 if slot.pending.as_ref().is_some_and(|p| {
                     p.batch.priority() == priority
                         && p.batch.remaining(instant).is_zero()
-                        && !(p.has_image
+                        && !(!p.images.is_empty()
                             && p.batch.age(instant) < media::interval(&rules[index])
                             && crate::photos::capture_pending(&rules[index].chat, ""))
                 }) {

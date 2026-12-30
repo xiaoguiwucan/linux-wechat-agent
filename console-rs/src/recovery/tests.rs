@@ -1,5 +1,88 @@
 use super::*;
 
+fn blocked_rooms() -> ([Rule; 2], Value) {
+    let rules = ["模拟甲群", "模拟乙群"].map(|name| Rule {
+        chat: name.to_owned(),
+        mode: "auto".into(),
+        ..Default::default()
+    });
+    let source = json!({"window_id":1,"logged_in":true,"switchable":true,"draft":false,"popup":false,
+        "sessions":rules.iter().map(|r|json!({"name":r.chat,"duplicate":false,"time":"10:20","preview":"甲: 原消息","unread":0})).collect::<Vec<_>>(),
+        "detached":rules.iter().map(|r|json!({"active":r.chat,"detached_verified":true,"draft":false,
+            "searching":false,"popup":false,"panel_open":false})).collect::<Vec<_>>()});
+    (rules, source)
+}
+
+#[test]
+fn each_blocked_window_keeps_its_unread_badge_when_others_are_healthy() {
+    for flag in [
+        "draft",
+        "popup",
+        "panel_open",
+        "searching",
+        "desktop_read_only",
+    ] {
+        let (rules, mut frame) = blocked_rooms();
+        let mut state = State::default();
+        state.observe(Some(Sample::read(&frame)), &rules);
+        assert_eq!(state.queue.len(), 2);
+        state.queue.clear();
+        frame["detached"][1][flag] = json!(true);
+        frame["sessions"][1]["unread"] = json!(10);
+        frame["sessions"][1]["preview"] = json!("[10条] 甲: 原消息");
+        state.observe(Some(Sample::read(&frame)), &rules);
+        assert!(state.queue.is_empty());
+        assert_eq!(state.blocked.len(), 1);
+        assert_eq!(state.blocked[&rules[1].chat]["unread"], 10);
+        frame["sessions"][1]["unread"] = json!(0);
+        frame["sessions"][1]["preview"] = json!("甲: 原消息");
+        state.observe(Some(Sample::read(&frame)), &rules);
+        frame["detached"][1][flag] = json!(false);
+        state.observe(Some(Sample::read(&frame)), &rules);
+        state.observe(Some(Sample::read(&frame)), &rules);
+        assert_eq!(state.queue.len(), 1);
+        let ticket = state.queue.pop_front().unwrap();
+        assert_eq!(ticket.name, rules[1].chat);
+        let original = ticket.original.unwrap();
+        assert_eq!(original["unread"], 10);
+        assert_eq!(original["preview"], "[10条] 甲: 原消息");
+    }
+}
+
+#[test]
+fn an_existing_scan_or_pending_ticket_does_not_swallow_another_gap() {
+    let (rules, mut frame) = blocked_rooms();
+    let mut state = State::default();
+    state.observe(Some(Sample::read(&frame)), &rules);
+    state.queue.pop_front();
+    state.current = Some(rules[0].chat.clone());
+    for index in 0..2 {
+        frame["detached"][index]["draft"] = json!(true);
+        frame["sessions"][index]["unread"] = json!(9);
+        frame["sessions"][index]["preview"] = json!("[9条] 甲: 新消息");
+    }
+    state.observe(Some(Sample::read(&frame)), &rules);
+    for index in 0..2 {
+        frame["detached"][index]["draft"] = json!(false);
+        frame["sessions"][index]["unread"] = json!(0);
+        frame["sessions"][index]["preview"] = json!("乙: 更晚的消息");
+    }
+    state.observe(Some(Sample::read(&frame)), &rules);
+    assert_eq!(state.blocked.len(), 1);
+    assert_eq!(state.queue.len(), 1);
+    state.current = None;
+    state.observe(Some(Sample::read(&frame)), &rules);
+    assert_eq!(state.queue.len(), 2);
+    assert!(state
+        .queue
+        .iter()
+        .all(|t| t.original.as_ref().unwrap()["unread"] == 9));
+    assert!(state
+        .queue
+        .iter()
+        .all(|t| t.original.as_ref().unwrap()["preview"] == "[9条] 甲: 新消息"));
+}
+
 #[test]
 fn wechat_clocks_use_beijing_time_and_never_date_future_messages_as_yesterday() {
     let now = chrono::DateTime::parse_from_rfc3339("2026-12-30T08:41:19+08:00")

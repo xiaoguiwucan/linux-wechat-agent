@@ -1659,7 +1659,7 @@ export function Automation({ live, overview, onChange, notify }: Props) {
         </div>
         <div className="au-actions">
           {known && saved.chat && !dirty && page === 'settings'
-            ? <button className="btn" type="button" onClick={() => {location.hash = 'diagnostics?chat=' + encodeURIComponent(saved.chat)}}><Activity size={15}/>视觉、记忆与调度</button>
+            ? <button className="btn" type="button" onClick={() => {location.hash = 'diagnostics?chat=' + encodeURIComponent(saved.chat)}}><Activity size={15}/>接话习惯与功能诊断</button>
             : <span>{!known ? '等待同步' : dirty ? '有未保存的修改' : '已与当前设置同步'}</span>}
           <button className="btn" type="button" disabled={!!pending || (!dirty && !conflict)} onClick={reset}>
             取消编辑

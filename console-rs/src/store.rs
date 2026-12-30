@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{path::PathBuf, time::Duration};
+mod direct;
 
 #[derive(Clone)]
 pub struct Store(PathBuf);
@@ -121,7 +122,23 @@ pub fn validate_policy(value: &Value) -> R<()> {
     for (key, v) in data {
         let valid = match key.as_str() {
             "image_capture" | "image_analyze" | "image_casual" | "window_monitor"
-            | "trace_enabled" => v.is_boolean(),
+            | "trace_enabled" | "quote_direct" | "quote_image" | "room_isolation"
+            | "natural_chat" => v.is_boolean(),
+            "image_question_wait_ms" => v.as_u64().is_some_and(|n| (1000..=30000).contains(&n)),
+            "image_late_seconds" | "room_recovery_seconds" => {
+                v.as_u64().is_some_and(|n| (5..=120).contains(&n))
+            }
+            "direct_retry_limit" => v.as_u64().is_some_and(|n| n <= 3),
+            "direct_retry_seconds" => v.as_u64().is_some_and(|n| (5..=180).contains(&n)),
+            "recovery_pages" => v.as_u64().is_some_and(|n| (1..=8).contains(&n)),
+            "feed_dedup_seconds" => v.as_u64().is_some_and(|n| (3..=90).contains(&n)),
+            "topic_interest" => v
+                .as_str()
+                .is_some_and(|s| s.chars().count() <= 160 && !s.contains('\0')),
+            "interest_bonus" => v.as_u64().is_some_and(|n| n <= 30),
+            "quiet_bonus" => v.as_u64().is_some_and(|n| n <= 20),
+            "quiet_minutes" => v.as_u64().is_some_and(|n| (5..=240).contains(&n)),
+            "answered_penalty" => v.as_u64().is_some_and(|n| n <= 40),
             "image_max_edge" => v.as_u64().is_some_and(|n| (384..=2048).contains(&n)),
             "image_capture_retries" => v.as_u64().is_some_and(|n| n <= 5),
             "image_followup_seconds" => v.as_u64().is_some_and(|n| (30..=3600).contains(&n)),
@@ -324,6 +341,8 @@ impl Store {
  CREATE TABLE IF NOT EXISTS sent_links(sent_seq INTEGER PRIMARY KEY,record_seq INTEGER NOT NULL);
  CREATE INDEX IF NOT EXISTS decision_links_request ON decision_links(request_id);
  CREATE UNIQUE INDEX IF NOT EXISTS decision_links_record ON decision_links(record_seq);
+ CREATE TABLE IF NOT EXISTS direct_inbounds(
+     proof TEXT PRIMARY KEY,request_id TEXT UNIQUE NOT NULL,record_seq INTEGER NOT NULL,at INTEGER NOT NULL);
  UPDATE decisions SET detail=json_set(detail,'$.delivery','cancelled')
  WHERE seq IN (SELECT dl.decision_seq FROM decision_links dl LEFT JOIN deliveries d ON dl.request_id=d.id
  WHERE d.id IS NULL AND dl.request_id IS NOT NULL)
@@ -350,6 +369,11 @@ impl Store {
         .map_err(db_err)?;
         conn.execute("DELETE FROM decision_links WHERE decision_seq IN (SELECT seq FROM decisions WHERE at<?1)
             OR record_seq IN (SELECT seq FROM records WHERE at<?1)",[now()-30*86400]).map_err(db_err)?;
+        conn.execute(
+            "DELETE FROM direct_inbounds WHERE at<?1",
+            [now() - 30 * 86400],
+        )
+        .map_err(db_err)?;
         conn.execute("DELETE FROM decisions WHERE at<?1", [now() - 30 * 86400])
             .map_err(db_err)?;
         conn.execute("DELETE FROM records WHERE at<?1", [now() - 30 * 86400])
@@ -478,6 +502,14 @@ impl Store {
                      AND json_extract(d.detail,'$.decision')='reply'
                      AND json_extract(d.detail,'$.lane')='direct'
                      AND json_extract(d.detail,'$.delivery')='pending')",params![id,chat],|r|r.get::<_,bool>(0))?;
+                // A manual native quote may have answered this question
+                // while an automatic worker was waiting for its photo.
+                if mode=="auto" && lane=="direct" && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM direct_inbounds b WHERE b.request_id=?1
+                         AND (NOT ?2 OR EXISTS(SELECT 1 FROM sent_links WHERE record_seq=b.record_seq)))",
+                    params![id,direct],|r|r.get::<_,bool>(0))? {
+                    return Ok(false);
+                }
                 let inserted = tx.execute(
                     "INSERT OR IGNORE INTO deliveries
                  SELECT ?1,?2,?3,'pending',?4,?5 WHERE NOT EXISTS (
@@ -579,6 +611,7 @@ impl Store {
     }
     pub async fn prune(&self) -> R<usize> {
         self.run(|c| {
+            c.execute("DELETE FROM direct_inbounds WHERE at<?1", [now()-30*86400])?;
             c.execute("DELETE FROM recovery_items WHERE created_at<?1", [now()-30*86400])?;
             c.execute("DELETE FROM sent_links WHERE sent_seq IN (SELECT seq FROM records WHERE at<?1)
                  OR record_seq IN (SELECT seq FROM records WHERE at<?1)",[now()-30*86400])?;
@@ -614,7 +647,8 @@ impl Store {
             let id=id.as_ref().and_then(Value::as_str).filter(|s|!s.is_empty());
             let seq:Option<i64>=if let (Some(body),Some(sender))=(detail["message"].as_str(),detail["sender"].as_str()){
                 tx.query_row("SELECT seq FROM records WHERE chat=?1 AND kind='received' AND text=?2 AND sender=?3 AND
-                    seq=(SELECT MAX(seq) FROM records WHERE chat=?1 AND kind='received')",params![chat,body,sender],|r|r.get(0)).optional()?
+                    seq=COALESCE((SELECT record_seq FROM direct_inbounds WHERE request_id=?4),
+                      (SELECT MAX(seq) FROM records WHERE chat=?1 AND kind='received'))",params![chat,body,sender,id],|r|r.get(0)).optional()?
             }else{None};
             tx.execute("INSERT INTO decisions(chat,at,detail) VALUES(?1,?2,?3)",params![chat,now(),detail.to_string()])?;
             let decision_seq=tx.last_insert_rowid();
@@ -724,7 +758,7 @@ impl Store {
                 });
                 if let Some(raw)=r.get::<_,Option<String>>(6)?{
                     if let Ok(detail)=serde_json::from_str::<Value>(&raw){
-                        for key in ["lane","decision","addressee","topic","session_state","limited","parts","help_request","task_topic","task_goal","task_constraints","delivery","isolated_sender","room_limited"] {
+                        for key in ["lane","decision","addressee","topic","session_state","limited","parts","paired_image","help_request","task_topic","task_goal","task_constraints","delivery","isolated_sender","room_limited"] {
                             if let Some(value)=detail.get(key){row[key]=value.clone();}
                         }
                     }

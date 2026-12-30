@@ -1,0 +1,149 @@
+use super::*;
+
+fn sample() -> (Rule, Value, Turn, Value) {
+    let rule = Rule {
+        chat: "摄影练习".into(),
+        self_name: "蒲草".into(),
+        strategy: "persona".into(),
+        mode: "auto".into(),
+        policy: json!({"merge_enabled":true,"image_capture":true,"image_analyze":true,"quote_mode":"auto"}),
+        ..Default::default()
+    };
+    let q = "@蒲草 帮我看看这是什么花？";
+    let mut now = chrono::Local::now();
+    if now.offset().local_minus_utc() == 0
+        && std::env::var("TZ").is_ok_and(|s| s == "Asia/Shanghai")
+    {
+        now += chrono::Duration::hours(8);
+    }
+    let time = now.format("%H:%M").to_string();
+    let old = json!({"active":rule.chat,"window_id":11,"verified":true,"group":true,"members":6,
+        "editable":true,"draft":false,"focused":true,"popup":false,"searching":false,
+        "messages":[{"text":"今天去拍花","kind":"text","sender":""},
+            {"sender":"方方","text":q,"kind":"text","time":time}]});
+    let mut newest = old["messages"][1].clone();
+    newest["parts"] = json!([q]);
+    newest["merge_wait_ms"] = json!(12000);
+    let turn = Turn {
+        anchor: 1,
+        transcript: vec![old["messages"][0].clone(), newest.clone()],
+        newest,
+    };
+    let mut live = old.clone();
+    live["messages"][1]["sender"] = json!("");
+    live["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"sender":"方方","kind":"image","text":"[图片]","time":time}));
+    (rule, old, turn, live)
+}
+
+#[test]
+fn late_image_pairs_only_one_same_member_adjacent_upload_during_the_original_window() {
+    let (rule, old, turn, live) = sample();
+    assert!(wait_for_image(&rule, &old, &turn));
+    let attached = paired(&rule, &old, &live, &turn).unwrap();
+    assert!(!wait_for_image(&rule, &live, &attached));
+    assert_eq!(attached.newest["image_context"]["sender"], "方方");
+    assert_eq!(attached.newest["image_context"]["position"], "after");
+    assert!(!text(&attached.newest["image_context"], "uid").is_empty());
+    assert_eq!(proof(&rule, &old, &turn), proof(&rule, &live, &attached));
+    for (path, value) in [
+        ("/active", json!("隔壁群")),
+        ("/members", json!(7)),
+        ("/window_id", json!(5)),
+        ("/messages/1/sender", json!("不相干的成员")),
+        ("/messages/1/text", json!("别的问题")),
+        ("/messages/2/sender", json!("小齐")),
+        ("/messages/2/own", json!(true)),
+        ("/messages/2/kind", json!("text")),
+        ("/popup", json!(true)),
+        ("/draft", json!(true)),
+        ("/messages/2/time", json!("昨天")),
+    ] {
+        let mut changed = live.clone();
+        let (base, field) = path.rsplit_once('/').unwrap();
+        changed.pointer_mut(base).unwrap()[field] = value;
+        assert!(paired(&rule, &old, &changed, &turn).is_none(), "{path}");
+    }
+    let mut more = live.clone();
+    more["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(live["messages"][2].clone());
+    assert!(paired(&rule, &old, &more, &turn).is_none());
+    let mut interrupted = live.clone();
+    interrupted["messages"].as_array_mut().unwrap().insert(
+        2,
+        json!({"text":"我也有一张","kind":"text","sender":"小齐"}),
+    );
+    assert!(paired(&rule, &old, &interrupted, &turn).is_none());
+}
+
+#[test]
+fn quote_preferences_never_bypass_speaker_safety_or_an_explicit_off_switch() {
+    let (mut rule, old, mut turn, live) = sample();
+    let d = json!({"self_mention":true});
+    let tail = &old["messages"][1];
+    assert!(quote_for_turn(&rule, &turn.newest, tail, &d)
+        .unwrap()
+        .is_none());
+    rule.policy["quote_direct"] = json!(true);
+    assert!(quote_for_turn(&rule, &turn.newest, tail, &d)
+        .unwrap()
+        .is_some());
+    rule.policy["quote_direct"] = json!(false);
+    turn.newest["image_context"] = json!({"uid":"image-id"});
+    assert!(quote_for_turn(&rule, &turn.newest, tail, &d)
+        .unwrap()
+        .is_some());
+    rule.policy["quote_image"] = json!(false);
+    assert!(quote_for_turn(&rule, &turn.newest, tail, &d)
+        .unwrap()
+        .is_none());
+    rule.policy["quote_mode"] = json!("off");
+    rule.policy["quote_direct"] = json!(true);
+    assert!(quote_for_turn(&rule, &turn.newest, tail, &d)
+        .unwrap()
+        .is_none());
+    assert!(quote_for_turn(&rule, &turn.newest, &live["messages"][2], &d).is_err());
+}
+
+#[test]
+fn ordinary_at_never_waits_and_deadlines_include_time_spent_merging() {
+    let (rule, old, mut turn, _) = sample();
+    let now = Instant::now();
+    assert!(image_budget(&rule, &turn, now) <= Duration::from_secs(18));
+    assert_eq!(
+        image_budget(&rule, &turn, now - Duration::from_secs(19)),
+        Duration::ZERO
+    );
+    turn.newest["text"] = json!("@蒲草 最近好吗？");
+    assert!(direct(&rule, &turn.newest));
+    assert!(!wait_for_image(&rule, &old, &turn));
+    assert!(transient(REVISION_CHANGED));
+    for reason in [
+        "重复操作或上次发送结果未确认，请先检查原群",
+        "接话规则已变更，取消本次回复",
+        crate::desktop::AMBIGUOUS_QUOTE,
+    ] {
+        assert!(!transient(reason));
+    }
+}
+
+#[test]
+fn the_first_poll_just_outside_the_merge_timer_can_already_have_the_image() {
+    let (rule, _, mut turn, live) = sample();
+    turn.newest["merge_wait_ms"] = json!(12020);
+    assert!(at_cutoff(&live, &turn));
+    assert!(wait_for_image(&rule, &live, &turn));
+    assert!(!image_budget(&rule, &turn, Instant::now()).is_zero());
+    let paired_turn = paired(&rule, &live, &live, &turn).unwrap();
+    assert_eq!(paired_turn.newest["image_context"]["index"], 2);
+    assert!(!wait_for_image(&rule, &live, &paired_turn));
+    let mut mismatch = live.clone();
+    mismatch["messages"][2]["sender"] = json!("其他人");
+    assert!(paired(&rule, &mismatch, &mismatch, &turn).is_none());
+    turn.newest["merge_wait_ms"] = json!(30001);
+    assert_eq!(image_budget(&rule, &turn, Instant::now()), Duration::ZERO);
+}

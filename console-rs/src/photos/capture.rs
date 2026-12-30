@@ -13,6 +13,9 @@ struct State {
     shifted_id: Option<String>,
     capture_failed: bool,
     busy: bool,
+    held: bool,
+    retries_left: Option<i64>,
+    resume: Arc<tokio::sync::Notify>,
     updated: Option<Instant>,
     error: String,
 }
@@ -28,6 +31,9 @@ fn register(states: &mut Ledger, key: &Key, uid: &str) -> bool {
     }
     // Register a new claim before waiting for the desktop. Older results
     // must not clear a new claim, even when the sender has not changed.
+    if let Some(old) = states.get(key) {
+        old.resume.notify_one();
+    }
     states.insert(
         key.clone(),
         State {
@@ -42,6 +48,7 @@ fn register(states: &mut Ledger, key: &Key, uid: &str) -> bool {
 fn finish(states: &mut Ledger, key: &Key, uid: &str, error: Option<String>) {
     if let Some(state) = states.get_mut(key).filter(|state| state.id == uid) {
         state.busy = false;
+        state.held = false;
         state.capture_failed = error.is_some();
         state.error = error.unwrap_or_default();
     }
@@ -264,7 +271,10 @@ fn latest<'a>(states: &'a Ledger, key: &Key) -> Option<&'a State> {
 
 pub(super) async fn wait_for_capture(title: &str, sender: &str) -> R<Option<String>> {
     let key = (title.to_string(), sender.to_string());
-    for _ in 0..40 {
+    // Allow one read-only interval plus the normal bounded export budget.
+    // A timed-out reader can never fall through to a previous photograph.
+    let deadline = tokio::time::Instant::now() + WRITABLE_WAIT + Duration::from_secs(15);
+    while tokio::time::Instant::now() < deadline {
         {
             let states = STATE.lock().unwrap_or_else(|e| e.into_inner());
             match latest(&states, &key) {
@@ -407,17 +417,85 @@ pub(crate) fn followup_claim(title: &str, sender: &str, context: &Value) -> R<Op
     }
 }
 
-pub(crate) fn observe(s: &Arc<crate::App>, frame: &Value) {
+const WRITABLE_WAIT: Duration = Duration::from_secs(15);
+const HOLD_TIMEOUT: &str = "等待微信桌面可写超时，未沿用旧图片";
+
+// A read-only snapshot is valid sender evidence, never an export permit.
+// A follow-up text can replace the image at the tail before the next poll.
+// Recheck the actual attested row even when this frame has no new image.
+fn refresh_permits(states: &mut Ledger, frame: &Value) {
+    if frame["detached_verified"] != true {
+        return;
+    }
+    for ((title, _), state) in states.iter_mut() {
+        if !state.busy || frame["active"] != *title {
+            continue;
+        }
+        let Some((image, proof)) = state.source.as_ref() else {
+            continue;
+        };
+        if frame["desktop_read_only"] == true {
+            state.held = true;
+        } else if state.held
+            && proof.window.is_some()
+            && proof.members.is_some()
+            && proof.locate(image, frame).is_some()
+        {
+            state.held = false;
+            state.resume.notify_one();
+        }
+    }
+}
+
+// A worker can time out before the read-only window is released. A fresh,
+// writable, matching sample may spend the remainder of its original budget.
+fn retry_claim(states: &mut Ledger, frame: &Value) -> Option<(Photo, CaptureProof)> {
+    if frame["desktop_read_only"] == true || frame["detached_verified"] != true || !available(frame)
+    {
+        return None;
+    }
+    for ((group, _), state) in states.iter_mut() {
+        if frame["active"] != *group
+            || state.busy
+            || !state.capture_failed
+            || !(temporary(&state.error) || state.error == HOLD_TIMEOUT)
+            || state.retries_left.unwrap_or(0) <= 0
+            || !state
+                .updated
+                .is_some_and(|t| t.elapsed() <= Duration::from_secs(60))
+        {
+            continue;
+        }
+        let Some((image, proof)) = state.source.as_ref() else {
+            continue;
+        };
+        if proof.window.is_none() || proof.members.is_none() || proof.locate(image, frame).is_none()
+        {
+            continue;
+        }
+        state.retries_left = state.retries_left.map(|n| n - 1);
+        state.capture_failed = false;
+        state.error.clear();
+        state.busy = true;
+        return Some((image.clone(), proof.clone()));
+    }
+    None
+}
+
+fn observe_claim(states: &mut Ledger, frame: &Value) -> Option<(Photo, CaptureProof)> {
     if frame["detached"].as_array().is_some_and(|rooms| {
         rooms
             .iter()
             .any(|v| v["active"] == frame["active"] && v["detached_verified"] == true)
     }) {
-        return;
+        return None;
     }
-    let Some(image) = Photo::parse(frame) else {
-        return;
-    };
+    refresh_permits(states, frame);
+    register_frame(states, frame).or_else(|| retry_claim(states, frame))
+}
+
+fn register_frame(states: &mut Ledger, frame: &Value) -> Option<(Photo, CaptureProof)> {
+    let image = Photo::parse(frame)?;
     let proof = CaptureProof::new(frame);
     let uid = image.uid();
     let key = (image.title.clone(), image.sender.clone());
@@ -427,18 +505,28 @@ pub(crate) fn observe(s: &Arc<crate::App>, frame: &Value) {
         .and_then(|index| crate::recovery::image_uid(frame, index))
         .unwrap_or_default();
     {
-        let mut states = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        if !row_id.is_empty() && latest(&states, &key).is_some_and(|v| v.row_id == row_id) {
-            return;
+        if !row_id.is_empty() && latest(states, &key).is_some_and(|v| v.row_id == row_id) {
+            return None;
         }
-        if !register(&mut states, &key, &uid) {
-            return;
+        if !register(states, &key, &uid) {
+            return None;
         }
         if let Some(v) = states.get_mut(&key) {
             v.row_id = row_id;
+            v.held = frame["desktop_read_only"] == true;
             v.source = Some((image.clone(), proof.clone()));
         }
     }
+    Some((image, proof))
+}
+pub(crate) fn observe(s: &Arc<crate::App>, frame: &Value) {
+    let Some((image, proof)) =
+        observe_claim(&mut STATE.lock().unwrap_or_else(|e| e.into_inner()), frame)
+    else {
+        return;
+    };
+    let uid = image.uid();
+    let key = (image.title.clone(), image.sender.clone());
     let app = Arc::clone(s);
     let trace_id = crate::trace::current(&image.title, &image.sender);
     tokio::spawn(crate::trace::scope(trace_id, async move {
@@ -516,6 +604,42 @@ fn temporary(reason: &str) -> bool {
             | "图片暂未就绪"
     )
 }
+// Only one worker owns a claim. The original retry budget survives a
+// pause, and duplicate polling cannot start an additional export.
+async fn admission<'a>(
+    app: &'a crate::App,
+    image: &Photo,
+) -> R<Option<tokio::sync::MutexGuard<'a, ()>>> {
+    let deadline = tokio::time::Instant::now() + WRITABLE_WAIT;
+    let key = (image.title.clone(), image.sender.clone());
+    let uid = image.uid();
+    loop {
+        let guard = app.write.lock().await;
+        let resume = {
+            let states = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(state) = latest(&states, &key).filter(|s| s.id == uid && s.busy) else {
+                return Ok(None);
+            };
+            if !state.held {
+                return Ok(Some(guard));
+            }
+            state.resume.clone()
+        };
+        drop(guard);
+        crate::trace::emit(
+            &image.title,
+            &image.sender,
+            "capture",
+            "wait",
+            "桌面只读，等待同窗原图重新核验",
+            0,
+        );
+        tokio::time::timeout_at(deadline, resume.notified())
+            .await
+            .map_err(|_| HOLD_TIMEOUT.to_owned())?;
+    }
+}
+
 async fn with_retry(s: &crate::App, image: &Photo, proof: &CaptureProof) -> R<Option<String>> {
     let Some(rule) = s.store.for_chat(&image.title).await?.filter(enabled) else {
         return Ok(None);
@@ -528,7 +652,18 @@ async fn with_retry(s: &crate::App, image: &Photo, proof: &CaptureProof) -> R<Op
         "等待核对微信原图",
         0,
     );
-    let retries = clamp(&rule.policy, "image_capture_retries", 3, 0, 5);
+    let limit = clamp(&rule.policy, "image_capture_retries", 3, 0, 5);
+    let key = (image.title.clone(), image.sender.clone());
+    let uid = image.uid();
+    let retries = {
+        let mut states = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = states.get_mut(&key).filter(|v| v.id == uid) else {
+            return Ok(None);
+        };
+        let n = state.retries_left.unwrap_or(limit).min(limit);
+        state.retries_left = Some(n);
+        n
+    };
     let start = Instant::now();
     for attempt in 0..=retries {
         if !current(image) {
@@ -540,6 +675,13 @@ async fn with_retry(s: &crate::App, image: &Photo, proof: &CaptureProof) -> R<Op
                     && attempt < retries
                     && start.elapsed() < Duration::from_secs(12) =>
             {
+                {
+                    let mut states = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(state) = states.get_mut(&key).filter(|v| v.id == uid) else {
+                        return Ok(None);
+                    };
+                    state.retries_left = Some(retries - attempt - 1);
+                }
                 crate::trace::emit(
                     &image.title,
                     &image.sender,
@@ -567,10 +709,9 @@ async fn process(
     {
         // Only desktop access is serialized. Storage/model calls never hold
         // the desktop lock, allowing ordinary replies to proceed independently.
-        let _turn = s.write.lock().await;
-        if !current(image) {
+        let Some(_turn) = admission(s, image).await? else {
             return Ok(None);
-        }
+        };
         let Some(rule) = s.store.for_chat(&image.title).await?.filter(enabled) else {
             return Ok(None);
         };
@@ -591,6 +732,10 @@ async fn process(
             return Ok(Some(chat));
         }
         drop(db);
+        // A slow Save As dialog owns the input device, not the scheduler.
+        // Keep the foreground lease in capture_photo, then recheck the grant
+        // under the workspace lock before allowing the bytes into storage.
+        drop(_turn);
         let bytes = s
             .desktop
             .capture_photo(
@@ -599,23 +744,32 @@ async fn process(
                 &image.time,
                 &image.anchor,
                 max_bytes(&rule.policy),
-                |v| proof.locate(image, v),
+                |v| {
+                    if v["desktop_read_only"] == true || !current(image) {
+                        None
+                    } else {
+                        proof.locate(image, v)
+                    }
+                },
             )
             .await?;
+        if !current(image) {
+            return Ok(None);
+        }
+        let _turn = s.write.lock().await;
         if !current(image) {
             return Ok(None);
         }
         let Some(current) = s.store.for_chat(&image.title).await?.filter(enabled) else {
             return Ok(None);
         };
-        if current.policy != rule.policy
+        if json!(current) != json!(rule)
             || current.self_name != rule.self_name
             || crate::scope::group_id(&image.title)? != chat
         {
             return Err("群设置已变化，已丢弃图片".into());
         }
         authorize(&s.models.settings()?, &current, image)?;
-        drop(_turn);
         let stored = local::captured(&chat, image, &bytes)?;
         if stored["duplicate"] == true && stored["message_uid"] != uid {
             let key = (image.title.clone(), image.sender.clone());
@@ -866,6 +1020,75 @@ mod tests {
             changed["messages"][1][key] = val;
             assert!(!matches(&changed));
         }
+    }
+    #[test]
+    fn readonly_claim_retains_authorship_and_resumes_only_on_verified_writable_frame() {
+        let local = chrono::Local::now();
+        let offset = if local.offset().local_minus_utc() == 0
+            && std::env::var("TZ").is_ok_and(|v| v == "Asia/Shanghai")
+        {
+            8
+        } else {
+            0
+        };
+        let time = (local + chrono::Duration::hours(offset))
+            .format("%H:%M")
+            .to_string();
+        let mut frame = json!({"active":"隔离测试群","window_id":71,"members":8,"verified":true,"group":true,
+            "logged_in":true,"detached_verified":true,"desktop_read_only":true,"editable":false,"focused":false,
+            "popup":false,"draft":false,"panel_open":false,"searching":false,
+            "messages":[{"kind":"text","text":"前文"},{"kind":"image","text":"[图片]","time":time,"sender":"甲"}]});
+        let key = ("隔离测试群".to_owned(), "甲".to_owned());
+        let mut states = Ledger::default();
+        register(&mut states, &key, "old");
+        let (img, _) = observe_claim(&mut states, &frame).unwrap();
+        assert!(states[&key].held && states[&key].busy);
+        assert_eq!(states[&key].id, img.uid());
+        assert!(observe_claim(&mut states, &frame).is_none());
+        frame["messages"][1] = json!({"kind":"text","image_candidate":true,"text":"图片"});
+        frame["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"kind":"text","text":"这是什么","time":time,"sender":"甲"}));
+        assert!(observe_claim(&mut states, &frame).is_none());
+        assert!(states[&key].held);
+        frame["desktop_read_only"] = json!(false);
+        for (k, v) in [
+            ("window_id", json!(72)),
+            ("members", json!(9)),
+            ("draft", json!(true)),
+            ("active", json!("其他群")),
+        ] {
+            let mut bad = frame.clone();
+            bad[k] = v;
+            assert!(observe_claim(&mut states, &bad).is_none());
+            assert!(states[&key].held);
+        }
+        assert!(observe_claim(&mut states, &frame).is_none());
+        assert!(!states[&key].held && states[&key].busy);
+        states.get_mut(&key).unwrap().retries_left = Some(1);
+        finish(
+            &mut states,
+            &key,
+            &img.uid(),
+            Some("微信有弹窗，请处理后重试".into()),
+        );
+        frame["desktop_read_only"] = json!(true);
+        assert!(observe_claim(&mut states, &frame).is_none());
+        frame["desktop_read_only"] = json!(false);
+        let (again, _) = observe_claim(&mut states, &frame).unwrap();
+        assert_eq!(again.uid(), img.uid());
+        assert!(observe_claim(&mut states, &frame).is_none());
+        finish(&mut states, &key, &img.uid(), Some(HOLD_TIMEOUT.into()));
+        assert!(observe_claim(&mut states, &frame).is_none());
+        states.get_mut(&key).unwrap().retries_left = Some(3);
+        finish(
+            &mut states,
+            &key,
+            &img.uid(),
+            Some("群、作者或图片行已变化，已丢弃".into()),
+        );
+        assert!(observe_claim(&mut states, &frame).is_none());
     }
     #[test]
     fn newer_picture_supersedes_only_its_senders_pending_capture() {

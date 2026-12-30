@@ -3,6 +3,8 @@
 //! Only a verified exact self mention can select the direct lane.
 mod language;
 mod natural;
+mod participation;
+pub(crate) use participation::signals;
 mod session;
 mod task;
 pub(crate) use task::departure::commute;
@@ -537,6 +539,7 @@ fn local(cfg: &Value, input: &Value) -> Value {
     } else if greeting || language::public(body) {
         out["addressee"] = json!("group");
     }
+    participation::adjust(cfg, input, &mut out);
     let score = out["score"].as_i64().unwrap_or_default();
     let threshold = number(cfg, "threshold", 38) as i64;
     let replies = score >= threshold;
@@ -604,13 +607,26 @@ pub(crate) async fn classify(models: &Models, cfg: &Value, input: &Value) -> Val
     let prompt = voice::router_input(cfg, input);
     let implicit = decision["semantic_reason"] == task::IMPLICIT;
     let capability = decision["semantic_reason"] == CAPABILITY;
-    let system = if implicit {
+    let mut system = if implicit {
         format!("{ROUTER}{TASK_ROUTER}")
     } else if capability {
         format!("{ROUTER}{CAPABILITY_ROUTER}")
     } else {
         ROUTER.to_owned()
     };
+    if cfg["natural_chat"] == true && decision["lane"] == "active" {
+        system.push_str(" 面向全群公开问经验、工具选型或具体做法时，有简短可用的帮助才接话。两人互相接梗、晒进度、单纯感叹或已解决的问题不抢话。");
+        if input["answered_nearby"] == true {
+            system.push_str(
+                " 同话题附近已有其他人的疑似回答，仅在当前问题确实有新的未解条件时参与。",
+            );
+        }
+        if input["interest_match"] == true {
+            system.push_str(
+                " 这属于本群偏好的话题，清楚向全群请教时可直接给一个具体做法，不假装亲身用过。",
+            );
+        }
+    }
     let verdict = timeout(
         Duration::from_secs(18),
         models.generate(json!({

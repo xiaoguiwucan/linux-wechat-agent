@@ -28,6 +28,9 @@ export type DecisionDetails = GroupDecision & {
   message?: string
   parts?: string[]
   greeting_fallback?: boolean
+  late_image?: boolean
+  direct_retries?: number
+  delivery_reason?: string
   merge_wait_ms?: number
   merge_target_ms?: number
   merge_reason?: string
@@ -148,6 +151,12 @@ export function SessionPath({
   const n = count(d)
   const direct = d.lane === 'direct' || d.cooldown_kind === 'direct'
   const act = action(d, simulation)
+  // A preflight warning can outlive the retry. Never present it as a final receipt.
+  const retries = !simulation && direct && d.direct_retries ? d.direct_retries : 0
+  const retryReason =
+    !simulation && direct && ['cancelled', 'failed', 'pending'].includes(d.delivery || '')
+      ? d.delivery_reason
+      : undefined
   const cd = d.cooldown_kind && kinds[d.cooldown_kind]
   const remaining = typeof d.cooldown_remaining === 'number' && d.cooldown_remaining > 0
   const phase = d.session_state && states[d.session_state]
@@ -200,7 +209,7 @@ export function SessionPath({
       label: direct ? '免冷却' : cd || '间隔未记录',
       icon: Timer,
       sub: direct
-        ? '不限次数'
+        ? '免接话限额'
         : typeof d.cooldown_seconds === 'number'
           ? '间隔 ' + d.cooldown_seconds + ' 秒'
           : '限频',
@@ -228,7 +237,10 @@ export function SessionPath({
       </ol>
       <GroupTurn decision={d} />
       <TurnAnalysis decision={d} simulation={simulation} />
-      {(d.greeting_fallback ||
+      {(d.late_image ||
+        retries ||
+        retryReason ||
+        d.greeting_fallback ||
         d.session_reason ||
         d.session_expires_at ||
         d.session_ttl ||
@@ -245,6 +257,9 @@ export function SessionPath({
           ) : d.limited && !d.room_limited ? (
             <p className="as-attention">本轮触发频率限制</p>
           ) : null}
+          {d.late_image && <p>已核对同一群友补发的图片，重新生成回复</p>}
+          {retries > 0 && <p>投递前安排重试 {retries} 次</p>}
+          {retryReason && <p className="as-attention">{retryReason}</p>}
           {d.greeting_fallback && <p className="as-attention">模型未及时回复，已用简短招呼</p>}
           {d.delivery === 'uncertain' && <p className="as-attention">请先查看原群回显，避免重复发送。</p>}
         </div>
@@ -381,6 +396,18 @@ export function SessionPanel({
             </div>
             <SessionPath decision={current} current={index === 0} />
             <p className="as-reason">{describe(current)}</p>
+            {!!current.hits?.length && (
+              <details key={'score-' + roundKey(current)} className="as-original">
+                <summary>本轮评分明细 · {current.hits.length} 项</summary>
+                <ol>
+                  {current.hits.map(({ name, score }, i) => (
+                    <li key={i}>
+                      {name} <strong>{score > 0 ? '+' : ''}{score} 分</strong>
+                    </li>
+                  ))}
+                </ol>
+              </details>
+            )}
             <Originals decision={current} key={roundKey(current)} />
           </div>
         </div>

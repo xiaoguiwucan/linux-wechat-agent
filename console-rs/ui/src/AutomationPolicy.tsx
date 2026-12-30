@@ -110,7 +110,12 @@ export type Overrides = Partial<Record<NumericKey, number>> &
 // These independent settings are owned by Diagnostics. Editing or resetting
 // a reply rule must leave them intact, including explicit false and zero.
 const runtimeKey = (key: string) =>
-  key === 'window_monitor' || key === 'trace_enabled' || /^(image|async|recall|recovery)_/.test(key)
+  /^(image|async|recall|recovery)_/.test(key) ||
+  [
+    'window_monitor', 'trace_enabled', 'quote_direct', 'quote_image', 'feed_dedup_seconds',
+    'direct_retry_limit', 'direct_retry_seconds', 'room_isolation', 'room_recovery_seconds',
+    'natural_chat', 'topic_interest', 'interest_bonus', 'quiet_bonus', 'quiet_minutes', 'answered_penalty',
+  ].includes(key)
 
 // A missing value inherits the default. Preserve explicit false and zero and
 // canonicalize the member map so a round trip through Rust does not look dirty.
@@ -127,7 +132,7 @@ export function overrides(input?: Overrides): Overrides {
     ...Object.keys(input ?? {}).filter(runtimeKey).sort(),
   ] as (keyof Overrides)[]
   const result: Overrides = Object.fromEntries(
-    keys.filter((key) => input?.[key] != null && input[key] !== '').map((key) => [key, input![key]]),
+    keys.filter((key) => input?.[key] != null && (input[key] !== '' || runtimeKey(key))).map((key) => [key, input![key]]),
   )
   if (input?.member_familiarity && Object.keys(input.member_familiarity).length) {
     result.member_familiarity = Object.fromEntries(

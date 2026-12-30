@@ -20,6 +20,7 @@ const stages: Record<string, string> = {
   window: '群窗口',
   receive: '接收消息',
   merge: '合并消息',
+  awaiting_image: '等候补图',
   capture: '获取原图',
   vision: '图片分析',
   recall: '记忆召回',
@@ -86,11 +87,13 @@ function Timing({ row, rows }: { row: EventRow; rows: EventRow[] }) {
     ? rows.filter((x) => x.chat === row.chat && x.trace_id === row.trace_id).reverse()
     : [row]
   const peak = Math.max(1, ...linked.map((x) => x.elapsed_ms || 0))
-  const tab = ['vision', 'capture'].includes(row.stage)
+  const tab = ['vision', 'capture', 'awaiting_image'].includes(row.stage)
     ? 'vision'
     : row.stage === 'recall'
       ? 'recall'
-      : 'queue'
+      : ['decision', 'reply', 'delivery'].includes(row.stage)
+        ? 'habits'
+        : 'queue'
   return (
     <section className="tr-timing" aria-label="处理过程">
       <div className="tr-heading">

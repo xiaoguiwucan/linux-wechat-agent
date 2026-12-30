@@ -8,6 +8,9 @@ import {
   Gauge,
   Images,
   ListChecks,
+  MessagesSquare,
+  Quote,
+  ShieldCheck,
   RefreshCw,
   Save,
   ScanEye,
@@ -87,15 +90,51 @@ const runtimeDefaults: Options = {
   image_capture_retries: 3,
   image_followup_seconds: 600,
   image_merge_ms: 3500,
+  image_question_wait_ms: 12000,
+  image_late_seconds: 30,
+  direct_retry_limit: 2,
+  direct_retry_seconds: 45,
+  quote_direct: false,
+  quote_image: true,
+  room_isolation: true,
+  room_recovery_seconds: 15,
+  recovery_pages: 3,
+  feed_dedup_seconds: 30,
+  natural_chat: true,
+  topic_interest: '',
+  interest_bonus: 12,
+  quiet_bonus: 8,
+  quiet_minutes: 30,
+  answered_penalty: 20,
 }
-const pictureFields = {
-  image_max_edge: ['分析图最长边', 384, 2048, '像素'],
-  image_capture_retries: ['原图重试次数', 0, 5, '次'],
-  image_merge_ms: ['图文合并等待', 500, 10000, '毫秒'],
-  image_followup_seconds: ['看图追问时长', 30, 3600, '秒'],
+const preciseFields = {
+  image_max_edge: ['分析图最长边', 384, 2048, '像素', 'vision', '缩放分析用的副本，保留原图。'],
+  image_capture_retries: ['原图重试次数', 0, 5, '次', 'vision', '设为 0 时只尝试一次。'],
+  image_merge_ms: ['图文合并等待', 500, 10000, '毫秒', 'vision', '先发图时，等同一人补充文字。'],
+  image_followup_seconds: ['看图追问时长', 30, 3600, '秒', 'vision', '看图后，同一人还能接着问多久。'],
+  image_question_wait_ms: [
+    '提问后等图',
+    1000,
+    30000,
+    '毫秒',
+    'vision',
+    '先 @ 本人并明确要求看图时，等同一人发图。',
+  ],
+  image_late_seconds: ['迟到图片配对时限', 5, 120, '秒', 'vision', '仅给尚未提交的看图问题重新配对。'],
+  direct_retry_limit: ['@ 本人重试上限', 0, 3, '次', 'habits', '0 表示关闭重试。'],
+  direct_retry_seconds: ['重试有效期', 5, 180, '秒', 'habits', '所有重试共用这段时间。'],
+  room_recovery_seconds: ['群窗口重试间隔', 5, 120, '秒', 'queue', '窗口缺失或异常后，间隔多久再试。'],
+  feed_dedup_seconds: ['跨来源去重时长', 3, 90, '秒', 'queue', '对照不同来源，避免同一消息被重复处理。'],
+  recovery_pages: ['历史核验页数', 1, 8, '页', 'recovery', '含当前页。设为 1 时不翻页，遇到冲突会停止。'],
+  interest_bonus: ['兴趣加分', 0, 30, '分', 'habits', '话题符合偏好时更愿意接话。'],
+  answered_penalty: ['已获答复减分', 0, 40, '分', 'habits', '已有群友回答时减少插话。'],
+  quiet_minutes: ['安静时长', 5, 240, '分钟', 'habits', '从助手上次在本群发言算起。'],
+  quiet_bonus: ['安静加分', 0, 20, '分', 'habits', '达到安静时长后提高参与意愿。'],
 } as const
+type PreciseField = keyof typeof preciseFields
 const tabs = [
   ['overview', '诊断总览', Activity],
+  ['habits', '接话习惯', MessagesSquare],
   ['vision', '原图与视觉', ScanEye],
   ['recall', '长期记忆', BrainCircuit],
   ['queue', '多群调度', Workflow],
@@ -105,6 +144,7 @@ const phase: Record<string, string> = {
   idle: '空闲',
   queued: '排队中',
   planning: '生成中',
+  awaiting_image: '等候补图',
   delay: '等待投递',
   sending: '发送中',
 }
@@ -218,10 +258,23 @@ export function Diagnostics({ notify }: { notify: Notify }) {
     Object.entries(draft).filter(([k, v]) => (data?.settings[k] ?? runtimeDefaults[k]) !== v),
   )
   const value = (key: string) => draft[key] ?? runtimeDefaults[key]
-  const invalid = Object.entries(pictureFields).find(([key, [, min, max]]) => {
+  const topics = String(value('topic_interest'))
+  const topicLength = Array.from(topics).length
+  const invalidTopic = topicLength > 160 || topics.includes('\0')
+  const invalidNumber = Object.entries(preciseFields).find(([key, [, min, max]]) => {
     const n = value(key)
     return typeof n !== 'number' || !Number.isInteger(n) || n < min || n > max
   })
+  const invalid = invalidNumber
+    ? {
+        field: invalidNumber[0],
+        tab: invalidNumber[1][4],
+        error:
+          invalidNumber[1][0] + '请设为 ' + invalidNumber[1][1] + ' 至 ' + invalidNumber[1][2] + ' 的整数。',
+      }
+    : invalidTopic
+      ? { field: 'topic_interest', tab: 'habits', error: '偏好话题最多 160 字，不能包含空字符。' }
+      : undefined
   const dirty = Object.keys(diff).length > 0
   const recovery = useRecovery(chat, tab === 'overview' || tab === 'recovery')
   const updated = useRef(false)
@@ -325,8 +378,8 @@ export function Diagnostics({ notify }: { notify: Notify }) {
       />
     </label>
   )
-  const pictureNumber = (key: keyof typeof pictureFields) => {
-    const [label, min, max, unit] = pictureFields[key]
+  const precise = (key: PreciseField) => {
+    const [label, min, max, unit, , help] = preciseFields[key]
     const raw = value(key)
     return (
       <div className="dx-precise" key={key}>
@@ -338,7 +391,8 @@ export function Diagnostics({ notify }: { notify: Notify }) {
             min={min}
             max={max}
             step={1}
-            aria-invalid={invalid?.[0] === key}
+            aria-invalid={invalid?.field === key}
+            aria-describedby={'dx-help-' + key}
             value={String(raw)}
             onChange={(e) => set(key, e.target.value === '' ? '' : e.target.valueAsNumber)}
           />
@@ -348,11 +402,18 @@ export function Diagnostics({ notify }: { notify: Notify }) {
           type="range"
           aria-label={label + '滑块'}
           aria-valuetext={raw + ' ' + unit}
+          aria-describedby={'dx-help-' + key}
           min={min}
           max={max}
           value={Number(raw)}
           onChange={(e) => set(key, e.target.valueAsNumber)}
         />
+        <small id={'dx-help-' + key}>
+          {help}
+          <span>
+            {min}–{max} {unit} · 默认 {runtimeDefaults[key]}
+          </span>
+        </small>
       </div>
     )
   }
@@ -541,6 +602,18 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                       onClick={() => go(link)}
                     />
                     <Indicator
+                      title="接话习惯"
+                      icon={MessagesSquare}
+                      state={value('natural_chat') ? '自然参与' : '原有评分'}
+                      desc={
+                        '偏好话题、引用方式和 @ 本人重试 · ' +
+                        (value('direct_retry_limit')
+                          ? '最多 ' + value('direct_retry_limit') + ' 次'
+                          : '不重试')
+                      }
+                      onClick={() => move('habits')}
+                    />
+                    <Indicator
                       title="微信原图"
                       icon={Camera}
                       state={
@@ -670,13 +743,94 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                       '断线后自动补收',
                       '工作台启动或微信恢复时按群检查，先处理实时消息',
                     )}
-                    {!!draft.recovery_enabled && (
+                    {(!!draft.recovery_enabled || invalid?.field === 'recovery_pages') && (
                       <div className="dx-fields">
                         {number('recovery_lookback_hours', '最多回看', 1, 168, '小时')}
                         {number('recovery_limit', '单次上限', 10, 500, '条')}
+                        <div className="dx-wide">{precise('recovery_pages')}</div>
                       </div>
                     )}
                   </Recovery>
+                )}
+                {tab === 'habits' && (
+                  <div className="dx-columns dx-habits">
+                    <div>
+                      <h3>
+                        <MessagesSquare size={17} />
+                        什么时候接话
+                      </h3>
+                      {toggle(
+                        'natural_chat',
+                        '自然参与群聊',
+                        '默认开启。面对公开提问时，考虑兴趣、上次发言和已有回答。',
+                      )}
+                      <label className="dx-select" htmlFor="dx-topic_interest">
+                        <span>
+                          偏好话题 <small>{topicLength} / 160 字</small>
+                        </span>
+                        <textarea
+                          id="dx-topic_interest"
+                          rows={2}
+                          aria-label="偏好话题"
+                          value={topics}
+                          aria-invalid={invalidTopic}
+                          aria-describedby="dx-topic-help"
+                          placeholder="例如 摄影、徒步、天文"
+                          onChange={(e) => set('topic_interest', e.target.value)}
+                        />
+                        <small id="dx-topic-help">
+                          默认留空。每个词至少 2 字，用逗号、顿号、分号或换行分隔。
+                        </small>
+                      </label>
+                      <div className="dx-fields">
+                        {precise('interest_bonus')}
+                        {precise('answered_penalty')}
+                        {precise('quiet_minutes')}
+                        {precise('quiet_bonus')}
+                      </div>
+                      <div className="dx-note">
+                        <Sparkles size={16} />
+                        <small>
+                          {value('natural_chat')
+                            ? '加减分只影响参与意愿，仍遵守本群门槛、名单和频率限制。'
+                            : '自然参与已关闭，保留以上设置，继续使用原有评分。'}
+                        </small>
+                      </div>
+                    </div>
+                    <div>
+                      <h3>
+                        <Quote size={17} />
+                        微信原生引用
+                      </h3>
+                      {toggle('quote_direct', '@ 本人优先引用', '默认关闭。开启后优先引用点名提问的原文。')}
+                      {toggle('quote_image', '看图提问优先引用', '默认开启。优先引用可核验的看图问题。')}
+                      <small className="dx-tip">
+                        仅在「穿插时引用」模式下生效。选择「不引用」时，必须引用才能确认对象的回复会保留为草稿。
+                      </small>
+                      <h3>
+                        <RefreshCw size={17} />
+                        明确 @ 本人的重试
+                      </h3>
+                      <div className="dx-fields">
+                        {precise('direct_retry_limit')}
+                        {precise('direct_retry_seconds')}
+                      </div>
+                      <div className="dx-note">
+                        <ShieldCheck size={17} />
+                        <small>
+                          保留 @ 本人必回。仅在确定尚未提交给微信时重试。若已发送或结果不明，不自动重发。
+                        </small>
+                      </div>
+                      <div className="dx-links">
+                        <button type="button" onClick={() => go(link)}>
+                          本群引用与评分设置 ↗
+                        </button>
+                        <button type="button" onClick={() => go('traces?chat=' + encodeURIComponent(chat))}>
+                          核对投递过程 ↗
+                        </button>
+                      </div>
+                    </div>
+                  </div>
                 )}
                 {tab === 'vision' && (
                   <>
@@ -754,12 +908,13 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                         图片处理与追问
                       </h3>
                       <div className="dx-fields">
-                        {(Object.keys(pictureFields) as (keyof typeof pictureFields)[]).map(pictureNumber)}
+                        {precise('image_question_wait_ms')}
+                        {precise('image_late_seconds')}
+                        {precise('image_merge_ms')}
+                        {precise('image_followup_seconds')}
+                        {precise('image_max_edge')}
+                        {precise('image_capture_retries')}
                       </div>
-                      <small>
-                        最长边只影响分析图，原图保留。重试设为 0
-                        时只尝试一次。图文合并用于等待补充文字，追问时长决定后续多久还能接着聊这张图。
-                      </small>
                     </div>
                     {draft.image_engine !== 'ocr' && visionTest}
                   </>
@@ -810,11 +965,20 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                           <Workflow size={17} />
                           本群处理队列
                         </h3>
-                        {toggle('window_monitor', '独立群窗口监听', '自动打开并监听这个群的独立窗口。')}
+                        {toggle(
+                          'window_monitor',
+                          '独立群窗口监听',
+                          '默认开启。仅为主列表可见且自动发送的群尝试打开独立窗口。',
+                        )}
+                        {toggle(
+                          'room_isolation',
+                          '群窗口隔离',
+                          '默认开启。其他群的弹窗不妨碍读取本群，发送前仍检查所有弹窗。',
+                        )}
                         {toggle(
                           'trace_enabled',
                           '记录消息处理过程',
-                          '记录阶段、发言人、耗时和结果，不记录消息正文。',
+                          '默认开启。记录阶段、发言人、耗时和结果，不记录消息正文。',
                         )}
                         {number('async_queue_limit', '等待容量', 1, 32, '批')}
                         {number('async_queue_ttl_seconds', '排队有效期', 15, 600, '秒')}
@@ -863,6 +1027,14 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                         ) : (
                           <small>等待队列初始化</small>
                         )}
+                        <h3 className="dx-subtitle">
+                          <ShieldCheck size={17} />
+                          窗口恢复与去重
+                        </h3>
+                        <div className="dx-fields">
+                          {precise('room_recovery_seconds')}
+                          {precise('feed_dedup_seconds')}
+                        </div>
                         <div className="dx-links">
                           <button type="button" onClick={() => go(link)}>
                             设置同群对话人数与引用 ↗
@@ -878,7 +1050,16 @@ export function Diagnostics({ notify }: { notify: Notify }) {
               <footer>
                 {invalid && (
                   <p role="alert" className="dx-invalid">
-                    请在「原图与视觉」将{invalid[1][0]}设为 {invalid[1][1]} 至 {invalid[1][2]} 的整数。
+                    {invalid.error}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        move(invalid.tab)
+                        requestAnimationFrame(() => document.getElementById('dx-' + invalid.field)?.focus())
+                      }}
+                    >
+                      前往{tabs.find(([id]) => id === invalid.tab)?.[1]}修正
+                    </button>
                   </p>
                 )}
                 <small>

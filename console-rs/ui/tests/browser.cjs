@@ -399,6 +399,7 @@ async function browserTest() {
               cooldown_remaining: 27,
               cooldown_seconds: 108,
               limited: true,
+              hits: [{name: '本群偏好的公开话题',score: 12}],
               delivery: 'skipped',
               reason: '群聊繁忙，延长主动回复间隔。',
             },
@@ -414,6 +415,9 @@ async function browserTest() {
               cooldown_kind: 'direct',
               delivery: 'confirmed',
               greeting_fallback: true,
+              direct_retries: 1,
+              late_image: true,
+              delivery_reason: '尚未提交，等待重新核验',
               reason: '明确提及当前账号。',
             },
             {
@@ -1085,7 +1089,13 @@ async function browserTest() {
     await showSettings()
     await details.getByText('本群补充 · 先给结论').waitFor()
     assert.deepEqual(rules[8], { rule: { ...rules[7].rule, policy: personal } })
-    const runtime = { window_monitor: false, trace_enabled: true, image_capture_retries: 0, image_merge_ms: 2500 }
+    const runtime = {
+      window_monitor: false, trace_enabled: true, image_capture_retries: 0, image_merge_ms: 2500,
+      image_question_wait_ms: 2000, image_late_seconds: 9, direct_retry_seconds: 70, direct_retry_limit: 0,
+      quote_image: false, quote_direct: true, feed_dedup_seconds: 18, natural_chat: false,
+      topic_interest: '', interest_bonus: 4, quiet_minutes: 30, quiet_bonus: 0, answered_penalty: 18,
+      room_isolation: false, room_recovery_seconds: 15, recovery_pages: 1,
+    }
     managed.set(other, { ...managed.get(other), policy: { ...personal, ...runtime } })
     await page.reload()
     await showSettings()
@@ -1282,6 +1292,9 @@ async function browserTest() {
     assert.equal(await rounds.count(), 5)
     await rounds.nth(1).click()
     await pathView.getByText('判定时还需等待 27 秒').waitFor()
+    await panel.getByText('本轮评分明细 · 1 项').click()
+    await panel.getByText('本群偏好的公开话题').waitFor()
+    await panel.getByText('+12 分').waitFor()
     await groupTurn.getByText('来源 · 系统通知').waitFor()
     assert.doesNotMatch(await groupTurn.innerText(), /小夏|引用目标|两人交谈/)
     assert.equal(await panel.locator('.al-task').count(), 0)
@@ -1293,6 +1306,10 @@ async function browserTest() {
     await pathView.getByText('免冷却').waitFor()
     await pathView.getByText(/明确 @ 本人优先/).waitFor()
     await pathView.getByText('模型未及时回复，已用简短招呼').waitFor()
+    await pathView.getByText('投递前安排重试 1 次').waitFor()
+    await pathView.getByText('已核对同一群友补发的图片，重新生成回复').waitFor()
+    assert.equal(await panel.getByText('本群偏好的公开话题').count(), 0)
+    assert.doesNotMatch(await pathView.innerText(), /尚未提交，等待重新核验/)
     await pathView.getByText('已确认发送').waitFor()
     await groupTurn.getByText('已引用 · 小宁').waitFor()
     await rounds.nth(3).click()

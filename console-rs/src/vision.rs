@@ -16,7 +16,12 @@ pub(crate) fn defaults(id: &str, config: &Value) -> Value {
         "image_max_mb":8,"image_window_seconds":120,"image_max_tokens":192,
         "image_timeout_seconds":45,"image_prompt":"","image_max_edge":640,
         "image_capture_retries":3,"image_followup_seconds":600,"image_merge_ms":3500,
-        "image_casual":true,"window_monitor":true,"trace_enabled":true})
+        "image_casual":true,"window_monitor":true,"trace_enabled":true,
+        "image_question_wait_ms":12000,"image_late_seconds":30,
+        "direct_retry_limit":2,"direct_retry_seconds":45,"quote_direct":false,"quote_image":true,
+        "room_isolation":true,"room_recovery_seconds":15,"recovery_pages":3,"feed_dedup_seconds":30,
+        "natural_chat":true,"topic_interest":"","interest_bonus":12,"quiet_bonus":8,
+        "quiet_minutes":30,"answered_penalty":20})
 }
 
 // Bound decoder memory and CPU separately from the model worker. Only
@@ -147,15 +152,33 @@ pub(crate) fn settings(title: &str, policy: &Value) -> R<Value> {
     }
     resolve(&config, &p)
 }
+pub(crate) fn runtime_key(k: &str) -> bool {
+    matches!(
+        k,
+        "trace_enabled"
+            | "window_monitor"
+            | "direct_retry_limit"
+            | "direct_retry_seconds"
+            | "quote_direct"
+            | "quote_image"
+            | "room_isolation"
+            | "room_recovery_seconds"
+            | "feed_dedup_seconds"
+            | "natural_chat"
+            | "topic_interest"
+            | "interest_bonus"
+            | "quiet_bonus"
+            | "quiet_minutes"
+            | "answered_penalty"
+    ) || ["image_", "recall_", "async_", "recovery_"]
+        .iter()
+        .any(|p| k.starts_with(p))
+}
 fn filter(p: &Value) -> Value {
     let mut v = json!({});
     if let Some(o) = p.as_object() {
         for (k, val) in o {
-            if matches!(k.as_str(), "trace_enabled" | "window_monitor")
-                || ["image_", "recall_", "async_", "recovery_"]
-                    .iter()
-                    .any(|prefix| k.starts_with(prefix))
-            {
+            if runtime_key(k) {
                 v[k] = val.clone();
             }
         }
@@ -178,7 +201,7 @@ fn merge(policy: &mut Value, v: &Value) -> R<bool> {
     }
     let patch = &v["settings"];
     if !patch.is_object() || filter(patch) != *patch {
-        return Err("仅允许调整本群视觉、召回、队列和补收参数".into());
+        return Err("只能在此修改本群的运行与接话参数".into());
     }
     crate::store::validate_policy(patch)?;
     let mut next = policy.clone();
@@ -330,6 +353,10 @@ mod tests {
         assert_eq!(p["image_followup_seconds"], 600);
         assert_eq!(filter(&p)["window_monitor"], true);
         assert_eq!(filter(&p)["trace_enabled"], true);
+        assert_eq!(filter(&p), p);
+        assert!(crate::store::validate_policy(&p).is_ok());
+        assert_eq!(p["quote_image"], true);
+        assert_eq!(p["image_question_wait_ms"], 12000);
     }
 
     #[tokio::test]
@@ -375,6 +402,13 @@ mod tests {
         assert!(merge(&mut p, &v).is_err());
         for patch in [
             json!({"threshold":0}),
+            json!({"direct_retry_limit":4}),
+            json!({"image_question_wait_ms":999}),
+            json!({"room_recovery_seconds":0}),
+            json!({"recovery_pages":9}),
+            json!({"quiet_minutes":241}),
+            json!({"topic_interest":"词".repeat(161)}),
+            json!({"feed_dedup_seconds":1}),
             json!({"image_engine":"http://host"}),
             json!({"image_window_seconds":301}),
             json!({"image_max_mb":0}),

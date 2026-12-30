@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import signal
 import sys
 import tempfile
 import time
@@ -150,9 +151,31 @@ def press(node):
     check(len(actions) == 1 and node.do_action(actions[0]), "control")
 
 
+def expire(_number, _frame):
+    raise ValueError("file")
+
+
+def dismiss_owned(app, dialog, field, target):
+    # Never dismiss a different Save As window or a user's edited path.
+    for _ in range(4):
+        visible = [n for n in children(app) if showing(n) and n.get_role_name() == "dialog"]
+        if len(visible) != 1 or visible[0] != dialog or not showing(dialog):
+            return
+        if target and field and A.Text.get_text(field, 0, -1) != str(target):
+            return
+        buttons = named(controls(dialog), ["button", "push button"], ["取消", "Cancel"])
+        if len(buttons) != 1:
+            return
+        press(buttons[0])
+        time.sleep(.09)
+
+
 def save(app, window, scope, selection, directory, limit):
     point, index = selection
-    menu = dialog = None
+    menu = dialog = field = target = None
+    # Leave time before the outer process timeout to clean up our own UI.
+    signal.signal(signal.SIGALRM, expire)
+    signal.setitimer(signal.ITIMER_REAL, 5.6)
     try:
         A.generate_mouse_event(*point, "abs")
         A.generate_mouse_event(*point, "b3c")
@@ -188,8 +211,8 @@ def save(app, window, scope, selection, directory, limit):
         check(A.Text.get_text(field,0,-1) == str(target) and showing(dialog), "control")
         check(pinned(window, *scope)[1] == index)
         press(button)
-        for _ in range(40):
-            if target.is_file() and not showing(dialog):
+        for _ in range(63):
+            if target.is_file() and target.stat().st_size >= 20 and not showing(dialog):
                 break
             time.sleep(.04)
         check(target.is_file() and not showing(dialog), "file")
@@ -201,11 +224,13 @@ def save(app, window, scope, selection, directory, limit):
             check(len(data) == info.st_size and os.fstat(image.fileno()).st_size == info.st_size, "file")
         return data
     finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
         if dialog and showing(dialog):
-            cancel, = named(controls(dialog), ["button","push button"], ["取消", "Cancel"])
-            press(cancel)
+            dismiss_owned(app, dialog, field, target)
         elif menu and showing(menu):
-            A.generate_keyboard_event(9, None, A.KeySynthType.PRESSRELEASE)
+            menus = [n for n in children(app) if showing(n) and n.get_role_name() == "popup menu"]
+            if menus == [menu] and not any(n.get_role_name() == "dialog" and showing(n) for n in children(app)):
+                A.generate_keyboard_event(9, None, A.KeySynthType.PRESSRELEASE)
 
 
 def run():

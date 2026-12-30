@@ -199,6 +199,64 @@ fn validate(frame: &Value, e: &Evidence, now: i64) -> R<()> {
     }
     Ok(())
 }
+async fn recheck(
+    app: &crate::App,
+    rule: &crate::store::Rule,
+    image: &Photo,
+    chat: &str,
+    e: &Evidence,
+) -> R<()> {
+    let current = app
+        .store
+        .for_chat(&image.title)
+        .await?
+        .ok_or("该群已移除")?;
+    if json!(rule) != json!(current) || crate::scope::group_id(&image.title)? != chat {
+        return Err("核验期间设置已变化，未保存".into());
+    }
+    capture::authorize(&app.models.settings()?, &current, image)?;
+    let check_id = e.uid.clone();
+    let check_chat = image.title.clone();
+    let check_sender = e.sender.clone();
+    if app
+        .store
+        .run(move |db| {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM recovery_items WHERE uid=?1 AND
+            (kind<>'image' OR chat<>?2 OR (sender<>'' AND sender<>?3)))",
+                params![check_id, check_chat, check_sender],
+                |r| r.get::<_, bool>(0),
+            )
+        })
+        .await?
+    {
+        return Err("该条记录已有不同的作者或群标识，未采集".into());
+    }
+    let db = mem_db(chat)?.ok_or("群索引暂不可用")?;
+    image.verify_member(&db, chat)
+}
+
+// Leave scheduler writes available while Desktop holds the exclusive
+// input lease. Reacquire before the final permission check and persist.
+async fn export<'a>(
+    lock: &'a tokio::sync::Mutex<()>,
+    frame: &Value,
+    title: &str,
+    check: impl std::future::Future<Output = R<()>>,
+    save: impl std::future::Future<Output = R<Vec<u8>>>,
+) -> R<Option<(tokio::sync::MutexGuard<'a, ()>, Vec<u8>)>> {
+    let Ok(guard) = lock.try_lock() else {
+        return Ok(None);
+    };
+    if frame["desktop_read_only"] == true || capture::busy(title) {
+        return Ok(None);
+    }
+    check.await?;
+    drop(guard);
+    let bytes = save.await?;
+    Ok(Some((lock.lock().await, bytes)))
+}
+
 // None means admission failed due to desktop contention. Only this
 // outcome can be retried automatically, always with fresh window evidence.
 async fn ingest(app: &Arc<crate::App>, frame: &Value, e: Evidence) -> R<Option<Value>> {
@@ -216,23 +274,6 @@ async fn ingest(app: &Arc<crate::App>, frame: &Value, e: Evidence) -> R<Option<V
     if rule.policy["recovery_enabled"] == false {
         return Err("本群未开启历史补收".into());
     }
-    let check_id = e.uid.clone();
-    let check_chat = title.clone();
-    let check_sender = e.sender.clone();
-    if app
-        .store
-        .run(move |db| {
-            db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM recovery_items WHERE uid=?1 AND
-            (kind<>'image' OR chat<>?2 OR (sender<>'' AND sender<>?3)))",
-                params![check_id, check_chat, check_sender],
-                |r| r.get::<_, bool>(0),
-            )
-        })
-        .await?
-    {
-        return Err("该条记录已有不同的作者或群标识，未采集".into());
-    }
     let image = Photo {
         title: title.clone(),
         sender: e.sender.clone(),
@@ -241,13 +282,12 @@ async fn ingest(app: &Arc<crate::App>, frame: &Value, e: Evidence) -> R<Option<V
         fingerprint: fingerprint(&title, &e.uid),
         anchor: String::new(),
     };
-    capture::authorize(&app.models.settings()?, &rule, &image)?;
     let known = {
         let db = mem_db(&chat)?.ok_or("群索引暂不可用")?;
-        image.verify_member(&db, &chat)?;
         local::verified_history(&crate::runtime(), &db, &chat, &image.uid())?
     };
     let mut result = if let Some((uid, author)) = known {
+        recheck(app, &rule, &image, &chat, &e).await?;
         if author != image.sender {
             return Err("该图片已有其他归属，未覆盖".into());
         }
@@ -255,28 +295,24 @@ async fn ingest(app: &Arc<crate::App>, frame: &Value, e: Evidence) -> R<Option<V
     } else {
         // Let live capture and replies take priority. In particular, never
         // enqueue a recovery click behind an active desktop interaction.
-        let Ok(guard) = app.write.try_lock() else {
-            return Ok(None);
-        };
-        if capture::busy(&title) {
-            return Ok(None);
-        }
-        let bytes = app
-            .desktop
-            .capture_history(
+        let Some((_commit, bytes)) = export(
+            &app.write,
+            frame,
+            &title,
+            recheck(app, &rule, &image, &chat, &e),
+            app.desktop.capture_history(
                 &title,
                 &image.sender,
                 frame,
                 e.index,
                 capture::max_bytes(&rule.policy),
-            )
-            .await?;
-        drop(guard);
-        let current = app.store.for_chat(&title).await?.ok_or("该群已移除")?;
-        if json!(rule) != json!(current) || crate::scope::group_id(&title)? != chat {
-            return Err("核验期间设置已变化，未保存".into());
-        }
-        capture::authorize(&app.models.settings()?, &current, &image)?;
+            ),
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        recheck(app, &rule, &image, &chat, &e).await?;
         local::captured(&chat, &image, &bytes)?
     };
     // This write follows (and never anticipates) the photo commit. Retry
@@ -405,6 +441,56 @@ mod tests {
             {"text":"上文","kind":"text","sender":""},
             {"text":"图片","kind":"text","time":"2026年12月30日 08:40","sender":"","image_candidate":true},
             {"text":"这是什么","kind":"text","sender":"乙"}]})
+    }
+    #[tokio::test]
+    async fn history_yields_scheduler_while_exporting_and_relocks_before_commit() {
+        let lock = tokio::sync::Mutex::new(());
+        let mut frame = sample();
+        let (commit, bytes) = export(
+            &lock,
+            &frame,
+            "隔离测试群",
+            async {
+                assert!(lock.try_lock().is_err());
+                Ok(())
+            },
+            async {
+                assert!(lock.try_lock().is_ok());
+                Ok(vec![42])
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(bytes, [42]);
+        assert!(lock.try_lock().is_err());
+        assert!(
+            export(&lock, &frame, "隔离测试群", async { panic!() }, async {
+                panic!()
+            })
+            .await
+            .unwrap()
+            .is_none()
+        );
+        drop(commit);
+        assert!(export(
+            &lock,
+            &frame,
+            "隔离测试群",
+            async { Err("群设置已变化".into()) },
+            async { panic!() }
+        )
+        .await
+        .is_err());
+        frame["desktop_read_only"] = json!(true);
+        assert!(
+            export(&lock, &frame, "隔离测试群", async { panic!() }, async {
+                panic!()
+            })
+            .await
+            .unwrap()
+            .is_none()
+        );
     }
     #[test]
     fn followup_author_is_never_an_image_witness() {

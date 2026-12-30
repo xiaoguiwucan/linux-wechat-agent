@@ -39,7 +39,7 @@ fn resolve(watcher: &mut Scheduler, rule: &Rule, view: &Value) -> Vec<Turn> {
         .batch
         .resolve(view["messages"].as_array().unwrap(), rule, watcher.now(), 1)
         .unwrap();
-    media::annotate(rule, view, &mut turns, p.has_image);
+    media::annotate(rule, view, &mut turns, &p.images);
     turns
 }
 #[test]
@@ -134,7 +134,7 @@ fn detached_window_owns_one_cursor_without_focus_or_main_sidebar() {
         w.observe(&view, &rules);
     }
     assert_eq!(w.queue().len(), 1);
-    w.clock = Some(Instant::now() + Duration::from_secs(5));
+    w.clock = Some(Instant::now() + Duration::from_secs(13));
     assert_eq!(w.choose(&rules, &BTreeMap::new()), Some(0));
     let turns = resolve(&mut w, r, &view["detached"][0]);
     assert_eq!(turns[0].newest["sender"], "测试甲");
@@ -168,7 +168,7 @@ fn detached_cursor_outlives_main_tab_grace_and_accepts_only_new_verified_tail() 
     w.clock = Some(start + Duration::from_secs(62));
     w.cadence = Some(Duration::from_millis(650));
     assert!(w.delay().unwrap() <= 0.3);
-    w.clock = Some(start + Duration::from_secs(65));
+    w.clock = Some(start + Duration::from_secs(74));
     assert_eq!(w.choose(&rules, &BTreeMap::new()), Some(0));
     let t = resolve(&mut w, r, &view["detached"][0]);
     assert_eq!(t[0].newest["parts"], json!([Q]));
@@ -191,4 +191,245 @@ fn no_overlap_never_replays_history_and_only_binds_an_attested_pair() {
     assert_eq!(turns.len(), 1);
     assert_eq!(turns[0].newest["parts"], json!([Q]));
     assert_eq!(turns[0].newest["image_context"]["index"], 2);
+}
+
+#[test]
+fn an_identical_body_requires_an_actual_new_position_not_a_preview_redraw() {
+    let rules = [rule("模拟重复文本")];
+    let r = &rules[0];
+    let mut w = Scheduler::default();
+    w.observe(&frame(&r.chat, "甲", &["前文"]), &rules);
+    let first = frame(&r.chat, "甲", &["前文", "嗯"]);
+    w.observe(&first, &rules);
+    assert_eq!(resolve(&mut w, r, &first).len(), 1);
+    let mut badge = first.clone();
+    badge["sessions"][0]["unread"] = json!(3);
+    w.observe(&badge, &rules);
+    assert!(w.queue().is_empty());
+    let repeat = frame(&r.chat, "甲", &["前文", "嗯", "嗯"]);
+    w.observe(&repeat, &rules);
+    let next = resolve(&mut w, r, &repeat);
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].anchor, 2);
+    assert_eq!(next[0].newest["parts"], json!(["嗯"]));
+    w.observe(&repeat, &rules);
+    assert!(w.queue().is_empty());
+}
+
+#[test]
+fn direct_picture_question_waits_for_upload_and_ignores_older_photo_in_view() {
+    let mut r = rule("模拟上传间隔");
+    r.policy["merge_max_wait_ms"] = json!(5000);
+    let rules = std::slice::from_ref(&r);
+    let mut w = Scheduler::default();
+    let earlier = frame(&r.chat, "甲", &["前文", "[图片]"]);
+    w.observe(&earlier, rules);
+    let start = Instant::now();
+    w.clock = Some(start);
+    let mut question = frame(&r.chat, "甲", &["前文", "[图片]", Q]);
+    question["messages"][1]["time"] = json!("昨天 12:34");
+    w.observe(&question, rules);
+    assert_eq!(w.queue()[0]["remaining_ms"], 12000);
+    for ms in [3734, 5001, 11889] {
+        w.clock = Some(start + Duration::from_millis(ms));
+        w.observe(&question, rules);
+        assert_eq!(w.choose(rules, &BTreeMap::new()), None);
+    }
+    // Reproduce an 11.890 second gap between first text and image frames.
+    let mut with_photo = frame(&r.chat, "甲", &["前文", "[图片]", Q, "[图片]"]);
+    with_photo["messages"][1]["time"] = json!("昨天 12:34");
+    w.clock = Some(start + Duration::from_millis(11890));
+    w.observe(&with_photo, rules);
+    w.observe(&with_photo, rules);
+    assert_eq!(w.choose(rules, &BTreeMap::new()), Some(0));
+    let turns = resolve(&mut w, &r, &with_photo);
+    assert_eq!(turns.len(), 1);
+    let message = &turns[0].newest;
+    assert_eq!(message["merge_wait_ms"], 11890);
+    assert_eq!(message["parts"], json!([Q]));
+    assert_eq!(message["image_context"]["index"], 3);
+    assert_eq!(message["image_context"]["position"], "after");
+    assert_eq!(
+        message["image_context"]["uid"],
+        crate::recovery::image_uid(&with_photo, 3).unwrap()
+    );
+    let later = verified_late_image(&r, &with_photo, &turns[0]).unwrap();
+    assert_eq!(later["index"], 3);
+    for (k, v) in [
+        ("sender", json!("乙")),
+        ("time", json!("昨天 12:34")),
+        ("own", json!(true)),
+    ] {
+        let mut bad = with_photo.clone();
+        bad["messages"][3][k] = v;
+        assert!(verified_late_image(&r, &bad, &turns[0]).is_none());
+    }
+    let mut conflict = with_photo.clone();
+    conflict["messages"][2]["sender"] = json!("乙");
+    assert!(verified_late_image(&r, &conflict, &turns[0]).is_none());
+    let mut other = with_photo.clone();
+    other["active"] = json!("另一个群");
+    assert!(verified_late_image(&r, &other, &turns[0]).is_none());
+}
+
+#[test]
+fn question_wait_is_per_room_and_bounded_separately_from_ordinary_images() {
+    for (configured, expected) in [(5, 1000), (7300, 7300), (40000, 30000)] {
+        let mut r = rule("演练边界");
+        r.policy["image_question_wait_ms"] = json!(configured);
+        let mut w = Scheduler::default();
+        let rules = std::slice::from_ref(&r);
+        w.observe(&frame(&r.chat, "甲", &["之前"]), rules);
+        let start = Instant::now();
+        w.clock = Some(start);
+        w.observe(&frame(&r.chat, "甲", &["之前", Q]), rules);
+        w.clock = Some(start + Duration::from_millis(expected - 1));
+        assert!(w.choose(rules, &BTreeMap::new()).is_none());
+        w.clock = Some(start + Duration::from_millis(expected));
+        assert_eq!(w.choose(rules, &BTreeMap::new()), Some(0));
+    }
+    let r = rule("其他群");
+    assert_eq!(image_question_wait(&r, Q), Some(Duration::from_secs(12)));
+    assert_eq!(image_question_wait(&r, "@演示助手 在吗"), None);
+    assert_eq!(image_question_wait(&r, "@另外一位 这是什么动物"), None);
+    assert_eq!(media::interval(&r), Duration::from_millis(3500));
+}
+
+fn child_view(r: &Rule, words: &[&str]) -> Value {
+    let mut view = frame("主窗", "主窗甲", &["正文"]);
+    let mut child = frame(&r.chat, "测试甲", words);
+    child["detached_verified"] = json!(true);
+    child["window_id"] = json!(52);
+    child["focused"] = json!(false);
+    child["editable"] = json!(false);
+    view["detached"] = json!([child]);
+    view
+}
+
+#[test]
+fn main_popup_keeps_read_only_child_pending_until_writable() {
+    let rules = [rule("演练独立群")];
+    let r = &rules[0];
+    let mut w = Scheduler::default();
+    w.observe(&child_view(r, &["之前"]), &rules);
+    let start = Instant::now();
+    let mut held = child_view(r, &["之前", Q]);
+    held["popup"] = json!(true);
+    held["detached"][0]["desktop_read_only"] = json!(true);
+    w.clock = Some(start);
+    w.observe(&held, &rules);
+    assert_eq!(w.queue().len(), 1);
+    w.clock = Some(start + Duration::from_secs(13));
+    assert_eq!(w.choose(&rules, &BTreeMap::new()), None);
+    let open = child_view(r, &["之前", Q]);
+    w.observe(&open, &rules);
+    assert_eq!(w.choose(&rules, &BTreeMap::new()), Some(0));
+    assert_eq!(
+        resolve(&mut w, r, &open["detached"][0])[0].newest["parts"],
+        json!([Q])
+    );
+    w.observe(&open, &rules);
+    assert!(w.queue().is_empty());
+}
+
+#[test]
+fn child_draft_does_not_advance_cursor_and_long_pause_does_not_replay() {
+    for (secs, expected) in [(12, 1), (18, 0)] {
+        let rules = [rule("草稿恢复演练")];
+        let r = &rules[0];
+        let mut w = Scheduler::default();
+        w.observe(&child_view(r, &["之前"]), &rules);
+        let start = Instant::now();
+        let mut held = child_view(r, &["之前", Q]);
+        held["detached"][0]["draft"] = json!(true);
+        w.clock = Some(start + Duration::from_secs(2));
+        w.observe(&held, &rules);
+        assert!(w.queue().is_empty());
+        assert_eq!(w.windows[&r.chat].transcript, vec!["之前"]);
+        w.clock = Some(start + Duration::from_secs(secs));
+        let clean = child_view(r, &["之前", Q]);
+        w.observe(&clean, &rules);
+        assert_eq!(w.queue().len(), expected);
+        if expected != 0 {
+            assert_eq!(resolve(&mut w, r, &clean["detached"][0]).len(), 1);
+        }
+        w.observe(&clean, &rules);
+        assert!(w.queue().is_empty());
+    }
+}
+
+#[test]
+fn one_temporarily_missing_window_never_consumes_another_rooms_preview() {
+    let rules = [rule("模拟独立窗甲"), rule("模拟独立窗乙")];
+    let mut w = Scheduler::default();
+    let mut view = child_view(&rules[0], &["甲起点"]);
+    let mut other = child_view(&rules[1], &["乙起点"]);
+    other["detached"][0]["window_id"] = json!(53);
+    view["detached"]
+        .as_array_mut()
+        .unwrap()
+        .push(other["detached"][0].clone());
+    w.observe(&view, &rules);
+    let mut one = child_view(&rules[0], &["甲起点", Q]);
+    one["popup"] = json!(true);
+    one["detached"][0]["desktop_read_only"] = json!(true);
+    w.observe(&one, &rules);
+    assert_eq!(w.windows[&rules[1].chat].transcript, vec!["乙起点"]);
+    assert!(w.windows[&rules[1].chat].paused);
+    assert_eq!(w.queue().len(), 1);
+    let mut both = child_view(&rules[0], &["甲起点", Q]);
+    let mut restored = child_view(&rules[1], &["乙起点", "恢复时的新问题"]);
+    restored["detached"][0]["window_id"] = json!(53);
+    both["detached"]
+        .as_array_mut()
+        .unwrap()
+        .push(restored["detached"][0].clone());
+    w.observe(&both, &rules);
+    assert_eq!(w.queue().len(), 2);
+    assert_eq!(
+        resolve(&mut w, &rules[1], &both["detached"][1])[0].newest["parts"],
+        json!(["恢复时的新问题"])
+    );
+    assert_eq!(
+        resolve(&mut w, &rules[0], &both["detached"][0])[0].newest["parts"],
+        json!([Q])
+    );
+}
+
+#[test]
+fn idle_detached_room_allows_recovery_but_pending_or_changed_rooms_still_stop_it() {
+    let rules = [rule("独立核对甲"), rule("独立核对乙")];
+    let mut main = child_view(&rules[0], &["甲原文"]);
+    let mut b = child_view(&rules[1], &["乙原文"]);
+    b["detached"][0]["window_id"] = json!(53);
+    main["detached"]
+        .as_array_mut()
+        .unwrap()
+        .push(b["detached"][0].clone());
+    main["active"] = json!(rules[0].chat);
+    main["sessions"] = json!([
+        main["detached"][0]["sessions"][0],
+        main["detached"][1]["sessions"][0]
+    ]);
+    main["messages"] = main["detached"][0]["messages"].clone();
+    let mut scheduler = Scheduler::default();
+    scheduler.observe(&main, &rules);
+    let a = main["detached"][0].clone();
+    assert!(!scheduler.needs_poll(&main, &rules));
+    assert!(!scheduler.needs_poll(&a, &rules));
+    let mut wrong = a.clone();
+    wrong["window_id"] = json!(53);
+    assert!(scheduler.needs_poll(&wrong, &rules));
+    let mut changed = a.clone();
+    changed["messages"][0]["text"] = json!("尚未读取");
+    assert!(scheduler.needs_poll(&changed, &rules));
+    let mut protected = a.clone();
+    protected["desktop_read_only"] = json!(true);
+    assert!(scheduler.needs_poll(&protected, &rules));
+    let mut incoming = child_view(&rules[1], &["乙原文", Q]);
+    incoming["detached"][0]["window_id"] = json!(53);
+    main["detached"][1] = incoming["detached"][0].clone();
+    scheduler.observe(&main, &rules);
+    assert_eq!(scheduler.queue().len(), 1);
+    assert!(scheduler.needs_poll(&a, &rules));
 }

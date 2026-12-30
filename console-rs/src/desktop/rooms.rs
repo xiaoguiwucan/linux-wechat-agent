@@ -27,6 +27,32 @@ fn permit(key: String, secs: u64) -> bool {
     map.insert(key, Instant::now());
     true
 }
+// Only the unique holder of Desktop.lock.write() may set this marker.
+// During an export all writes still queue on that lock. Other windows can
+// be sampled by GET only, including while the file chooser is mapped.
+static EXPORT: Mutex<Option<String>> = Mutex::new(None);
+pub(super) struct Export;
+impl Export {
+    pub(super) fn start(title: &str) -> Self {
+        *EXPORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(title.into());
+        Self
+    }
+}
+impl Drop for Export {
+    fn drop(&mut self) {
+        *EXPORT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+fn reading_only(d: &Value, id: u32, policy: &Value, global: bool) -> bool {
+    // Never ignore a child dialog belonging to this room. Even when a
+    // global modal blocks input, unrelated verified lists are still readable.
+    global
+        && policy["room_isolation"] != false
+        && d["windows"].as_array().is_some_and(|ws| {
+            !ws.iter()
+                .any(|w| w["parent"] == id && w["mapped"] == true && w["minimized"] != true)
+        })
+}
 impl Endpoint {
     pub(super) async fn pinned_window(&self, pin: Option<&Window>) -> R<Window> {
         let Some(title) = pin.and_then(|w| w.room.as_deref()) else {
@@ -151,6 +177,9 @@ impl Endpoint {
     }
 }
 impl Desktop {
+    pub(crate) fn exporting(&self) -> bool {
+        EXPORT.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
     pub(crate) async fn live(&self) -> R<Value> {
         let _r = self.lock.read().await;
         let ep = self.endpoint()?;
@@ -236,25 +265,44 @@ impl Desktop {
             return self.poll_snapshot().await;
         }
         let ep = self.endpoint()?;
-        let _lease = self.lock.write().await;
+        let (lease, exporter) = match self.lock.try_write() {
+            Ok(guard) => (Some(guard), None),
+            Err(_) => {
+                let title = EXPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if title.is_some() {
+                    (None, title)
+                } else {
+                    (Some(self.lock.write().await), None)
+                }
+            }
+        };
+        let readonly = lease.is_none();
         let d = ep.request("/desktop", None).await?;
         let main = ep.read_main(Window::parse(&d)?).await?;
         let mut frame = main.summary();
         if frame["logged_in"] != true {
-            if main.return_tab.is_some() {
-                drop(_lease);
+            if main.return_tab.is_some() && !readonly {
+                drop(lease);
                 return self.poll_snapshot().await;
             }
             return Ok(frame);
         }
         let mut rooms = Vec::new();
-        let mut opened = false;
+        let mut opened = readonly || main.window.popup;
+        if readonly {
+            frame["switchable"] = json!(false);
+            frame["editable"] = json!(false);
+        }
         for r in rules {
             let title = &r.chat;
             if r.policy["window_monitor"] == false {
                 trace::window(title, "skip", "使用主窗口会话预览");
                 continue;
             }
+            let cooldown = r.policy["room_recovery_seconds"]
+                .as_u64()
+                .unwrap_or(15)
+                .clamp(5, 120);
             let w = match main.window.room(&d, title) {
                 Ok(Some(w)) => w,
                 Ok(None) => {
@@ -266,7 +314,7 @@ impl Desktop {
                         && frame["draft"] == false
                         && frame["searching"] == false
                         && main.session(title).is_ok()
-                        && permit(format!("open/{}/{title}", main.window.id), 15)
+                        && permit(format!("open/{}/{title}", main.window.id), cooldown)
                     {
                         opened = true;
                         if let Err(e) = ep.open_room(title, &main).await {
@@ -287,6 +335,22 @@ impl Desktop {
                 if summary["detached_verified"] != true {
                     return Err("无法确认群标题及输入框".to_owned());
                 }
+                if (reading_only(&d, w.id, &r.policy, w.popup || readonly)
+                    || exporter.as_deref() == Some(title.as_str())
+                        && r.policy["room_isolation"] != false)
+                    && summary["draft"] == false
+                    && summary["panel_open"] == false
+                    && summary["searching"] == false
+                {
+                    summary["popup"] = json!(false);
+                    summary["desktop_read_only"] = json!(true);
+                    summary["editable"] = json!(false);
+                    trace::window(title, "wait", "桌面正忙，独立窗口继续收件，投递前重新核验");
+                    return Ok(summary);
+                }
+                if readonly {
+                    summary["popup"] = json!(true);
+                }
                 // This badge can point *back* to the first unread message.
                 // Never steal focus or scroll if the actual tail is current.
                 let has_tail = summary["messages"]
@@ -301,7 +365,7 @@ impl Desktop {
                         && summary["popup"] == false
                         && summary["draft"] == false
                         && summary["panel_open"] == false
-                        && permit(format!("tail/{}/{}", w.id, revision(&summary)), 12)
+                        && permit(format!("tail/{}/{}", w.id, revision(&summary)), cooldown)
                     {
                         let pin = ep.front(&w).await?;
                         let now = ep.frame(Some(&pin)).await?;
@@ -330,7 +394,9 @@ impl Desktop {
             .await;
             match found {
                 Ok(mut v) => {
-                    ep.attest(&mut v, r).await;
+                    if !readonly && !w.popup {
+                        ep.attest(&mut v, r).await;
+                    }
                     rooms.push(v)
                 }
                 Err(e) => trace::window(title, "error", &e),
@@ -340,7 +406,9 @@ impl Desktop {
             .iter()
             .find(|r| frame["active"] == r.chat && rooms.iter().all(|v| v["active"] != r.chat))
         {
-            ep.attest(&mut frame, r).await;
+            if !readonly {
+                ep.attest(&mut frame, r).await;
+            }
         }
         if !rooms.is_empty() {
             frame["detached"] = json!(rooms)
@@ -433,5 +501,18 @@ impl Endpoint {
                 0,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod isolate_tests {
+    use super::*;
+    #[test]
+    fn sibling_dialog_keeps_other_room_readable_without_input_permission() {
+        let d = json!({"windows":[{"id":20,"parent":17,"mapped":true,"type":"dialog"}]});
+        assert!(reading_only(&d, 5, &json!({}), true));
+        assert!(!reading_only(&d, 17, &json!({}), true));
+        assert!(!reading_only(&d, 5, &json!({"room_isolation":false}), true));
+        assert!(!reading_only(&d, 5, &json!({}), false));
     }
 }

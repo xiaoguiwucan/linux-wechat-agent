@@ -37,6 +37,9 @@ struct Evidence {
 struct Room {
     login: String,
     rows: VecDeque<Evidence>,
+    // Only hashes of the suffix at the most recent live confirmation.
+    // A late provider may enrich new positions but cannot replay this one.
+    confirmed: Option<(Instant, Vec<String>)>,
     archive: bool,
     atspi: bool,
     events: u64,
@@ -146,7 +149,37 @@ impl Room {
         true
     }
 
-    fn bind(&mut self, rows: &mut [Value], now: Instant) {
+    fn bind_new(
+        &mut self,
+        rows: &mut [Value],
+        now: Instant,
+        rule: &Rule,
+        observed: usize,
+        live: bool,
+    ) {
+        let digests = rows
+            .iter()
+            .map(|row| hash(text(row, "text")))
+            .collect::<Vec<_>>();
+        let ttl = dedup_period(rule);
+        let overlapping = self
+            .confirmed
+            .as_ref()
+            .filter(|(when, _)| now.saturating_duration_since(*when) <= ttl)
+            .map(|(_, prior)| crate::multichat::appended(prior, &digests));
+        // Foreground deltas are authoritative even if the independent
+        // source lagged. Sidebar counts can be absent in muted groups.
+        let limit = match overlapping {
+            _ if live => observed,
+            Some(0) => observed,
+            Some(added) => added,
+            None => 24,
+        };
+        self.confirmed = Some((now, digests));
+        self.bind(rows, now, limit);
+    }
+
+    fn bind(&mut self, rows: &mut [Value], now: Instant, limit: usize) {
         self.prune(now);
         // Require exact order up to a named tail in the live UI. Never search
         // backward across an unknown, a quotation, or two equal messages.
@@ -157,6 +190,7 @@ impl Room {
         for (offset, (row, event)) in rows
             .iter_mut()
             .rev()
+            .take(limit.min(24))
             .zip(self.rows.iter_mut().rev())
             .enumerate()
         {
@@ -193,7 +227,15 @@ impl Feed {
                     login: rule.self_name.clone(),
                     ..Default::default()
                 });
-            room.prune(Instant::now());
+            let now = Instant::now();
+            room.prune(now);
+            if room
+                .confirmed
+                .as_ref()
+                .is_some_and(|(at, _)| now.saturating_duration_since(*at) > dedup_period(rule))
+            {
+                room.confirmed = None;
+            }
             rooms.insert(rule.chat.clone(), room);
         }
         self.rooms = rooms;
@@ -301,12 +343,21 @@ pub(crate) fn waiting(rule: &Rule) -> bool {
         .is_some_and(|room| room.pending(Instant::now()).is_some())
 }
 
-pub(crate) fn enrich(rule: &Rule, frame: &mut Value) {
+pub(crate) fn dedup_period(rule: &Rule) -> Duration {
+    Duration::from_secs(
+        rule.policy["feed_dedup_seconds"]
+            .as_u64()
+            .unwrap_or(30)
+            .clamp(3, 90),
+    )
+}
+
+pub(crate) fn enrich(rule: &Rule, frame: &mut Value, observed: usize, live: bool) {
     if frame["verified"] != true || frame["group"] != true || frame["active"] != rule.chat {
         return;
     }
     if let (Some(room), Some(rows)) = (state().get(rule), frame["messages"].as_array_mut()) {
-        room.bind(rows, Instant::now());
+        room.bind_new(rows, Instant::now(), rule, observed, live);
     }
 }
 

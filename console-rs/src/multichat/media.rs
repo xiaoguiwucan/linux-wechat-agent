@@ -18,10 +18,13 @@ pub(super) fn expects_image(rule: &Rule, body: &str) -> bool {
     Options::enabled(rule)
         && rule.policy["image_capture"] == true
         && [
-            "这是啥东西",
             "这是啥",
             "这啥",
             "这是什么",
+            "这个是什么",
+            "这个是啥",
+            "这是个什么",
+            "这是个啥",
             "哪种",
             "看看这个",
             "看一下这个",
@@ -33,27 +36,75 @@ pub(super) fn expects_image(rule: &Rule, body: &str) -> bool {
             "这只",
             "图里",
             "图中",
+            "什么动物",
+            "啥动物",
+            "什么品种",
+            "图上",
+            "这图",
+            "下图",
+            "截图",
+            "发张图",
+            "发个图",
+            "看这个图",
         ]
         .iter()
         .any(|word| body.contains(word))
 }
-pub(super) fn preceding(
-    rule: &Rule,
-    slot: &Chat,
-    rows: &[Value],
-    added: usize,
-    now: Instant,
-) -> bool {
-    if rule.policy["image_capture"] != true || !Options::enabled(rule) {
-        return false;
+pub(crate) fn image_question_wait(rule: &Rule, body: &str) -> Option<Duration> {
+    (expects_image(rule, body) && crate::conversation::bound_mention(body, &rule.self_name)).then(
+        || {
+            Duration::from_millis(
+                rule.policy["image_question_wait_ms"]
+                    .as_u64()
+                    .unwrap_or(12000)
+                    .clamp(1000, 30000),
+            )
+        },
+    )
+}
+
+// Offset from the current tail keeps the identity of each new picture
+// when older rows scroll out of the window. Never admit a pre-existing
+// picture merely because it sits immediately above the new question.
+#[derive(Default, Clone)]
+pub(super) struct Images {
+    window: Option<u64>,
+    offsets: Vec<usize>,
+}
+impl Images {
+    pub(super) fn is_empty(&self) -> bool {
+        self.offsets.is_empty()
     }
-    let first = rows.len().saturating_sub(added);
-    let recent = slot
-        .image_at
-        .is_some_and(|at| now.saturating_duration_since(at) <= interval(rule));
-    rows[first.saturating_sub(usize::from(recent))..]
-        .iter()
-        .any(image)
+    pub(super) fn advance(&mut self, frame: &Value, added: usize) {
+        let window = frame["window_id"].as_u64();
+        if self.window != window {
+            self.offsets.clear();
+        }
+        self.window = window;
+        self.offsets.retain_mut(|back| {
+            *back += added;
+            *back < 24
+        });
+    }
+    pub(super) fn record(&mut self, frame: &Value, count: usize) {
+        let Some(rows) = frame["messages"].as_array() else {
+            return;
+        };
+        self.window = frame["window_id"].as_u64();
+        for (back, row) in rows.iter().rev().take(count.min(24)).enumerate() {
+            if image(row) && row["own"] != true && !self.offsets.contains(&back) {
+                self.offsets.push(back);
+            }
+        }
+    }
+    fn permits(&self, frame: &Value, index: usize) -> bool {
+        self.window.is_some()
+            && self.window == frame["window_id"].as_u64()
+            && frame["messages"]
+                .as_array()
+                .and_then(|rows| rows.len().checked_sub(index + 1))
+                .is_some_and(|back| self.offsets.contains(&back))
+    }
 }
 
 pub(super) fn matches_image(frame: &Value, hint: &Hint) -> bool {
@@ -154,9 +205,15 @@ pub(super) fn observe(slot: &mut Chat, rule: &Rule, frame: &Value, now: Instant)
         batch: Batch::new(rule, now),
         members: None,
         image_tail: true,
-        has_image: false,
+        live: true,
+        images: Images::default(),
     });
-    let in_time = pending.batch.age(now) <= interval(rule);
+    let wait = image_question_wait(rule, &pending.hint.body).unwrap_or_else(|| interval(rule));
+    let in_time = pending.batch.age(now) <= wait;
+    pending.images.advance(frame, added);
+    if Options::enabled(rule) && (in_time || added > 1) && rule.policy["image_capture"] == true {
+        pending.images.record(frame, added);
+    }
     let members = frame["members"].as_u64();
     if pending.members.is_some() && pending.members != members {
         return;
@@ -181,7 +238,6 @@ pub(super) fn observe(slot: &mut Chat, rule: &Rule, frame: &Value, now: Instant)
         crate::trace::emit(&rule.chat, who, "receive", "ok", "已分别核实图文消息", 0);
     }
     pending.image_tail = true;
-    pending.has_image = Options::enabled(rule) && in_time && rule.policy["image_capture"] == true;
     pending.hint = hint;
     pending.members = members;
     slot.pending = Some(pending);
@@ -196,14 +252,14 @@ pub(super) fn observe(slot: &mut Chat, rule: &Rule, frame: &Value, now: Instant)
     );
 }
 
-fn context(rule: &Rule, frame: &Value, turn: &Turn) -> Option<Value> {
+fn context(rule: &Rule, frame: &Value, turn: &Turn, images: &Images) -> Option<Value> {
     let rows = frame["messages"].as_array()?;
     let before = turn.anchor.checked_sub(1);
     let after = turn.anchor + turn.newest["parts"].as_array()?.len();
     let mut candidates = [(before, "before"), (Some(after), "after")]
         .into_iter()
         .filter_map(|(i, pos)| Some((i?, pos)))
-        .filter(|(i, _)| rows.get(*i).is_some_and(image));
+        .filter(|(i, _)| images.permits(frame, *i) && rows.get(*i).is_some_and(image));
     let (index, position) = candidates.next()?;
     // A question between two pictures has no unambiguous target.
     if candidates.next().is_some() {
@@ -219,6 +275,7 @@ fn context(rule: &Rule, frame: &Value, turn: &Turn) -> Option<Value> {
         || (!name.is_empty() && name != sender)
         || (name.is_empty() && witness.as_deref() != Some(sender))
         || (row["kind"] != "image" && witness.as_deref() != Some(sender))
+        || (witness.is_none() && !recent_clock(text(row, "time")))
         || crate::scope::ambiguous_for_merge(&rule.chat, sender)
     {
         return Some(json!({"blocked":true}));
@@ -230,11 +287,58 @@ fn context(rule: &Rule, frame: &Value, turn: &Turn) -> Option<Value> {
     )
 }
 
-pub(super) fn annotate(rule: &Rule, frame: &Value, turns: &mut [Turn], has_image: bool) {
+/// Re-check a delayed upload against the exact question. The original window
+/// and elapsed-time guards are owned by the dispatcher's delivery lease.
+pub(crate) fn verified_late_image(rule: &Rule, frame: &Value, turn: &Turn) -> Option<Value> {
+    if !usable(frame)
+        || frame["active"] != rule.chat
+        || rule.mode == "off"
+        || rule.policy["image_capture"] != true
+    {
+        return None;
+    }
+    let rows = frame["messages"].as_array()?;
+    let parts = turn.newest["parts"]
+        .as_array()
+        .filter(|parts| !parts.is_empty())?;
+    let first = rows.len().checked_sub(parts.len() + 1)?;
+    let sender = text(&turn.newest, "sender");
+    let question = parts.last()?.as_str()?;
+    if sender.is_empty() || rows.iter().filter(|m| m["text"] == question).count() != 1 {
+        return None;
+    }
+    if rows[first..]
+        .iter()
+        .zip(parts)
+        .enumerate()
+        .any(|(i, (r, p))| {
+            r["kind"] != "text"
+                || r["own"] == true
+                || r["text"] != *p
+                || (!text(r, "sender").is_empty() && r["sender"] != sender)
+                || frame["verified_authors"]
+                    .get((first + i).to_string())
+                    .is_some_and(|name| name != sender)
+        })
+    {
+        return None;
+    }
+    let mut images = Images::default();
+    images.record(frame, 1);
+    let adjusted = Turn {
+        newest: turn.newest.clone(),
+        transcript: vec![],
+        anchor: first,
+    };
+    context(rule, frame, &adjusted, &images)
+        .filter(|v| v["blocked"] != true && v["position"] == "after" && v["sender"] == sender)
+}
+
+pub(super) fn annotate(rule: &Rule, frame: &Value, turns: &mut [Turn], images: &Images) {
     for turn in turns {
         let mut detail = "已复核文字与发言人";
-        if has_image {
-            if let Some(value) = context(rule, frame, turn) {
+        if !images.is_empty() {
+            if let Some(value) = context(rule, frame, turn, images) {
                 detail = if value["blocked"] == true {
                     "图文归属不明确，保留原文字引用"
                 } else {

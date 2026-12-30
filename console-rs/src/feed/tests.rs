@@ -112,14 +112,14 @@ fn exact_unique_sequence_only_and_one_shot_wakeup() {
     assert!(room.claim(&hint, now));
     assert!(!room.claim(&hint, now));
     let mut wrong = vec![live("", "@风 你在吗"), live("丙", "好呀")];
-    room.bind(&mut wrong, now);
+    room.bind(&mut wrong, now, 24);
     assert_eq!(wrong[0]["sender"], "");
     let mut good = vec![live("", "@风 你在吗"), live("乙", "好呀")];
-    room.bind(&mut good, now);
+    room.bind(&mut good, now, 24);
     assert_eq!(good[0]["sender"], "甲");
     assert_eq!(good[0]["message_source"], "notifications");
     assert_eq!(room.matched, 2);
-    room.bind(&mut good, now);
+    room.bind(&mut good, now, 24);
     assert_eq!(room.matched, 2);
     let status = feed.status("一群").to_string();
     assert!(!status.contains("你在吗") && !status.contains('乙'));
@@ -144,7 +144,7 @@ fn reject_stale_self_private_disabled_and_badge_only_changes() {
     let room = feed.get(&a).unwrap();
     assert!(room.pending(t + Duration::from_secs(4)).is_none());
     let mut rows = vec![live("甲", "你好")];
-    room.bind(&mut rows, t + Duration::from_secs(25));
+    room.bind(&mut rows, t + Duration::from_secs(25), 24);
     assert_eq!(room.matched, 0);
     feed.configure(&[]);
     assert!(feed.rooms.is_empty());
@@ -164,7 +164,7 @@ fn equal_text_cannot_assign_a_speaker_or_cross_a_missing_message() {
             live("", "缺口"),
             live("乙", pair.1.split_once(": ").unwrap().1),
         ];
-        feed.get(&rule).unwrap().bind(&mut rows, now);
+        feed.get(&rule).unwrap().bind(&mut rows, now, 24);
         assert_eq!(rows[0]["sender"], "");
         assert_eq!(rows[1]["sender"], "");
     }
@@ -203,7 +203,7 @@ fn two_mentions_in_one_poll_are_bound_to_independent_speakers() {
     batch.observe(&rule, &second, true, &rows, 2, now);
     feed.input(&notice("群", "甲: @风\u{2005}明天几点"), 100, now);
     feed.input(&notice("群", "乙: @风\u{2005}路上多久"), 100, now);
-    feed.get(&rule).unwrap().bind(&mut rows, now);
+    feed.get(&rule).unwrap().bind(&mut rows, now, 24);
     let turns = batch
         .resolve(&rows, &rule, now + Duration::from_secs(2), 2)
         .unwrap();
@@ -212,4 +212,84 @@ fn two_mentions_in_one_poll_are_bound_to_independent_speakers() {
     assert_eq!(turns[1].newest["sender"], "乙");
     assert_eq!(turns[0].newest["parts"], json!(["@风\u{2005}明天几点"]));
     assert_eq!(turns[1].newest["parts"], json!(["@风\u{2005}路上多久"]));
+}
+
+#[test]
+fn late_accessibility_suffix_does_not_replay_two_consumed_desktop_rows() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let r = Rule {
+        strategy: "persona".into(),
+        self_name: "演示助手".into(),
+        policy: json!({"feed_dedup_seconds":30}),
+        ..rule("去重模拟")
+    };
+    // First poll received two separately named rows at 13.327 and 15.349.
+    // Their accessibility events arrived after the desktop decision.
+    for foreground in [true, false] {
+        let mut room = Room::default();
+        let mut first = vec![live("甲", "第一个问题"), live("乙", "第二个问题")];
+        room.bind_new(&mut first, at(15349), &r, 2, true);
+        for (sender, body, t) in [
+            ("甲", "第一个问题", 15400),
+            ("乙", "第二个问题", 15401),
+            ("甲", "新问题", 24588),
+        ] {
+            room.insert(
+                Hint {
+                    sender: sender.into(),
+                    body: body.into(),
+                },
+                "atspi",
+                1,
+                at(t),
+            );
+        }
+        let mut next = vec![
+            live("", "第一个问题"),
+            live("", "第二个问题"),
+            live("甲", "新问题"),
+        ];
+        room.bind_new(&mut next, at(29853), &r, 1, foreground);
+        assert!(next[..2]
+            .iter()
+            .all(|row| row["sender"] == "" && row["message_source"].is_null()));
+        assert_eq!(next[2]["message_source"], "atspi");
+        assert_eq!(room.matched, 1);
+        let mut batch = crate::burst::Batch::new(&r, at(24588));
+        let h = Hint {
+            sender: "甲".into(),
+            body: "新问题".into(),
+        };
+        batch.observe(&r, &h, false, &next, 1, at(24588));
+        let turns = batch.resolve(&next, &r, at(29853), 1).unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].newest["parts"], json!(["新问题"]));
+    }
+}
+
+#[test]
+fn muted_suffix_may_extend_after_the_consumed_position_only() {
+    let rule = rule("模拟群");
+    let now = Instant::now();
+    let mut room = Room::default();
+    let mut seen = vec![live("甲", "已收录")];
+    room.bind_new(&mut seen, now, &rule, 1, true);
+    for (name, body) in [("甲", "已收录"), ("乙", "新甲"), ("丙", "新乙")] {
+        room.insert(
+            Hint {
+                sender: name.into(),
+                body: body.into(),
+            },
+            "atspi",
+            1,
+            now,
+        );
+    }
+    let mut rows = vec![live("", "已收录"), live("", "新甲"), live("丙", "新乙")];
+    room.bind_new(&mut rows, now + Duration::from_secs(1), &rule, 1, false);
+    assert_eq!(rows[0]["sender"], "");
+    assert_eq!(rows[1]["sender"], "乙");
+    assert_eq!(rows[2]["message_source"], "atspi");
+    assert_eq!(room.matched, 2);
 }

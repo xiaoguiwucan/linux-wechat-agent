@@ -68,6 +68,7 @@ async function main() {
     }
     const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
     let upload, patch
+    const runtimeSettings = new Map()
     let traceFailure = false
     const traceChats = []
     const allEvents = [
@@ -121,6 +122,10 @@ async function main() {
           return json({ matched: true, model: 'local', elapsed_ms: 820, description: '红圆蓝方' })
         if (name === '/v1/group-runtime') {
           patch = req.postDataJSON()
+          const last = runtimeSettings.get(patch.chat) || {}
+          if (JSON.stringify(last) !== JSON.stringify(patch.expected))
+            return json({ ok: false, error: '旧的群设置已过期' })
+          runtimeSettings.set(patch.chat, { ...last, ...patch.settings })
           return json({ ok: true })
         }
         if (name === '/api/photos/upload' && !upload) {
@@ -181,10 +186,10 @@ async function main() {
         })
       if (name === '/v1/diagnostics') {
         const chat = url.searchParams.get('chat')
-        const expected = patch?.chat === chat ? patch.settings : {}
+        const expected = runtimeSettings.get(chat) || {}
         return json({
           chat,
-          version: 'offline',
+          version: '0.18.0 · 离线示例',
           mode: 'auto',
           expected,
           settings: {
@@ -195,6 +200,26 @@ async function main() {
             image_followup_seconds: 600,
             image_merge_ms: 3500,
             image_casual: true,
+            ...(chat === '甲群'
+              ? {
+                  image_question_wait_ms: 12000,
+                  image_late_seconds: 30,
+                  direct_retry_limit: 2,
+                  direct_retry_seconds: 45,
+                  quote_direct: false,
+                  quote_image: true,
+                  room_isolation: true,
+                  room_recovery_seconds: 15,
+                  recovery_pages: 3,
+                  feed_dedup_seconds: 30,
+                  natural_chat: true,
+                  topic_interest: '',
+                  interest_bonus: 12,
+                  quiet_bonus: 8,
+                  quiet_minutes: 30,
+                  answered_penalty: 20,
+                }
+              : {}),
             image_capture: false,
             image_analyze: false,
             image_engine: 'local_vlm',
@@ -219,7 +244,7 @@ async function main() {
           },
           reply: { agent: true, allowed: true },
           vision: { model: 'local', automatic: true },
-          monitor: { status: '已开启', async: { phase: 'idle', queued: 0 } },
+          monitor: { status: '已开启', async: { phase: 'awaiting_image', queued: 0 } },
           photos: { status: 'idle', captured: 0, pending: 0, analyzed: 0, failed: 0 },
         })
       }
@@ -437,9 +462,9 @@ async function main() {
     await page.getByLabel('诊断群组').selectOption('乙群')
     await page.waitForFunction(() => document.querySelector('.dx footer')?.innerText.includes('乙群'))
     assert.ok(!(await capture.isChecked()))
-    for (const width of [360, 1440]) {
+    for (const width of [320, 360, 768, 1130, 1440]) {
       await page.setViewportSize({ width, height: 800 })
-      for (const name of ['原图与视觉', '长期记忆', '多群调度', '在线与补收', '诊断总览']) {
+      for (const name of ['接话习惯', '原图与视觉', '长期记忆', '多群调度', '在线与补收', '诊断总览']) {
         await click(name)
         const sw = await page.evaluate(() => document.documentElement.scrollWidth)
         assert.ok(sw <= width + 1, name + ' overflows ' + width + ' => ' + sw)
@@ -462,6 +487,7 @@ async function main() {
     assert.ok(await page.getByRole('button', { name: '保存本群设置' }).isDisabled())
     await click('多群调度')
     await page.getByText(/设为 384 至 2048/).waitFor()
+    await page.locator('.dx-stats').getByText('等候补图').waitFor()
     await sw('独立群窗口监听').uncheck()
     await sw('记录消息处理过程').uncheck()
     await click('原图与视觉')
@@ -498,6 +524,95 @@ async function main() {
     await preview('trace-settings', page.locator('.dx'))
     await page.getByLabel('诊断群组').selectOption('乙群')
     await page.waitForFunction(() => document.querySelector('.dx footer')?.innerText.includes('乙群'))
+    const previousSettings = patch.settings
+    const save = page.getByRole('button', { name: '保存本群设置' })
+    const setRange = async (label, min, max, initial, next) => {
+      const field = num(label)
+      assert.equal(await field.inputValue(), String(initial))
+      assert.equal(await field.getAttribute('min'), String(min))
+      assert.equal(await field.getAttribute('max'), String(max))
+      await field.fill(String(max + 1))
+      assert.ok(await save.isDisabled(), 'overflow should block ' + label)
+      await field.fill(String(next))
+      assert.ok(!(await save.isDisabled()), 'expected valid ' + label)
+    }
+    await setRange('提问后等图', 1000, 30000, 12000, 20000)
+    await setRange('迟到图片配对时限', 5, 120, 30, 60)
+    await click('多群调度')
+    assert.ok(await sw('群窗口隔离').isChecked())
+    await sw('群窗口隔离').uncheck()
+    await setRange('群窗口重试间隔', 5, 120, 15, 25)
+    await setRange('跨来源去重时长', 3, 90, 30, 18)
+    await click('在线与补收')
+    await setRange('历史核验页数', 1, 8, 3, 1)
+    await click('接话习惯')
+    assert.ok(await sw('自然参与群聊').isChecked())
+    assert.ok(await sw('看图提问优先引用').isChecked())
+    assert.ok(!(await sw('@ 本人优先引用').isChecked()))
+    const topics = page.getByRole('textbox', { name: '偏好话题' })
+    const words = '徒步、摄影，旅行;天文\n文学'
+    await topics.fill('🌿'.repeat(160))
+    assert.ok(!(await save.isDisabled()))
+    await topics.fill('🌿'.repeat(161))
+    assert.ok(await save.isDisabled())
+    await click('多群调度')
+    await click('前往接话习惯修正')
+    await page.waitForFunction(() => document.activeElement?.id === 'dx-topic_interest')
+    await topics.fill(words)
+    await setRange('兴趣加分', 0, 30, 12, 16)
+    await setRange('已获答复减分', 0, 40, 20, 35)
+    await setRange('安静时长', 5, 240, 30, 50)
+    await setRange('安静加分', 0, 20, 8, 0)
+    await sw('@ 本人优先引用').check()
+    await sw('看图提问优先引用').uncheck()
+    await setRange('@ 本人重试上限', 0, 3, 2, 0)
+    await setRange('重试有效期', 5, 180, 45, 120)
+    await sw('自然参与群聊').uncheck()
+    await page.getByLabel('诊断群组').selectOption('甲群')
+    assert.equal(await page.getByLabel('诊断群组').inputValue(), '乙群', 'dismissed unsaved changes dialog')
+    await save.click()
+    await page.waitForFunction(() => document.querySelector('.dx footer')?.innerText.includes('乙群'))
+    assert.deepEqual(patch, {
+      chat: '乙群',
+      expected: previousSettings,
+      settings: {
+        image_question_wait_ms: 20000,
+        image_late_seconds: 60,
+        room_isolation: false,
+        room_recovery_seconds: 25,
+        feed_dedup_seconds: 18,
+        recovery_pages: 1,
+        topic_interest: words,
+        interest_bonus: 16,
+        answered_penalty: 35,
+        quiet_minutes: 50,
+        quiet_bonus: 0,
+        quote_direct: true,
+        quote_image: false,
+        direct_retry_limit: 0,
+        direct_retry_seconds: 120,
+        natural_chat: false,
+      },
+    })
+    await page.getByLabel('诊断群组').selectOption('甲群')
+    await page.waitForFunction(() => document.querySelector('.dx footer')?.innerText.includes('甲群'))
+    assert.equal(await topics.inputValue(), '')
+    assert.ok(await sw('自然参与群聊').isChecked())
+    assert.equal(await num('安静加分').inputValue(), '8')
+    await preview('habits-desktop', page.locator('.dx'))
+    await page.setViewportSize({ width: 390, height: 2100 })
+    await preview('habits-phone', page.locator('.dx'))
+    await page.setViewportSize({ width: 1440, height: 1450 })
+    await page.getByLabel('诊断群组').selectOption('乙群')
+    await page.waitForFunction(() => document.querySelector('.dx footer')?.innerText.includes('乙群'))
+    assert.equal(await num('安静加分').inputValue(), '0')
+    assert.equal(await topics.inputValue(), words)
+    assert.ok(!(await sw('自然参与群聊').isChecked()))
+    await num('重试有效期').fill('')
+    assert.ok(await save.isDisabled())
+    await click('撤销')
+    assert.equal(await num('重试有效期').inputValue(), '120')
+    console.log('PASS  16 项独立参数、跨页校验、恢复默认值、切群保护和未提交重试设置')
     await click('消息处理追踪')
     const board = page.locator('.trace-page')
     const list = board.getByRole('list', { name: '事件列表' })
@@ -543,6 +658,11 @@ async function main() {
     await board.getByText('检查本群设置').click()
     await num('原图重试次数').waitFor()
     assert.equal(await page.getByLabel('诊断群组').inputValue(), '乙群')
+    await click('消息处理追踪')
+    await list.getByText('投递前发现草稿，已停止').click()
+    await board.getByText('检查本群设置').click()
+    await topics.waitFor()
+    assert.equal(await topics.inputValue(), words)
     await menu('logs')
     await page.locator('.hist-actions').getByText('消息处理追踪').click()
     await list.getByText('仅甲群可见的阶段').waitFor()

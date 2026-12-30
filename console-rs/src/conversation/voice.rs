@@ -302,6 +302,17 @@ pub(super) fn writer_input(cfg: &Value, input: &Value, d: &Value, seed: &[u8; 16
         clip(text(cfg,"instruction"),1200),context(&cfg["style_prompt"]),personality(cfg,sender,seed),
         response_scope(body),super::natural::instruction(cfg,input,d),clip(text(cfg,"safety_policy"),1000)
     );
+    if cfg["natural_chat"] == true && cfg["natural_voice"] != false {
+        system.push_str("\n先接住对方最后补充的条件。短问就短答，不复述问题、不写总结或客服开场，不为延长聊天硬追问。不代替别人表态，也不虚构自己的亲身经历。");
+        if d["lane"] == "active" {
+            system.push_str(" 只补一个对当下讨论有用的新信息或具体做法，别人已经说过的话不重复。");
+        }
+        if input["image_context"].is_object() {
+            system.push_str(
+                " 群友在发梗图或表情时先读字，接住它的情绪，除非被追问，不逐一罗列颜色与构图。",
+            );
+        }
+    }
     if cfg["natural_voice"] != false
         && cfg["image_casual"] != false
         && (input["image_context"].is_object() || cfg["recall_ranked"] == true)

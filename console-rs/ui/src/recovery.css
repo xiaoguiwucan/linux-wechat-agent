@@ -114,7 +114,7 @@
   .rc-list {
     font-size: 13px;
   }
-  .dx-tabs button:last-child {
+  .dx-tabs button:last-child:nth-child(odd) {
     grid-column: 1/-1;
   }
 }

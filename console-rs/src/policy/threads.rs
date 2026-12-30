@@ -315,6 +315,7 @@ pub(super) fn prepare(cfg: &mut Value, input: &mut Value, rows: &[Value], source
     }
     cfg["other_names"] = json!(names);
     atmosphere(cfg, input, rows);
+    crate::conversation::signals(cfg, input, rows);
     select(cfg, input, rows, source);
 }
 
