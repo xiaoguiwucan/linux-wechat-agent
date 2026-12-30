@@ -180,8 +180,8 @@ async function main() {
       if (name === '/v1/rules')
         return json({
           rules: [
-            { chat: '甲群', mode: 'auto' },
-            { chat: '乙群', mode: 'auto' },
+            { chat: '甲群', mode: 'auto', policy: { semantic: true, hourly_limit: 2 } },
+            { chat: '乙群', mode: 'auto', policy: { semantic: false, atmosphere_enabled: false, quote_mode: 'off' } },
           ],
         })
       if (name === '/v1/diagnostics') {
@@ -189,7 +189,7 @@ async function main() {
         const expected = runtimeSettings.get(chat) || {}
         return json({
           chat,
-          version: '0.21.0 · 离线示例',
+          version: '0.22.0 · 离线示例',
           mode: 'auto',
           expected,
           settings: {
@@ -481,7 +481,7 @@ async function main() {
     }
     await click('原图与视觉')
     const num = (name) => page.getByRole('spinbutton', { name, exact: true })
-    const sw = (name) => page.getByRole('switch', { name: new RegExp(name) })
+    const sw = (name) => page.getByRole('switch', { name: new RegExp('^' + name) })
     assert.equal(await num('分析图最长边').inputValue(), '640')
     await num('分析图最长边').fill('2049')
     assert.ok(await page.getByRole('button', { name: '保存本群设置' }).isDisabled())
@@ -547,6 +547,24 @@ async function main() {
     await setRange('历史核验页数', 1, 8, 3, 1)
     await click('接话习惯')
     assert.ok(await sw('自然参与群聊').isChecked())
+    const topicPanel = page.locator('.dx-topic')
+    const topicGroup = topicPanel.getByRole('group', { name: '跟话题', exact: true })
+    const topicChoice = (name) => topicGroup.getByRole('button', { name, exact: true })
+    const topicStatus = topicPanel.locator('.dx-topic-status')
+    assert.equal(await topicChoice('关闭').getAttribute('aria-pressed'), 'true')
+    assert.equal(await num('跟话题间隔').count(), 0)
+    await topicChoice('仅观察').click()
+    await topicPanel.getByText(/只记录哪些闲聊/).waitFor()
+    assert.match(await topicStatus.innerText(), /氛围判断、语义判断、微信原生引用/)
+    await setRange('跟话题间隔', 5, 60, 10, 15)
+    await setRange('每小时上限', 1, 6, 5, 3)
+    await setRange('同话题间隔', 10, 120, 30, 45)
+    for (const width of [320, 390, 1130, 1440]) {
+      await page.setViewportSize({ width, height: 1450 })
+      assert.ok(await topicPanel.evaluate((el) => el.scrollWidth <= el.clientWidth + 1))
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1))
+      if (width === 390 || width === 1440) await preview('topic-' + width, topicPanel)
+    }
     assert.ok(await sw('看图提问优先引用').isChecked())
     assert.ok(!(await sw('@ 本人优先引用').isChecked()))
     const topics = page.getByRole('textbox', { name: '偏好话题' })
@@ -582,6 +600,10 @@ async function main() {
         room_recovery_seconds: 25,
         feed_dedup_seconds: 18,
         recovery_pages: 1,
+        topic_mode: 'observe',
+        topic_gap_minutes: 15,
+        topic_hourly_limit: 3,
+        topic_repeat_minutes: 45,
         topic_interest: words,
         interest_bonus: 16,
         answered_penalty: 35,
@@ -598,6 +620,13 @@ async function main() {
     await page.waitForFunction(() => document.querySelector('.dx footer')?.innerText.includes('甲群'))
     assert.equal(await topics.inputValue(), '')
     assert.ok(await sw('自然参与群聊').isChecked())
+    assert.equal(await topicChoice('关闭').getAttribute('aria-pressed'), 'true')
+    await topicChoice('低频接话').click()
+    assert.match(await topicStatus.innerText(), /均已开启/)
+    assert.match(await topicPanel.innerText(), /每小时最多 2 次/)
+    assert.match(await topicPanel.innerText(), /不会定时主动发言/)
+    assert.equal(await num('每小时上限').inputValue(), '5')
+    await click('撤销')
     assert.equal(await num('安静加分').inputValue(), '8')
     await preview('habits-desktop', page.locator('.dx'))
     await page.setViewportSize({ width: 390, height: 2100 })
@@ -608,6 +637,28 @@ async function main() {
     assert.equal(await num('安静加分').inputValue(), '0')
     assert.equal(await topics.inputValue(), words)
     assert.ok(!(await sw('自然参与群聊').isChecked()))
+    assert.equal(await topicChoice('仅观察').getAttribute('aria-pressed'), 'true')
+    assert.equal(await num('每小时上限').inputValue(), '3')
+    assert.match(await topicStatus.innerText(), /自然参与群聊/)
+    const saveTopicMode = async (choice, mode) => {
+      await topicChoice(choice).click()
+      await save.click()
+      await page.waitForFunction(
+        () =>
+          document.querySelector('.dx footer')?.innerText.includes('乙群') &&
+          document.querySelector('.dx footer .primary')?.disabled,
+      )
+      assert.deepEqual(patch.settings, { topic_mode: mode })
+      assert.equal(await topicChoice(choice).getAttribute('aria-pressed'), 'true')
+    }
+    await saveTopicMode('低频接话', 'auto')
+    await num('同话题间隔').fill('9')
+    assert.ok(await save.isDisabled())
+    await saveTopicMode('关闭', 'off')
+    await topicChoice('仅观察').click()
+    assert.equal(await num('同话题间隔').inputValue(), '45')
+    await click('撤销')
+    console.log('PASS  跟话题三种模式、分群限额、引用与语义前置条件、关闭后保留已存参数')
     await num('重试有效期').fill('')
     assert.ok(await save.isDisabled())
     await click('撤销')

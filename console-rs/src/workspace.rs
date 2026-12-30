@@ -242,6 +242,16 @@ async fn deliver_checked(
             if settings != input["checked_config"] {
                 return Err("人格或接话设置已更改，已保留草稿".into());
             }
+            if input["topic_join"] == true {
+                if !input["quote"].is_object()
+                    || input["quote"]["sender"] != input["reply_sender"]
+                    || input["lane"] != "active"
+                    || input["observed_tail"]["text"] != input["quote"]["text"]
+                {
+                    return Err("未能核对本轮跟话题的原生引用，已停止发送".into());
+                }
+                policy::topic::recheck(&s, name, &settings, text(&input, "topic_trigger")).await?;
+            }
         }
     }
     let reviewed = input.get("review_image_uid");
@@ -1033,7 +1043,8 @@ fn still_visible(
 fn quote_for_turn(rule: &Rule, newest: &Value, tail: &Value, decision: &Value) -> R<Option<Quote>> {
     let sender = text(newest, "sender");
     let raw = follow::quote_text(rule, newest);
-    let required = decision["require_quote"] == true
+    let required = decision["topic_join"] == true
+        || decision["require_quote"] == true
         || tail["sender"] != sender
         || tail["text"] != raw
         || newest["interleaved_batch"] == true;
@@ -1294,7 +1305,7 @@ async fn reply_one(
             .clamp(0., 120.);
         checked_config = result["checked_config"].clone();
         json!({"text":result["reply"],"skill_id":result["skill_id"],"sticker_label":result["sticker_label"],
-              "skill_signature":result["skill_signature"],"allow_extra":result["parallel_count"].as_u64().unwrap_or(1)<=1 && result["require_quote"]!=true})
+              "skill_signature":result["skill_signature"],"allow_extra":result["topic_join"]!=true && result["parallel_count"].as_u64().unwrap_or(1)<=1 && result["require_quote"]!=true})
     } else {
         let Some(prompt) = question(body, &rule.trigger) else {
             return Ok(None);
@@ -1355,10 +1366,15 @@ async fn reply_one(
                 return Ok(());
             }
             let quote=quote?;
+            if result["topic_join"]==true && received.elapsed() > Duration::from_secs(30) {
+                crate::trace::emit(&chat,sender,"delivery","skip","消息已过接话时机，不补发闲聊",0);
+                return Ok(());
+            }
             jobs::phase(s, &chat, epoch, "sending").await?;
             let input=json!({"request_id":request_id,"chat":chat,"revision":revision(frame),"observed_tail":observed_tail,"quote":quote,
                 "observed_rows":visible_history(frame),"observed_window":frame["window_id"],"epoch":epoch,
                 "trace_id":newest["trace_id"],"reply_sender":sender,
+                "topic_join":result["topic_join"]==true,"topic_trigger":if result["topic_join"]==true{body}else{""},
                 "rule":rule,"confirmed":true,"text":answer,"checked_config":checked_config,"lane":lane,
                 "skill_id":out["skill_id"],"skill_signature":out["skill_signature"]});
             // An independently witnessed text append may still permit the

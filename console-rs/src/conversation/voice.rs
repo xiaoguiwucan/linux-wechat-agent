@@ -47,8 +47,7 @@ fn member_history(input: &Value) -> &[Value] {
         .map_or(&[], |i| &rows[i..])
 }
 
-pub(super) fn router_input(cfg: &Value, input: &Value) -> Value {
-    let rows = member_history(input);
+fn redactions<'a>(cfg: &'a Value, input: &'a Value) -> Vec<&'a str> {
     let sender = text(input, "sender");
     let mut names = vec![text(input, "chat"), sender, text(input, "self_mention")];
     // A speaker can refer to a different member by name inside their own
@@ -63,13 +62,24 @@ pub(super) fn router_input(cfg: &Value, input: &Value) -> Value {
     );
     names.sort_by_key(|n| std::cmp::Reverse(n.len()));
     names.dedup();
-    let redact = |s: &str, len: usize| {
-        let mut line = scrub(s);
-        for name in names.iter().filter(|n| !n.is_empty()) {
-            line = line.replace(name, "[成员]");
-        }
-        clip(&line, len)
-    };
+    names
+}
+
+fn redact_line(s: &str, names: &[&str], len: usize) -> String {
+    let mut line = scrub(s);
+    for name in names.iter().filter(|n| !n.is_empty()) {
+        line = line.replace(name, "[成员]");
+    }
+    clip(&line, len)
+}
+pub(super) fn topic_line(cfg: &Value, input: &Value, line: &str) -> String {
+    redact_line(line, &redactions(cfg, input), 140)
+}
+pub(super) fn router_input(cfg: &Value, input: &Value) -> Value {
+    let rows = member_history(input);
+    let sender = text(input, "sender");
+    let names = redactions(cfg, input);
+    let redact = |s: &str, len: usize| redact_line(s, &names, len);
     let mut context = rows
         .iter()
         .rev()

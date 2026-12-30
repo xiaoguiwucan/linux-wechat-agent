@@ -7,6 +7,7 @@ use std::{path::PathBuf, time::Duration};
 mod direct;
 #[cfg(test)]
 mod receipt_tests;
+mod topic;
 
 #[derive(Clone)]
 pub struct Store(PathBuf);
@@ -143,6 +144,10 @@ pub fn validate_policy(value: &Value) -> R<()> {
             "direct_retry_seconds" => v.as_u64().is_some_and(|n| (5..=180).contains(&n)),
             "recovery_pages" => v.as_u64().is_some_and(|n| (1..=8).contains(&n)),
             "feed_dedup_seconds" => v.as_u64().is_some_and(|n| (3..=90).contains(&n)),
+            "topic_mode" => matches!(v.as_str(), Some("off" | "observe" | "auto")),
+            "topic_gap_minutes" => v.as_u64().is_some_and(|n| (5..=60).contains(&n)),
+            "topic_hourly_limit" => v.as_u64().is_some_and(|n| (1..=6).contains(&n)),
+            "topic_repeat_minutes" => v.as_u64().is_some_and(|n| (10..=120).contains(&n)),
             "topic_interest" => v
                 .as_str()
                 .is_some_and(|s| s.chars().count() <= 160 && !s.contains('\0')),
@@ -798,6 +803,11 @@ impl Store {
                     if let Ok(detail)=serde_json::from_str::<Value>(&raw){
                         for key in ["lane","decision","addressee","topic","session_state","limited","parts","paired_image","visual_thread","image_request","visual_row_uid","visual_anchor","help_request","task_topic","task_goal","task_constraints","delivery","isolated_sender","room_limited"] {
                             if let Some(value)=detail.get(key){row[key]=value.clone();}
+                        }
+                        for key in ["topic_join", "topic_public"] {
+                            if let Some(value) = detail[key].as_bool() {
+                                row[key] = Value::Bool(value);
+                            }
                         }
                     }
                 }

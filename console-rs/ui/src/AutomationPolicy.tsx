@@ -115,6 +115,7 @@ const runtimeKey = (key: string) =>
     'window_monitor', 'trace_enabled', 'quote_direct', 'quote_image', 'feed_dedup_seconds',
     'direct_retry_limit', 'direct_retry_seconds', 'room_isolation', 'room_recovery_seconds',
     'natural_chat', 'topic_interest', 'interest_bonus', 'quiet_bonus', 'quiet_minutes', 'answered_penalty',
+    'topic_mode', 'topic_gap_minutes', 'topic_hourly_limit', 'topic_repeat_minutes',
     'continuity_guard', 'continuity_seconds', 'semantic_followup', 'casual_brevity',
     'vision_fast', 'vision_fast_tokens', 'vision_priority', 'vision_wait_seconds', 'vision_slow_seconds',
     'missed_alerts', 'reply_alert_seconds',

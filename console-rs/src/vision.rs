@@ -21,6 +21,7 @@ pub(crate) fn defaults(id: &str, config: &Value) -> Value {
         "direct_retry_limit":2,"direct_retry_seconds":45,"quote_direct":false,"quote_image":true,
         "room_isolation":true,"room_recovery_seconds":15,"recovery_pages":3,"feed_dedup_seconds":30,
         "natural_chat":true,"topic_interest":"","interest_bonus":12,"quiet_bonus":8,
+        "topic_mode":"off","topic_gap_minutes":10,"topic_hourly_limit":5,"topic_repeat_minutes":30,
         "quiet_minutes":30,"answered_penalty":20,
         "continuity_guard":true,"continuity_seconds":120,"semantic_followup":true,"casual_brevity":true,"recall_retries":2,"recall_retry_ms":80,"image_context_limit":3,"vision_fast":true,"vision_fast_tokens":64,"vision_priority":true,"vision_wait_seconds":45,"vision_slow_seconds":10,"missed_alerts":true,"reply_alert_seconds":45})
 }
@@ -215,6 +216,10 @@ pub(crate) fn runtime_key(k: &str) -> bool {
             | "room_recovery_seconds"
             | "feed_dedup_seconds"
             | "natural_chat"
+            | "topic_mode"
+            | "topic_gap_minutes"
+            | "topic_hourly_limit"
+            | "topic_repeat_minutes"
             | "topic_interest"
             | "interest_bonus"
             | "quiet_bonus"
@@ -397,6 +402,46 @@ pub(crate) async fn test(s: &App, title: &str) -> R<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn topic_runtime_settings_are_opt_in_bounded_and_group_specific() {
+        let default = defaults("", &json!({}));
+        assert_eq!(default["topic_mode"], "off");
+        assert_eq!(default["topic_gap_minutes"], 10);
+        assert_eq!(default["topic_hourly_limit"], 5);
+        assert_eq!(default["topic_repeat_minutes"], 30);
+        let mut policy = json!({"threshold":42});
+        for settings in [
+            json!({"topic_mode":"observe","topic_gap_minutes":5,"topic_hourly_limit":1,"topic_repeat_minutes":10}),
+            json!({"topic_mode":"auto","topic_gap_minutes":60,"topic_hourly_limit":6,"topic_repeat_minutes":120}),
+            json!({"topic_mode":"off"}),
+        ] {
+            let request = json!({"expected":filter(&policy),"settings":settings});
+            assert!(merge(&mut policy, &request).unwrap());
+            assert_eq!(filter(&policy)["topic_mode"], settings["topic_mode"]);
+            assert_eq!(policy["threshold"], 42);
+            assert!(merge(&mut policy, &request).is_err());
+        }
+        for patch in [
+            json!({"topic_mode":true}),
+            json!({"topic_mode":"on"}),
+            json!({"topic_gap_minutes":4}),
+            json!({"topic_gap_minutes":61}),
+            json!({"topic_gap_minutes":5.5}),
+            json!({"topic_hourly_limit":0}),
+            json!({"topic_hourly_limit":7}),
+            json!({"topic_repeat_minutes":9}),
+            json!({"topic_repeat_minutes":121}),
+        ] {
+            let prev = policy.clone();
+            assert!(merge(
+                &mut policy,
+                &json!({"expected":filter(&prev),"settings":patch})
+            )
+            .is_err());
+            assert_eq!(policy, prev);
+        }
+    }
+
     #[test]
     fn model_preview_distinguishes_the_outer_matte_from_a_colored_tile() {
         let mut img = image::RgbImage::from_pixel(44, 64, image::Rgb([40, 40, 40]));

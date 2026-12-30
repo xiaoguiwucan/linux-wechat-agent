@@ -107,6 +107,10 @@ const runtimeDefaults: Options = {
   recovery_pages: 3,
   feed_dedup_seconds: 30,
   natural_chat: true,
+  topic_mode: 'off',
+  topic_gap_minutes: 10,
+  topic_hourly_limit: 5,
+  topic_repeat_minutes: 30,
   topic_interest: '',
   interest_bonus: 12,
   quiet_bonus: 8,
@@ -158,8 +162,17 @@ const preciseFields = {
   answered_penalty: ['已获答复减分', 0, 40, '分', 'habits', '已有群友回答时减少插话。'],
   quiet_minutes: ['安静时长', 5, 240, '分钟', 'habits', '从助手上次在本群发言算起。'],
   quiet_bonus: ['安静加分', 0, 20, '分', 'habits', '达到安静时长后提高参与意愿。'],
+  topic_gap_minutes: ['跟话题间隔', 5, 60, '分钟', 'habits', '两次跟话题至少间隔多久。'],
+  topic_hourly_limit: ['每小时上限', 1, 6, '次', 'habits', '本群最近一小时最多跟话题几次。'],
+  topic_repeat_minutes: ['同话题间隔', 10, 120, '分钟', 'habits', '再次参与同一话题前至少等待多久。'],
 } as const
 type PreciseField = keyof typeof preciseFields
+const topicModes = [
+  ['off', '关闭'],
+  ['observe', '仅观察'],
+  ['auto', '低频接话'],
+] as const
+const topicLimits = ['topic_gap_minutes', 'topic_hourly_limit', 'topic_repeat_minutes'] as const
 const tabs = [
   ['overview', '诊断总览', Activity],
   ['continuity', '连续对话', MessageCircleMore],
@@ -297,11 +310,25 @@ export function Diagnostics({ notify }: { notify: Notify }) {
       gen.current++
     }
   }, [chat, tick])
-  const diff = Object.fromEntries(
-    Object.entries(draft).filter(([k, v]) => (data?.settings[k] ?? runtimeDefaults[k]) !== v),
-  )
   const value = (key: string) => draft[key] ?? runtimeDefaults[key]
   const rule = rules?.find((r) => r.chat === chat)?.policy
+  const topicMode = topicModes.find(([mode]) => mode === value('topic_mode')) ?? topicModes[0]
+  const followingTopics = topicMode[0] !== 'off'
+  const missingTopicRequirements = [
+    !value('natural_chat') && '自然参与群聊',
+    rule?.atmosphere_enabled === false && '氛围判断',
+    rule?.semantic !== true && '语义判断',
+    rule?.quote_mode === 'off' && '微信原生引用',
+  ].filter(Boolean)
+  const topicReady = !missingTopicRequirements.length
+  const hourlyLimit = Number(rule?.hourly_limit)
+  const lowerLimit = hourlyLimit > 0 && hourlyLimit < Number(value('topic_hourly_limit'))
+  // Disabled topic settings retain the saved limits. Hidden edits must
+  // neither block saving a different field nor silently change this group.
+  const hiddenLimit = (key: string) => !followingTopics && topicLimits.some((k) => k === key)
+  const diff = Object.fromEntries(
+    Object.entries(draft).filter(([k, v]) => !hiddenLimit(k) && (data?.settings[k] ?? runtimeDefaults[k]) !== v),
+  )
   const seconds = Math.min(
     Number(value('continuity_seconds')),
     Number(rule?.session_seconds ?? Infinity),
@@ -311,6 +338,7 @@ export function Diagnostics({ notify }: { notify: Notify }) {
   const topicLength = Array.from(topics).length
   const invalidTopic = topicLength > 160 || topics.includes('\0')
   const invalidNumber = Object.entries(preciseFields).find(([key, [, min, max]]) => {
+    if (hiddenLimit(key)) return false
     const n = value(key)
     return typeof n !== 'number' || !Number.isInteger(n) || n < min || n > max
   })
@@ -439,7 +467,7 @@ export function Diagnostics({ notify }: { notify: Notify }) {
     const raw = value(key)
     return (
       <div className="dx-precise" key={key}>
-        <label htmlFor={'dx-' + key}>{label}</label>
+        <label htmlFor={'dx-' + key} title={help}>{label}</label>
         <div>
           <input
             id={'dx-' + key}
@@ -465,10 +493,19 @@ export function Diagnostics({ notify }: { notify: Notify }) {
           onChange={(e) => set(key, e.target.valueAsNumber)}
         />
         <small id={'dx-help-' + key}>
-          {help}
-          <span>
-            {min}–{max} {unit} · 默认 {runtimeDefaults[key]}
-          </span>
+          {topicLimits.some((k) => k === key) ? (
+            <>
+              {min}–{max} {unit}
+              <span>默认 {runtimeDefaults[key]} {unit}</span>
+            </>
+          ) : (
+            <>
+              {help}
+              <span>
+                {min}–{max} {unit} · 默认 {runtimeDefaults[key]}
+              </span>
+            </>
+          )}
         </small>
       </div>
     )
@@ -678,7 +715,11 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                     <Indicator
                       title="接话习惯"
                       icon={MessagesSquare}
-                      state={value('natural_chat') ? '自然参与' : '原有评分'}
+                      state={
+                        followingTopics
+                          ? topicReady ? topicMode[1] : '跟话题待开启'
+                          : value('natural_chat') ? '自然参与' : '原有评分'
+                      }
                       desc={
                         '偏好话题、引用方式和 @ 本人重试 · ' +
                         (value('direct_retry_limit')
@@ -892,7 +933,56 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                 )}
                 {tab === 'habits' && (
                   <div className="dx-columns dx-habits">
-                    <div>
+                    <div className="dx-topic">
+                      <div className="dx-topic-head">
+                        <h3 id="dx-topic-heading">
+                          <MessageCircleMore size={17} />
+                          跟话题
+                        </h3>
+                        <div className="dx-switcher" role="group" aria-labelledby="dx-topic-heading">
+                          {topicModes.map(([mode, label]) => (
+                            <button
+                              key={mode}
+                              type="button"
+                              aria-pressed={topicMode[0] === mode}
+                              onClick={() => set('topic_mode', mode)}
+                            >
+                              {label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <small aria-live="polite">
+                        {topicMode[0] === 'observe'
+                          ? '只记录哪些闲聊适合参与，不会因此发言。'
+                          : topicMode[0] === 'auto'
+                            ? '只回应群友的新消息，不会定时主动发言。'
+                            : '默认关闭。可先观察本群闲聊，再决定是否接话。'}
+                      </small>
+                      {followingTopics && (
+                        <>
+                          <small className="dx-topic-status" data-tone={topicReady ? 'good' : 'warn'}>
+                            {topicReady
+                              ? '自然参与群聊、氛围判断和语义判断均已开启。'
+                              : '暂不能跟话题，请开启' + missingTopicRequirements.join('、') + '。'}
+                            {(rule?.atmosphere_enabled === false || rule?.semantic !== true || rule?.quote_mode === 'off') && (
+                              <button type="button" onClick={() => go(link)}>
+                                检查本群策略 ↗
+                              </button>
+                            )}
+                          </small>
+                          <div className="dx-topic-limits">{topicLimits.map(precise)}</div>
+                          <small>
+                            必须用微信原生引用，无法确认原消息就不发。以上限制仅用于跟话题，
+                            {lowerLimit
+                              ? '本群主动接话每小时最多 ' + hourlyLimit + ' 次，仍以此为上限。'
+                              : '本群主动接话限额更低时按更低的执行。'}
+                            @ 本人、引用本人和原有回复不受影响。
+                          </small>
+                        </>
+                      )}
+                    </div>
+                    <div className="dx-participation">
                       <h3>
                         <MessagesSquare size={17} />
                         什么时候接话
@@ -935,7 +1025,7 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                         </small>
                       </div>
                     </div>
-                    <div>
+                    <div className="dx-reply">
                       <h3>
                         <Quote size={17} />
                         微信原生引用

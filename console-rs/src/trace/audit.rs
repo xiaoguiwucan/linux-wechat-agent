@@ -21,6 +21,10 @@ pub(super) fn meta(d: &Value, seq: i64) -> Value {
         "continuity_kind",
         "self_mention",
         "self_quote",
+        "topic_join",
+        "topic_observed",
+        "topic_candidate",
+        "topic_limited",
     ] {
         if let Some(v) = d.get(key).filter(|x| {
             x.is_boolean() || x.is_number() || x.as_str().is_some_and(|s| s.chars().count() <= 90)
@@ -83,7 +87,11 @@ pub(crate) fn warn(chat: &str, sender: &str, code: &str, ms: u64) {
 }
 pub(crate) fn decision(r: &Rule, sender: &str, d: &Value, seq: i64, elapsed: u64) {
     let reply = d["decision"] == "reply";
-    let summary = if !reply {
+    let summary = if d["topic_observed"] == true {
+        "仅观察，适合顺着话题接一句，未发送"
+    } else if d["topic_join"] == true && reply {
+        "群里正在讨论同一话题，准备简短接话"
+    } else if !reply {
         "本轮策略未触发回复"
     } else if d["self_quote"] == true {
         "已确认微信原生引用本人，直接回复"

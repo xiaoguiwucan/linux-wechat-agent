@@ -130,6 +130,24 @@ fn quote_preferences_never_bypass_speaker_safety_or_an_explicit_off_switch() {
 }
 
 #[test]
+fn joining_a_discussion_requires_the_original_native_quote() {
+    let (mut rule, mut old, mut turn, _) = sample();
+    let question = "群里谁玩过这个版本";
+    turn.newest["text"] = json!(question);
+    turn.newest["parts"] = json!([question]);
+    old["messages"][1]["text"] = json!(question);
+    let tail = &old["messages"][1];
+    let d = json!({"topic_join":true,"lane":"active"});
+    let quote = quote_for_turn(&rule, &turn.newest, tail, &d)
+        .unwrap()
+        .unwrap();
+    assert_eq!(quote.sender, "方方");
+    assert_eq!(quote.text, question);
+    rule.policy["quote_mode"] = json!("off");
+    assert!(quote_for_turn(&rule, &turn.newest, tail, &d).is_err());
+}
+
+#[test]
 fn ordinary_at_never_waits_and_deadlines_include_time_spent_merging() {
     let (rule, old, mut turn, _) = sample();
     let now = Instant::now();

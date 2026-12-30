@@ -1,6 +1,7 @@
 //! Native group policy and dispatch. No desktop effects occur in this module.
 mod pacing;
 mod threads;
+pub(crate) mod topic;
 use crate::{conversation, scope, workspace::text, App};
 use serde_json::{json, Value};
 type R<T> = Result<T, String>;
@@ -97,7 +98,7 @@ fn history_for(chat: &str, recent: &Value) -> Vec<Value> {
             if !(-2..=86400).contains(&age){return None;}
             let age=if (1..=2).contains(&(newer_age-age)){newer_age}else{age.max(0)};
             newer_age=age;
-            let mut row=json!({"id":item["id"],"reply_to":item["reply_to"],"text":text(item,"text").chars().take(1000).collect::<String>(),
+            let mut row=json!({"chat":chat,"id":item["id"],"reply_to":item["reply_to"],"text":text(item,"text").chars().take(1000).collect::<String>(),
                 "part_count":item["parts"].as_array().map_or(1,Vec::len),
                 "sender":text(item,"sender"),"is_self_message":item["kind"]=="sent","age_seconds":age});
             inherit_turn(&mut row,item);
@@ -150,6 +151,8 @@ fn inherit_turn(row: &mut Value, src: &Value) {
         "image_request",
         "visual_thread",
         "isolated_sender",
+        "topic_public",
+        "topic_join",
         "room_limited",
         "delivery",
     ] {
@@ -402,14 +405,30 @@ pub async fn plan(
     };
     let traffic = (counts.recent_per_minute + added)
         .max(newest["recent_per_minute"].as_i64().unwrap_or_default());
+    if !recheck && rule.mode == "auto" && newest["prior_request"].is_null() {
+        topic::consider(
+            s,
+            &scoped,
+            &input,
+            &mut output,
+            &history,
+            topic::Budget {
+                counts: counts.active,
+                traffic,
+                simulated: false,
+            },
+        )
+        .await;
+    }
     // Screen adjacency controls how we read the past, never the lifespan of
     // a newly confirmed answer. Use the saved group limits for the new turn.
     pacing::apply(&cfg, &input, &mut output, lane_counts, traffic);
     threads::apply(&scoped, &input, &mut output);
+    topic::require_quote(&cfg, &mut output);
     if output["self_quote"] == true {
         output["atmosphere_reason"] = json!("原生引用本人优先，不受群聊氛围和参与比例限制");
     }
-    if output["decision"] == "reply" {
+    if output["decision"] == "reply" && output["topic_join"] != true {
         let response = match crate::skills::reply(s, &scoped, &input, &output).await {
             Some(skill) => Ok(skill),
             None if output["self_quote"] == true => {
@@ -593,9 +612,34 @@ pub async fn simulate(s: &App, v: &Value) -> R<Value> {
         "self_mention":binding,"evaluate_only":v["semantic"]!=true,"classify_only":!preview});
     threads::prepare(&mut cfg, &mut input, &recent, source);
     let mut judged = conversation::classify(&s.models, &cfg, &input).await;
+    topic::consider(
+        s,
+        &cfg,
+        &input,
+        &mut judged,
+        &recent,
+        topic::Budget {
+            counts: (elapsed, 0, 0),
+            traffic,
+            simulated: true,
+        },
+    )
+    .await;
     pacing::apply(&cfg, &input, &mut judged, (elapsed, 0, 0), traffic);
     threads::apply(&cfg, &input, &mut judged);
+    topic::require_quote(&cfg, &mut judged);
     input["evaluate_only"] = json!(false);
+    if judged["topic_candidate"].is_string() {
+        let mut result = decision(&judged, chat);
+        if preview && (judged["decision"] == "reply" || judged["topic_observed"] == true) {
+            result["preview_reply"] = if judged["decision"] == "reply" {
+                judged["reply"].clone()
+            } else {
+                judged["preview_reply"].clone()
+            };
+        }
+        return Ok(result);
+    }
     judged["recall"] = crate::memories::recall(&mut cfg, &input, &judged).await;
     let mut result = decision(&judged, chat);
     if preview && judged["decision"] == "reply" {
@@ -613,7 +657,7 @@ fn simulated_history(chat: &str, lines: &[Value]) -> Vec<Value> {
         if !text(line, "chat").is_empty() && line["chat"] != chat {
             continue;
         }
-        let mut row = json!({"sender":text(line,"sender").chars().take(128).collect::<String>(),"text":text(line,"text").chars().take(500).collect::<String>(),"age_seconds":line["age_seconds"].as_u64().unwrap_or(0).min(86400),"is_self_message":line["is_self_message"]==true});
+        let mut row = json!({"chat":chat,"sender":text(line,"sender").chars().take(128).collect::<String>(),"text":text(line,"text").chars().take(500).collect::<String>(),"age_seconds":line["age_seconds"].as_u64().unwrap_or(0).min(86400),"is_self_message":line["is_self_message"]==true});
         inherit_turn(&mut row, line);
         recent.push(row);
     }
@@ -649,6 +693,11 @@ pub fn decision(v: &Value, chat: &str) -> Value {
     let mut out = json!({"time":chrono::Utc::now().to_rfc3339(),"chat":chat,"self_mention":v["self_mention"]==true});
     for key in [
         "self_quote",
+        "topic_public",
+        "topic_join",
+        "topic_candidate",
+        "topic_limited",
+        "topic_observed",
         "score",
         "threshold",
         "mode_label",

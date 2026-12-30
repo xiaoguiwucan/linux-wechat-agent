@@ -37,7 +37,9 @@ impl Turn<'_> {
     fn ttl(&self, cfg: &Value) -> u64 {
         let q = self.question;
         let follow = number(cfg, "followup_seconds", 120);
+        // A room aside does not turn its speaker into a personal thread.
         if follow == 0
+            || q["topic_join"] == true
             || q["isolated_sender"] == true
             || q["addressee"] == "other"
             || (!self.manual_quote()

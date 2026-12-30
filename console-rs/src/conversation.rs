@@ -11,8 +11,10 @@ mod task;
 pub(crate) use task::departure::commute;
 #[cfg(test)]
 mod continuity_tests;
+pub(crate) mod offer;
 #[cfg(test)]
 mod tests;
+pub(crate) mod topic;
 mod voice;
 pub(crate) use voice::recall_query;
 

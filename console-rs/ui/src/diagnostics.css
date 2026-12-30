@@ -419,6 +419,81 @@
 .dx-habits .dx-tip {
   margin: 10px 0 20px;
 }
+.dx-habits {
+  grid-template-areas:
+    'preferences topic'
+    'preferences replies';
+  grid-template-rows: auto 1fr;
+  row-gap: 18px;
+}
+.dx-participation {
+  grid-area: preferences;
+}
+.dx-reply {
+  grid-area: replies;
+}
+.dx-topic {
+  grid-area: topic;
+}
+.dx-topic-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+.dx-topic-head h3,
+.dx-topic-head .dx-switcher {
+  margin: 0;
+}
+.dx-topic .dx-topic-status {
+  border-radius: 7px;
+  margin-top: 6px;
+  padding: 5px 9px;
+}
+.dx-topic-status button {
+  font-weight: 600;
+  text-decoration: underline;
+}
+.dx-topic-limits {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.dx-topic-limits .dx-precise {
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+}
+.dx-topic-limits .dx-precise input[type='number'] {
+  width: 100%;
+  min-width: 0;
+  padding-inline: 5px;
+}
+.dx-topic-limits .dx-precise > div span {
+  white-space: nowrap;
+}
+.dx-topic-limits .dx-precise > small {
+  font-size: 12px;
+}
+.dx-topic-limits .dx-precise > small span {
+  display: block;
+  margin-left: 0;
+}
+@media (max-width: 1100px) {
+  .dx-habits {
+    grid-template-areas: 'topic' 'preferences' 'replies';
+    grid-template-rows: auto;
+  }
+}
+@media (max-width: 420px) {
+  .dx-topic-limits {
+    gap: 6px;
+  }
+  .dx-topic-limits label {
+    font-size: 13px;
+  }
+}
 .dx-note {
   display: flex;
   align-items: flex-start;
