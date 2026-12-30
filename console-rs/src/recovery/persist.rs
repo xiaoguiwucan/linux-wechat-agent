@@ -101,6 +101,35 @@ pub(super) async fn reconcile(s: &App) -> R<()> {
     Ok(())
 }
 
+// Only reuse an earlier verified preview. No ordinal, author, timestamp
+// or message identifier is accepted from the HTTP request.
+pub(crate) async fn linked_photo(
+    s: &App,
+    rule: &Rule,
+    frame: &Value,
+) -> R<Option<(usize, String, String, i64, bool)>> {
+    if frame["active"] != rule.chat || !enabled(rule) || rule.policy["image_capture"] != true {
+        return Ok(None);
+    }
+    let since = cutoff(rule, Utc::now().timestamp());
+    let name = rule.chat.clone();
+    let rows=s.store.run(move|db|{
+        let mut st=db.prepare("SELECT uid,sender,at,status='review' FROM recovery_items
+            WHERE chat=?1 AND kind='image' AND evidence='preview_tail' AND sender<>'' AND at>=?2 ORDER BY seq DESC LIMIT 501")?;
+        let items=st.query_map(params![name,since],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,bool>(3)?)))?;
+        items.collect::<rusqlite::Result<Vec<_>>>()
+    }).await?;
+    if rows.len() > 500 {
+        return Ok(None);
+    }
+    let mut hits = rows.into_iter().filter_map(|(uid, sender, at, pending)| {
+        let i = evidence::former_tail(frame, &uid, at, &sender)?;
+        Some((i, uid, sender, at, pending))
+    });
+    let result = hits.next().filter(|_| hits.next().is_none());
+    Ok(result.filter(|(_, _, who, _, _)| evidence::trusted(rule, who)))
+}
+
 pub(super) async fn pending_photo(s: &App, t: &Ticket, r: &Rule) -> R<Option<i64>> {
     let Some(row) = t
         .original
@@ -109,6 +138,16 @@ pub(super) async fn pending_photo(s: &App, t: &Ticket, r: &Rule) -> R<Option<i64
     else {
         return Ok(None);
     };
+    if row["selected"] == true {
+        let name = r.chat.clone();
+        let min = cutoff(r, t.at);
+        let pending=s.store.run(move|db|db.query_row("SELECT max(at) FROM recovery_items WHERE chat=?1
+            AND at>=?2 AND status='review' AND kind='image' AND evidence='preview_tail' AND sender<>''",
+            params![name,min],|row|row.get::<_,Option<i64>>(0))).await?;
+        if pending.is_some() {
+            return Ok(pending);
+        }
+    }
     let Some(sender) =
         crate::desktop::image_hint(text(row, "preview")).filter(|v| evidence::trusted(r, v))
     else {

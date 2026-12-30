@@ -12,8 +12,8 @@ use std::{
 
 mod evidence;
 mod persist;
-pub(crate) use evidence::{clock, image_uid};
-pub(crate) use persist::{confirm_image, history};
+pub(crate) use evidence::{clock, former_tail, image_uid};
+pub(crate) use persist::{confirm_image, history, linked_photo};
 type R<T> = Result<T, String>;
 
 fn enabled(rule: &Rule) -> bool {
@@ -366,12 +366,30 @@ async fn process(s: &Arc<App>, t: &mut Ticket) -> R<bool> {
         let Some(retry) = t.retry.take() else {
             return Ok(true);
         };
+        if crate::workspace::revision(&window.frame) != retry.revision {
+            if let Some((index, uid, _, _, true)) = linked_photo(s, rule, &window.frame).await? {
+                if retry.entries.len() == 1 && retry.entries[0]["uid"] == uid {
+                    let mut entries = retry.entries;
+                    entries[0]["index"] = json!(index);
+                    return capture_photos(s, t, &window, entries, &rules).await;
+                }
+            }
+        }
         if crate::workspace::revision(&window.frame) != retry.revision
             || !retry.entries.iter().all(|e| {
                 e["index"]
                     .as_u64()
                     .and_then(|i| image_uid(&window.frame, i as usize))
-                    .is_some_and(|uid| e["uid"] == uid)
+                    .is_some_and(|uid| {
+                        e["uid"] == uid
+                            || former_tail(
+                                &window.frame,
+                                text(e, "uid"),
+                                e["timestamp"].as_i64().unwrap_or_default(),
+                                text(e, "sender"),
+                            )
+                            .is_some_and(|i| e["index"] == i)
+                    })
             })
         {
             return Err("原图待补收，原消息位置或内容已变化，请在本群核对".into());
@@ -421,6 +439,25 @@ async fn process(s: &Arc<App>, t: &mut Ticket) -> R<bool> {
                 error = warning;
             }
             Err(reason) => error = reason,
+        }
+    }
+    if let Some(window) = &selected {
+        if let Some((i, uid, sender, at, pending)) = linked_photo(s, rule, &window.frame).await? {
+            native.retain(|item| item.index != Some(i));
+            if pending && native.len() < limit(rule) {
+                native.push(evidence::Item {
+                    uid,
+                    sender,
+                    at,
+                    clock: String::new(),
+                    body: "[图片]".into(),
+                    kind: "image",
+                    source: "pelorus",
+                    evidence: "preview_tail",
+                    index: Some(i),
+                    mention: false,
+                });
+            }
         }
     }
     let r = rule.clone();

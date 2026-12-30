@@ -309,3 +309,60 @@ async fn recovery_excludes_merged_live_parts_and_preserves_old_mentions_for_manu
         1
     );
 }
+
+#[tokio::test]
+async fn previously_verified_photo_survives_a_new_tail_but_not_a_different_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = app(dir.path());
+    let (rule, mut f, mut t) = fixture();
+    s.store
+        .save_rules(std::slice::from_ref(&rule))
+        .await
+        .unwrap();
+    let at = (Utc::now().timestamp() / 60 - 20) * 60;
+    let time = |ts| {
+        chrono::DateTime::from_timestamp(ts, 0)
+            .unwrap()
+            .with_timezone(&chrono::FixedOffset::east_opt(28800).unwrap())
+            .format("%Y年%m月%d日 %H:%M")
+            .to_string()
+    };
+    f["messages"] = json!([{"text":"第一条","kind":"text"},{"text":"第二条","kind":"text"},{"text":"第三条","kind":"text"},
+    {"text":"[图片]","time":time(at),"sender":"甲","kind":"image","image_candidate":true}]);
+    let uid = image_uid(&f, 3).unwrap();
+    let row = json!({"name":rule.chat,"selected":true,"duplicate":false,"time":time(at),"preview":"甲: [图片]","unread":1});
+    t.at = at + 5;
+    t.original = Some(row.clone());
+    f["sessions"] = json!([row]);
+    let (items, _) = evidence::visible(&f, &t, &rule, at - 180).unwrap();
+    persist::save(&s, &rule, items, vec![], String::new())
+        .await
+        .unwrap();
+    f["messages"][3] =
+        json!({"text":"图片","kind":"text","sender":"","time":time(at-120),"image_candidate":true});
+    f["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"kind":"text","sender":"乙","text":"后来的另一位成员","time":time(at+660)}));
+    assert_ne!(image_uid(&f, 3), Some(uid.clone()));
+    assert_eq!(
+        linked_photo(&s, &rule, &f).await.unwrap(),
+        Some((3, uid.clone(), "甲".to_owned(), at, true))
+    );
+    let mut other = f.clone();
+    other["messages"][0]["text"] = json!("不一样的前文");
+    assert_eq!(linked_photo(&s, &rule, &other).await.unwrap(), None);
+    other = f.clone();
+    other["messages"][3]["sender"] = json!("乙");
+    assert_eq!(linked_photo(&s, &rule, &other).await.unwrap(), None);
+    other = f.clone();
+    other["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"kind":"image","sender":"甲","time":time(at+690)}));
+    assert_eq!(linked_photo(&s, &rule, &other).await.unwrap(), None);
+    confirm_image(&s, &rule.chat, &uid, "甲", "preview_tail", at)
+        .await
+        .unwrap();
+    assert!(!linked_photo(&s, &rule, &f).await.unwrap().unwrap().4);
+}

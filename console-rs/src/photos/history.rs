@@ -96,6 +96,7 @@ pub(crate) fn history_stored(title: &str, uid: &str, sender: &str) -> bool {
 pub(super) async fn candidates(app: &crate::App, q: &Value) -> R<Value> {
     let (chat, title, frame) = context(app, q).await?;
     let rule = app.store.for_chat(&title).await?.ok_or("找不到本群设置")?;
+    let linked = crate::recovery::linked_photo(app, &rule, &frame).await?;
     let db = mem_db(&chat)?.ok_or("群索引暂不可用")?;
     let members=query(&db,"SELECT display_name FROM chat_members m JOIN workspace_progress p ON p.chat=m.chat_username WHERE chat_username=?1 AND p.active=1 AND display_name<>'' AND display_name<>?2 GROUP BY display_name HAVING COUNT(*)=1 ORDER BY display_name",params![chat,rule.self_name],|r|r.get::<_,String>(0)).map_err(db_err)?;
     let rows = frame["messages"].as_array().ok_or("未读取到聊天记录")?;
@@ -104,11 +105,15 @@ pub(super) async fn candidates(app: &crate::App, q: &Value) -> R<Value> {
         let Some(id) = crate::recovery::image_uid(&frame, index).filter(|v| valid_uid(v)) else {
             continue;
         };
-        let uid = format!("wechat_{}", fingerprint(&title, &id));
+        let prior = linked.as_ref().filter(|(i, ..)| *i == index);
+        let id = prior.map_or(&id, |(_, key, ..)| key);
+        let uid = format!("wechat_{}", fingerprint(&title, id));
         let author =
             local::verified_history(&crate::runtime(), &db, &chat, &uid)?.map(|(_, author)| author);
         let clock = sv(row, "time");
-        let suggestion = crate::recovery::clock(&clock, chrono::Utc::now().timestamp());
+        let suggestion = prior
+            .map(|(_, _, _, at, _)| *at)
+            .or_else(|| crate::recovery::clock(&clock, chrono::Utc::now().timestamp()));
         let excerpt = |i: usize| {
             rows.get(i)
                 .map(|v| trunc(&sv(v, "text"), 48))
@@ -143,10 +148,14 @@ fn from_record(frame: &Value, entry: &Value) -> Option<Evidence> {
     let row = frame["messages"].as_array()?.get(index)?;
     let uid = sv(entry, "uid");
     let sender = sv(entry, "sender");
+    let prior = entry["author_evidence"] == "preview_tail"
+        && entry["eligible"] == true
+        && crate::recovery::former_tail(frame, &uid, entry["timestamp"].as_i64()?, &sender)
+            == Some(index);
     if sender.is_empty()
         || !valid_uid(&uid)
         || !image_row(row)
-        || crate::recovery::image_uid(frame, index)? != uid
+        || (!prior && crate::recovery::image_uid(frame, index)? != uid)
     {
         return None;
     }
@@ -155,7 +164,9 @@ fn from_record(frame: &Value, entry: &Value) -> Option<Evidence> {
         entry["author_evidence"].as_str()?,
     ) {
         ("pelorus", "preview_tail")
-            if row["sender"] == sender && index + 1 == frame["messages"].as_array()?.len() =>
+            if prior
+                || (row["sender"] == sender
+                    && index + 1 == frame["messages"].as_array()?.len()) =>
         {
             "preview_tail"
         }
@@ -313,7 +324,21 @@ pub(super) async fn confirm(app: &Arc<crate::App>, p: &Value) -> R<Value> {
                 .position(|(i, row)| image_row(row) && token(&frame, i) == requested)
         })
         .ok_or("可见记录已变化，请刷新后重新核对")?;
-    let uid = crate::recovery::image_uid(&frame, index).ok_or("无法定位该条历史记录")?;
+    let mut uid = crate::recovery::image_uid(&frame, index).ok_or("无法定位该条历史记录")?;
+    let rule = app
+        .store
+        .for_chat(&sv(&frame, "active"))
+        .await?
+        .ok_or("本群规则不可用")?;
+    if let Some((_, key, sender, at, _)) = crate::recovery::linked_photo(app, &rule, &frame)
+        .await?
+        .filter(|(i, ..)| *i == index)
+    {
+        if p["sender"] != sender || p["timestamp"] != at {
+            return Err("与原始会话预览的时间或作者不符，请核对".into());
+        }
+        uid = key;
+    }
     let evidence = Evidence {
         index,
         uid,

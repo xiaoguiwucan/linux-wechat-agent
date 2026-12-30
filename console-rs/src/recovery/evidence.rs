@@ -51,6 +51,9 @@ fn image(row: &Value) -> bool {
     row["kind"] == "image" || row["image_candidate"] == true
 }
 pub(crate) fn image_uid(frame: &Value, index: usize) -> Option<String> {
+    image_id(frame, index, None)
+}
+fn image_id(frame: &Value, index: usize, observed: Option<i64>) -> Option<String> {
     let rows = frame["messages"].as_array()?;
     let row = rows.get(index)?;
     if !image(row) || text(frame, "active").is_empty() {
@@ -72,7 +75,9 @@ pub(crate) fn image_uid(frame: &Value, index: usize) -> Option<String> {
         })
         .collect::<Vec<_>>();
     let now = Utc::now().timestamp();
-    let minute = clock(text(row, "time"), now).map(|t| t / 60);
+    let minute = observed
+        .or_else(|| clock(text(row, "time"), now))
+        .map(|t| t / 60);
     let unknown_day = minute.is_none().then_some((now + 8 * 3600) / 86400);
     Some(id(json!([
         "image",
@@ -81,6 +86,39 @@ pub(crate) fn image_uid(frame: &Value, index: usize) -> Option<String> {
         unknown_day,
         prior
     ])))
+}
+
+// Qt substitutes the previous time divider for a photo once a later
+// message becomes the tail. Never infer its author from the new preview.
+// Require a unique image, three unchanged preceding text controls and a
+// later time boundary. Compare to the identity stored while it was the tail.
+pub(crate) fn former_tail(frame: &Value, uid: &str, at: i64, sender: &str) -> Option<usize> {
+    let rows = frame["messages"].as_array()?;
+    let mut indices = rows.iter().enumerate().filter(|(_, r)| image(r));
+    let (index, row) = indices.next()?;
+    if indices.next().is_some()
+        || index < 3
+        || index + 1 >= rows.len()
+        || row["own"] == true
+        || sender.is_empty()
+        || (!text(row, "sender").is_empty() && text(row, "sender") != sender)
+        || rows[index - 3..index]
+            .iter()
+            .any(|r| r["kind"] != "text" || text(r, "text").trim().is_empty())
+    {
+        return None;
+    }
+    let now = Utc::now().timestamp();
+    let divider = clock(text(row, "time"), now)?;
+    let next = rows[index + 1..]
+        .iter()
+        .filter_map(|r| clock(text(r, "time"), now))
+        .find(|ts| *ts > divider)?;
+    if !(0..=300).contains(&(at - divider)) || at > next || image_id(frame, index, Some(at))? != uid
+    {
+        return None;
+    }
+    Some(index)
 }
 
 // Only parse clock forms actually emitted by Qt. Floating or unsupported
