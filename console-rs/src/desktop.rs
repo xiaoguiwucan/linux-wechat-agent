@@ -22,7 +22,7 @@ use reqwest::{redirect::Policy, Client, Url};
 use serde_json::{json, Value};
 use tokio::{sync::RwLock, time::sleep};
 
-pub(crate) use tree::{image_hint, session_hint, Hint};
+pub(crate) use tree::{image_hint, redact_quote_text, session_hint, Hint};
 use tree::{Echo, Frame, Window};
 
 pub(crate) enum PhotoSource<'a> {
@@ -226,16 +226,16 @@ impl Desktop {
     pub(crate) async fn capture_photo(
         &self,
         title: &str,
+        window: Option<u64>,
         sender: &str,
-        stamp: &str,
-        anchor: &str,
+        (stamp, anchor): (&str, &str),
         limit: usize,
         verify: impl Fn(&Value) -> Option<usize>,
     ) -> Result<Vec<u8>, String> {
         let _write = self.lock.write().await;
         let ep = self.endpoint()?;
         let _photo = rooms::Export::start(title);
-        let before = ep.active_room(title, None).await?;
+        let before = ep.active_room(title, window).await?;
         before.require_group(title)?;
         before.require_empty()?;
         let before_view = before.summary();
@@ -249,7 +249,13 @@ impl Desktop {
         // another image may have arrived while we waited for the lease.
         let quoted = !before_view["messages"][row]["quoted_target"].is_null();
         let proof = if before.window.room.is_some() || row + 1 != len || quoted {
-            let exact = before.photo_row(row).ok_or("图片位置无法核对")?;
+            let exact = before.photo_row(row).ok_or(
+                if !quoted && before_view["messages"][row]["kind"] == "image" {
+                    "微信原图仍在加载"
+                } else {
+                    "图片位置无法核对"
+                },
+            )?;
             if quoted != (exact["quoted"] == true)
                 || (quoted
                     && (!exact["name"].is_string()

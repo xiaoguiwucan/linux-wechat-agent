@@ -17,7 +17,15 @@ fn mark(row: &Value) -> String {
     if CaptureProof::picture(row) {
         return String::new();
     }
-    crate::store::hash(&json!([row["kind"], row["text"], row["quoted_target"]]).to_string())
+    crate::store::hash(
+        &json!([
+            row["kind"],
+            row["text"],
+            row["quoted_target"],
+            row["quote_text"]
+        ])
+        .to_string(),
+    )
 }
 
 #[derive(Clone)]
@@ -146,9 +154,21 @@ impl Receipt {
         // Keep implicit follow-up questions on the just-verified picture,
         // without replacing a newer or still-running live tail capture.
         let key = (self.row.title.clone(), self.sender.clone());
+        if let Some(old) = states.get_mut(&key).filter(|s| s.busy) {
+            // A tail worker may start while the native path exports this
+            // very row. Hand over the result while holding the export gate.
+            if old.source.as_ref().is_some_and(|(photo, proof)| {
+                proof.window == Some(self.row.window)
+                    && proof.members == Some(self.row.members)
+                    && proof.locate(photo, frame) == Some(index)
+                    && self.row.check(frame, &self.sender) == Some(index)
+            }) {
+                old.shared_original = Some(self.uid.clone());
+            }
+            return;
+        }
         if let Some(old) = latest(states, &key) {
-            if old.busy
-                || old.updated.is_some_and(|t| t >= self.row.started)
+            if old.updated.is_some_and(|t| t >= self.row.started)
                 || (!old.capture_failed
                     && (old.row_id == self.row.id || old.shifted_id.as_ref() == Some(&self.row.id)))
                 || frame["messages"].as_array().is_some_and(|rows| {
@@ -240,6 +260,90 @@ fn gate(key: Key) -> Arc<Gate> {
     let g = Arc::new(Gate::default());
     gates.insert(key, Arc::downgrade(&g));
     g
+}
+
+// A row ID can change when Qt removes the tail clock. Serialize exports
+// by group + verified author, separately from the per-row lookup gate.
+// Never wait for a tail worker while holding its export gate.
+pub(super) async fn export_gate(photo: &Photo) -> tokio::sync::OwnedMutexGuard<()> {
+    gate((photo.title.clone(), format!("sender/{}", photo.sender)))
+        .lock_owned()
+        .await
+}
+
+fn tail_result(
+    states: &Ledger,
+    row: &Row,
+    frame: &Value,
+    index: usize,
+    sender: &str,
+) -> R<Option<String>> {
+    let mut result = None;
+    for ((group, who), state) in states {
+        if *group != row.title || !state.updated.is_some_and(|t| t.elapsed() <= MAX_WINDOW) {
+            continue;
+        }
+        let same_id = state.row_id == row.id || state.shifted_id.as_ref() == Some(&row.id);
+        let pinned = state.source.as_ref().is_some_and(|(image, proof)| {
+            proof.window == Some(row.window)
+                && proof.members == Some(row.members)
+                && proof.locate(image, frame) == Some(index)
+        });
+        if !same_id && !pinned {
+            continue;
+        }
+        if who != sender || (state.source.is_some() && !pinned) {
+            return Err("原图作者或来源窗口与首次采集不符".into());
+        }
+        if state.busy {
+            return Err("同一张原图正在采集，已跳过重复导出".into());
+        }
+        if !state.capture_failed {
+            result = Some(state.shared_original.as_ref().unwrap_or(&state.id).clone());
+        }
+    }
+    Ok(result)
+}
+
+async fn export_row(
+    app: &crate::App,
+    rule: &Rule,
+    row: &Row,
+    photo: &Photo,
+    chat: &str,
+) -> R<Vec<u8>> {
+    let attempts = clamp(&rule.policy, "image_capture_retries", 3, 0, 5);
+    let mut retry = 0;
+    loop {
+        if grant(app, rule, Some(photo)).await? != chat {
+            return Err("采集期间群标识已变化".into());
+        }
+        let result = app
+            .desktop
+            .capture_photo(
+                &row.title,
+                Some(row.window),
+                &photo.sender,
+                (&row.clock, ""),
+                max_bytes(&rule.policy),
+                |live| row.check(live, &photo.sender),
+            )
+            .await;
+        let Err(error) = &result else { return result };
+        let Some(pause) = retry_delay(error, retry, attempts, row.started.elapsed()) else {
+            return result;
+        };
+        crate::trace::emit(
+            &row.title,
+            &photo.sender,
+            "capture",
+            "wait",
+            &format!("补取第 {} 次重试，{error}", retry + 1),
+            row.started.elapsed().as_millis() as u64,
+        );
+        tokio::time::sleep(pause).await;
+        retry += 1;
+    }
 }
 
 async fn grant(app: &crate::App, rule: &Rule, image: Option<&Photo>) -> R<String> {
@@ -342,24 +446,29 @@ async fn capture(
     } else {
         None
     };
+    let _export = export_gate(&photo).await;
+    let prior = match prior {
+        Some(id) => Some(id),
+        None => tail_result(
+            &STATE.lock().unwrap_or_else(|e| e.into_inner()),
+            row,
+            frame,
+            index,
+            &sender,
+        )?,
+    };
     let uid = if let Some(id) = prior {
         original(&chat, &id, &sender)?.ok_or("已登记图片未能核实原图")?
     } else {
         // A minute + repeated labels can collide across restarts. With no
         // live witness, require the actual exported bytes to match before
         // reusing any existing gallery original, even with a matching ID.
-        let limit = max_bytes(&rule.policy);
-        let bytes = app
-            .desktop
-            .capture_photo(&row.title, &sender, &row.clock, "", limit, |live| {
-                row.check(live, &sender)
-            })
-            .await?;
+        let bytes = export_row(app, rule, row, &photo, &chat).await?;
         let _write = app.write.lock().await;
         if grant(app, rule, Some(&photo)).await? != chat {
             return Err("采集期间群标识已变化".into());
         }
-        let stored = local::captured(&chat, &photo, &bytes)?;
+        let stored = local::captured(&chat, &photo, &bytes, (&row.id, None))?;
         let id = sv(&stored, "message_uid");
         if id.is_empty() {
             return Err("未能确认原图入库".into());
@@ -421,7 +530,7 @@ pub(crate) async fn acquire_row(
     };
     let (app, rule, frame) = (Arc::clone(app), rule.clone(), frame.clone());
     let trace_id = crate::trace::current(&rule.chat, "");
-    tokio::spawn(crate::trace::scope(trace_id, async move {
+    let worker = tokio::spawn(crate::trace::scope(trace_id, async move {
         let result = capture(&app, &rule, &row, &frame, index).await;
         let ms = row.started.elapsed().as_millis() as u64;
         match &result {
@@ -436,7 +545,9 @@ pub(crate) async fn acquire_row(
             Err(e) => crate::trace::emit(&row.title, "", "capture", "error", e, ms),
         }
         result.map(|r| r.value(index))
-    }))
-    .await
-    .map_err(|_| "图片取证任务未完成".to_owned())?
+    }));
+    tokio::time::timeout(REPLY_WAIT, worker)
+        .await
+        .map_err(|_| "原图仍在后台核验，未使用更早的图片".to_owned())?
+        .map_err(|_| "图片取证任务未完成".to_owned())?
 }

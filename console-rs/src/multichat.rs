@@ -74,6 +74,7 @@ pub(crate) struct Scheduler {
     sidebar: Vec<String>,
     active: String,
     transcript: Vec<String>,
+    mention_cursor: Option<intake::Cursor>,
     late: u8,
     late_rows: usize,
     cadence: Option<Duration>,
@@ -427,7 +428,7 @@ impl Scheduler {
             *self = Self::default();
             return Ok(None);
         }
-        let frame = match desktop.poll_rooms(rules).await {
+        let mut frame = match desktop.poll_rooms(rules).await {
             Ok(frame) => frame,
             Err(error) => {
                 // Never convert pre-existing unread badges into fresh input
@@ -437,6 +438,7 @@ impl Scheduler {
                 return Err(error);
             }
         };
+        self.attest_new(desktop, &mut frame, rules).await;
         self.merge_witnesses(&frame, rules);
         self.observe(&frame, rules);
         observe(&frame);
@@ -563,7 +565,7 @@ impl Scheduler {
         }
     }
 
-    fn observe_single(&mut self, frame: &Value, rules: &[Rule]) {
+    fn observe_base(&mut self, frame: &Value, rules: &[Rule]) {
         self.hold_image = false;
         let instant = self.now();
         let window = frame["window_id"].as_u64();
@@ -1078,7 +1080,7 @@ impl Scheduler {
     fn choose(&mut self, rules: &[Rule], full: &BTreeMap<String, bool>) -> Option<usize> {
         let instant = self.now();
         // Do not abandon a just-observed message while its preview catches up.
-        if (self.paused || self.late > 0) && self.windows.is_empty() {
+        if self.paused && self.windows.is_empty() {
             return None;
         }
         for priority in [!self.last_priority, self.last_priority] {
@@ -1090,17 +1092,20 @@ impl Scheduler {
                         continue;
                     }
                 }
-                let slot = self.chats.get(&rules[index].chat)?;
+                let Some(slot) = self.chats.get(&rules[index].chat) else {
+                    continue;
+                };
+                let guarded = slot.pending.as_ref().is_some_and(|p| p.batch.guarded());
                 let source = self
                     .windows
                     .get(&rules[index].chat)
                     .map_or(&*self, Box::as_ref);
                 if !slot.visible
-                    || !slot.ahead.is_empty()
+                    || (!guarded && !slot.ahead.is_empty())
                     || slot.image_pending
                     || source.paused
                     || source.read_only
-                    || source.late > 0
+                    || (source.late > 0 && !guarded)
                     || source.hold_image
                 {
                     continue;
@@ -1147,8 +1152,10 @@ impl Scheduler {
         }
         let slot = self.chats.get_mut(target)?;
         slot.active = true;
-        let pending = slot.pending.take()?;
-        if (!pending.image_tail && matches_tail(frame, &pending.hint))
+        let mut pending = slot.pending.take()?;
+        pending.batch.check_authors(frame);
+        if pending.batch.guarded()
+            || (!pending.image_tail && matches_tail(frame, &pending.hint))
             || (pending.image_tail && media::matches_image(frame, &pending.hint))
         {
             if pending.members.is_some() && pending.members != frame["members"].as_u64() {
@@ -1162,7 +1169,9 @@ impl Scheduler {
                 );
                 return None;
             }
-            slot.displayed = Some(pending.hint.clone());
+            if !pending.batch.guarded() || matches_tail(frame, &pending.hint) {
+                slot.displayed = Some(pending.hint.clone());
+            }
             slot.status = "已核对新消息";
             return Some(pending);
         }

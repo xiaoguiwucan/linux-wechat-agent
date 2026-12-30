@@ -24,6 +24,12 @@ pub(super) fn paired(cfg: &Value, input: &Value) -> bool {
 // reply: rate, occupancy and room participation limits still apply.
 pub(super) fn standalone_photo(input: &Value, body: &str) -> bool {
     let context = &input["image_context"];
+    // A fresh attachment can break desktop adjacency after a confirmed
+    // reply. The thread selector proves whether the only live slot belongs
+    // to the sender. A count of one alone says nothing about ownership.
+    let sole_sender = input["parallel_count"] == 1
+        && input["single_speaker_thread"] == true
+        && input["interrupted"] == true;
     if context["verified"] != true
         || context["single"] != true
         || !matches!(text(context, "position"), "before" | "after")
@@ -33,7 +39,7 @@ pub(super) fn standalone_photo(input: &Value, body: &str) -> bool {
             .is_some_and(|id| digest(id, 64))
         || input["multiple_turns"] == true
         || input["interleaved"] == true
-        || input["parallel_count"] != 0
+        || (input["parallel_count"] != 0 && !sole_sender)
         || input["atmosphere_speakers"] != 1
         || !recent(input).is_empty()
         || language::public(body)
@@ -41,12 +47,7 @@ pub(super) fn standalone_photo(input: &Value, body: &str) -> bool {
     {
         return false;
     }
-    static ASK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r"^(?:麻烦|请)?(?:你)?(?:帮我|帮忙|给我)?(?:看(?:看|下|一下)?|识别(?:一下|下)?)[，, ]*(?:这(?:个|张图|张照片|图|张截图)?(?:上面|里|中)?(?:写的|写了|是个|是)?(?:啥|什么|谁)(?:东西|字|动物|品种|意思)?|这张图|这张照片|这张截图)[呀啊呢呗吗嘛？?。！!~～]*$",
-        ).unwrap()
-    });
-    ASK.is_match(body)
+    super::picture_prompt(body)
 }
 
 fn correction(s: &str) -> bool {
@@ -119,7 +120,8 @@ pub(super) fn asks_about_photo(s: &str) -> bool {
             s,
             &["他说", "她说", "转述", "他问", "她问", "别人问", "不是问你"],
         )
-        && (brief_question(s)
+        && (super::picture_prompt(s)
+            || brief_question(s)
             || correction(s)
             || contains(
                 s,

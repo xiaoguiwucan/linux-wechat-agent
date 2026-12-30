@@ -9,6 +9,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+mod follow;
 mod inbox;
 mod jobs;
 mod reliable;
@@ -25,6 +26,7 @@ pub fn revision(frame: &Value) -> String {
                 text(row, "sender"),
                 text(row, "text"),
                 text(row, "quoted_target"),
+                text(row, "quote_text"),
             ));
         }
     }
@@ -32,6 +34,7 @@ pub fn revision(frame: &Value) -> String {
 }
 pub fn annotated(mut v: Value) -> Value {
     v["revision"] = json!(revision(&v));
+    crate::desktop::redact_quote_text(&mut v);
     v
 }
 fn require(frame: &Value, name: &str) -> R<()> {
@@ -59,6 +62,7 @@ fn visible_history(frame: &Value) -> String {
                 &m["text"],
                 &m["own"],
                 &m["quoted_target"],
+                &m["quote_text"],
             )
         })
         .collect::<Vec<_>>();
@@ -820,7 +824,22 @@ pub(crate) async fn dispatch(s: &Arc<App>) -> R<Option<tokio::sync::oneshot::Rec
     m.jobs.submit(s, batch).map(Some)
 }
 
-async fn process(s: &Arc<App>, batch: jobs::Batch) -> R<()> {
+async fn process(s: &Arc<App>, mut batch: jobs::Batch) -> R<()> {
+    {
+        let mut m = s.monitor.lock().await;
+        if !m.unchanged(&batch.rule.chat, batch.epoch) {
+            return Err("接话规则已变更，取消排队任务".into());
+        }
+        m.jobs.connect(&mut batch);
+    }
+    inbox::bind_images(s, &batch.rule, &batch.frame, &mut batch.turns, batch.epoch).await;
+    {
+        let mut m = s.monitor.lock().await;
+        if !m.unchanged(&batch.rule.chat, batch.epoch) {
+            return Err("核对图片期间接话规则有变化，已停止".into());
+        }
+        m.jobs.remember(&batch);
+    }
     let jobs::Batch {
         rule,
         frame,
@@ -830,13 +849,6 @@ async fn process(s: &Arc<App>, batch: jobs::Batch) -> R<()> {
         recheck,
         received,
     } = batch;
-    if !s.monitor.lock().await.unchanged(&rule.chat, epoch) {
-        return Err("接话规则已变更，取消排队任务".into());
-    }
-    inbox::bind_images(s, &rule, &frame, &mut turns, epoch).await;
-    if !s.monitor.lock().await.unchanged(&rule.chat, epoch) {
-        return Err("核对图片期间接话规则有变化，已停止".into());
-    }
     // The following turn checks a sequence of text-only receipts. Even an
     // explicitly requested sticker would invalidate that chain.
     let checked = if turns.len() > 1 {
@@ -848,7 +860,9 @@ async fn process(s: &Arc<App>, batch: jobs::Batch) -> R<()> {
         None
     };
     // A prior burst of ordinary messages must not hold up a verified @.
-    turns.sort_by_key(|turn| text(&turn.newest, "self_mention").is_empty());
+    turns.sort_by_key(|turn| {
+        !reliable::direct(&rule, &turn.newest) && text(&turn.newest, "self_mention").is_empty()
+    });
     let mut first_error = None;
     let mut echoes = Vec::new();
     let mut current = frame.clone();
@@ -902,13 +916,29 @@ async fn process(s: &Arc<App>, batch: jobs::Batch) -> R<()> {
                     turn,
                     epoch,
                     recheck,
-                    (request_id, received),
+                    (request_id.clone(), received),
                 ),
             ),
         )
         .await;
         if outcome.is_err() {
             crate::trace::scope(linked, async {
+                // A revision mismatch before reservation cannot have pressed
+                // Send. Keep the cancelled job visible without suggesting a
+                // missing echo or hiding a genuine uncertain submission.
+                if outcome.as_ref().is_err_and(|e| e == REVISION_CHANGED)
+                    && matches!(s.store.delivery_state(&request_id).await, Ok(None))
+                {
+                    crate::trace::emit(
+                        &rule.chat,
+                        sender,
+                        "delivery",
+                        "warn",
+                        "发送前群窗内容已变化，旧草稿未提交，请核对后续接话",
+                        started.elapsed().as_millis() as u64,
+                    );
+                    return;
+                }
                 let code = if outcome.as_ref().is_err_and(|e| e.contains("重复操作")) {
                     "duplicate_blocked"
                 } else {
@@ -984,6 +1014,7 @@ fn still_visible(
         a["text"] == b["text"]
             && a["kind"] == b["kind"]
             && a["quoted_target"] == b["quoted_target"]
+            && a["quote_text"] == b["quote_text"]
             && (a["sender"] == b["sender"] || (!echoes.is_empty() && text(a, "sender").is_empty()))
     }) {
         return false;
@@ -1001,11 +1032,7 @@ fn still_visible(
 // intervening participant or our own previous echo makes a bare reply unsafe.
 fn quote_for_turn(rule: &Rule, newest: &Value, tail: &Value, decision: &Value) -> R<Option<Quote>> {
     let sender = text(newest, "sender");
-    let raw = newest["parts"]
-        .as_array()
-        .and_then(|p| p.last())
-        .and_then(Value::as_str)
-        .unwrap_or_else(|| text(newest, "text"));
+    let raw = follow::quote_text(rule, newest);
     let required = decision["require_quote"] == true
         || tail["sender"] != sender
         || tail["text"] != raw
@@ -1091,8 +1118,36 @@ async fn reply_one(
                 .to_string(),
             )
         } else {
-            reliable::proof(rule, frame, turn)
+            newest["nudge_proof"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| reliable::proof(rule, frame, turn))
         };
+        if guarded {
+            if let Some(prior) = newest["prior_request"].as_str() {
+                let receipt = s
+                    .store
+                    .cover_nudge(&chat, prior, &request_id, &proof, newest)
+                    .await?;
+                if let Some(status) = receipt {
+                    let reason = if status == "confirmed" {
+                        "本次点名已由原问题的引用回复覆盖"
+                    } else {
+                        "原问题已提交，等待核对回显，不重复发送"
+                    };
+                    crate::trace::emit(&chat, sender, "merge", "skip", reason, 0);
+                    return Ok(None);
+                }
+                crate::trace::emit(
+                    &chat,
+                    sender,
+                    "merge",
+                    "ok",
+                    "单独点名承接同一人紧邻的未答问题",
+                    0,
+                );
+            }
+        }
         let Some(counts) = s
             .store
             .receive_direct(&chat, sender, body, proof, &request_id, recheck)

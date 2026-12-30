@@ -39,6 +39,26 @@ fn sample() -> (Rule, Value, Turn, Value) {
 }
 
 #[test]
+fn native_quote_has_direct_protection_and_distinct_evidence_even_with_identical_bodies() {
+    let (rule, mut f, mut turn, _) = sample();
+    turn.newest = json!({"sender":"乙","kind":"text","text":"为什么","quoted_target":"蒲草","quote_text":"第一句话"});
+    f["messages"][1] = turn.newest.clone();
+    assert!(direct(&rule, &turn.newest));
+    let old = proof(&rule, &f, &turn);
+    let first = revision(&f);
+    turn.newest["quote_text"] = json!("第二句话");
+    f["messages"][1] = turn.newest.clone();
+    assert_ne!(proof(&rule, &f, &turn), old);
+    assert_ne!(revision(&f), first);
+    let output = annotated(f);
+    assert!(output["messages"][1]["quote_text"].is_null());
+    turn.newest["quoted_target"] = json!("甲");
+    assert!(!direct(&rule, &turn.newest));
+    turn.newest = json!({"kind":"text","sender":"乙","text":"引用 蒲草 的消息 : 第一句话"});
+    assert!(!direct(&rule, &turn.newest));
+}
+
+#[test]
 fn late_image_pairs_only_one_same_member_adjacent_upload_during_the_original_window() {
     let (rule, old, turn, live) = sample();
     assert!(wait_for_image(&rule, &old, &turn));

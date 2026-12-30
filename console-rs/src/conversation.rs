@@ -1,6 +1,6 @@
 //! Native conversation policy. A decision never performs a desktop action.
 //! Rate limits, eligibility and the final desktop check belong to the caller.
-//! Only a verified exact self mention can select the direct lane.
+//! Only a verified self mention or native quotation can select the direct lane.
 mod continuity;
 mod language;
 mod natural;
@@ -28,8 +28,44 @@ pub(crate) fn bound_mention(body: &str, binding: &str) -> bool {
     !binding.is_empty() && language::identify(&json!({}), body, binding, &[], "") == Call::Direct
 }
 
+fn valid_binding(binding: &str) -> bool {
+    binding.trim() == binding
+        && binding.chars().count() <= 128
+        && !binding.chars().any(|c| c.is_control()
+            || matches!(c,'@'|'＠'|'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{2069}'|'\u{feff}'))
+}
+
+/// Only the reader's native quote fields may establish this relationship.
+/// A label in message text, a partial nickname or a configured alias cannot.
+pub(crate) fn quotes_self(row: &Value, binding: &str) -> bool {
+    !binding.is_empty()
+        && valid_binding(binding)
+        && row["quoted_target"] == binding
+        && text(row, "quote_text").chars().any(|c| {
+            !c.is_whitespace() && !c.is_control() &&
+                !matches!(c,'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{2069}'|'\u{feff}')
+        })
+        && (row["kind"].is_null() || row["kind"] == "text")
+        && row["image_candidate"] != true
+        && row["own"] != true
+        && row["is_self_message"] != true
+}
+
 pub(crate) fn public_invitation(body: &str) -> bool {
     language::public(body)
+}
+
+/// A short, self-contained request to inspect an attachment. It does not
+/// establish that an image exists or that its author is the current speaker.
+pub(crate) fn picture_prompt(body: &str) -> bool {
+    language::picture_intent(body).is_some()
+}
+
+pub(crate) fn picture_description(body: &str) -> bool {
+    matches!(
+        language::picture_intent(body),
+        Some(language::PictureIntent::Describe)
+    )
 }
 
 /// Lexical queue hints only. They cannot establish an addressee or a reply.
@@ -86,6 +122,7 @@ fn score(
     rows: &[Value],
     age: Option<u64>,
     overlap: bool,
+    witnessed_picture: bool,
 ) -> (i32, Vec<Value>) {
     let mut hits = vec![];
     let mut total = 0;
@@ -99,7 +136,7 @@ fn score(
         Call::Alias => add("称呼助手", 45),
         _ => {}
     }
-    let asks = language::question(body) || language::public_help(body);
+    let asks = witnessed_picture || language::question(body) || language::public_help(body);
     let group = language::public_help(body)
         || contains(
             body,
@@ -134,7 +171,9 @@ fn score(
                 "唠两句",
             ],
         );
-    if asks {
+    if witnessed_picture {
+        add("已核实同一成员的图文提问", 30);
+    } else if asks {
         add("明显向群里求助或提问", 30);
     }
     if invitation {
@@ -338,13 +377,20 @@ fn local(cfg: &Value, input: &Value) -> Value {
     let body = text(input, "text").trim();
     let sender = text(input, "sender").trim();
     let binding = text(input, "self_mention");
-    if body.is_empty()||body.chars().count()>2000||sender.is_empty()||sender.chars().count()>128
-        ||body.contains(['\r','\n','\u{2028}','\u{2029}'])||sender.chars().any(char::is_control)
-        ||binding.chars().any(|ch|ch.is_control()||matches!(ch,'@'|'＠'|'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{2069}'|'\u{feff}'))
-        ||binding.trim()!=binding || binding.chars().count()>128 {
-        return stop(out,"仅处理能辨认发言者的单行文字");
+    if body.is_empty()
+        || body.chars().count() > 2000
+        || sender.is_empty()
+        || sender.chars().count() > 128
+        || body.contains(['\r', '\n', '\u{2028}', '\u{2029}'])
+        || sender.chars().any(char::is_control)
+        || !valid_binding(binding)
+    {
+        return stop(out, "仅处理能辨认发言者的单行文字");
     }
-    if input["is_self_message"] == true || language::invalid_sender(cfg, sender, binding) {
+    if input["is_self_message"] == true
+        || input["own"] == true
+        || language::invalid_sender(cfg, sender, binding)
+    {
         return stop(out, "本人消息或发言者身份不明确");
     }
     if cfg["allowed"] == false
@@ -354,6 +400,28 @@ fn local(cfg: &Value, input: &Value) -> Value {
         || cfg["sender_allowed"] == false
     {
         return stop(out, "接话已暂停或当前群和发言者不在允许范围");
+    }
+    // Resolve this once, before lexical address checks, inherited tasks
+    // and semantic routing. A simultaneous @ is still a single direct turn.
+    if quotes_self(input, binding) {
+        session::mark(
+            &mut out,
+            "started",
+            "群友原生引用了登录账号的消息，按当前发言者开始直接对话",
+        );
+        out["self_quote"] = json!(true);
+        // Existing pacing, room limits and delivery rechecks use this flag
+        // together with the direct lane. self_quote records the evidence.
+        out["self_mention"] = json!(true);
+        out["source"] = json!("direct");
+        out["lane"] = json!("direct");
+        out["decision"] = json!("reply");
+        out["addressee"] = json!("assistant");
+        out["topic"] = json!("new");
+        out["score"] = json!(100);
+        out["hits"] = json!([{"name":"微信原生引用登录账号","score":100}]);
+        out["image_request"] = json!(false);
+        return stop(out, "微信原生引用本人消息，按明确点名回复");
     }
     let rows = recent(input);
     let call = language::identify(cfg, body, binding, rows, sender);
@@ -393,7 +461,8 @@ fn local(cfg: &Value, input: &Value) -> Value {
     turn.describe(&mut out);
     let cue = continuity::probe(cfg, input, turn.link, body, &mut out);
     let overlap = turn.overlap(body);
-    let (score, hits) = score(cfg, body, call, rows, age, overlap);
+    let standalone = paired && continuity::standalone_photo(input, body);
+    let (score, hits) = score(cfg, body, call, rows, age, overlap, standalone);
     out["score"] = json!(score);
     out["hits"] = json!(hits);
     if call != Call::None {
@@ -469,7 +538,7 @@ fn local(cfg: &Value, input: &Value) -> Value {
     }
     // An explicit request about this sender's new photo can change the
     // subject without losing the recipient. Never grant direct priority.
-    if cue == Some("image") {
+    if cue == Some("image") || (standalone && input["recent_confirmed_peer"] == true) {
         let reason = "刚回复过同一位群友，已核对本轮图文，等待本图结果再答";
         out["source"] = json!("followup");
         out["lane"] = json!("passive");
@@ -481,7 +550,7 @@ fn local(cfg: &Value, input: &Value) -> Value {
         session::mark(&mut out, "engaged", reason);
         return stop(out, reason);
     }
-    if paired && continuity::standalone_photo(input, body) {
+    if standalone {
         let reason = "已核实同一成员的单张新图与明确看图请求，按主动接话限频";
         out["source"] = json!("image");
         out["decision"] = json!("reply");

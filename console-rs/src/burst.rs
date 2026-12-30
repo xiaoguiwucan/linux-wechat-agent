@@ -113,7 +113,7 @@ impl Options {
     }
 }
 
-fn bare_mention(body: &str, binding: &str) -> bool {
+pub(crate) fn bare_mention(body: &str, binding: &str) -> bool {
     let Some(name) = body.trim().strip_prefix(['@', '＠']) else {
         return false;
     };
@@ -197,6 +197,12 @@ struct Proof {
     body: String,
     binding: String,
     direct: bool,
+    quote: Option<(String, String)>,
+}
+fn quote(v: &Value) -> Option<(String, String)> {
+    v["quoted_target"]
+        .as_str()
+        .map(|name| (name.to_owned(), text(v, "quote_text").to_owned()))
 }
 // A group member replying to a different person is not continuing
 // our conversation, unless the new body itself addresses this account.
@@ -212,6 +218,7 @@ impl Proof {
             body: hint.body.clone(),
             binding: binding.into(),
             direct,
+            quote: None,
         }
     }
     fn from_row(v: &Value, rule: &Rule) -> Option<Self> {
@@ -240,7 +247,9 @@ impl Proof {
         } else {
             &rule.self_name
         };
-        let direct = !binding.is_empty() && crate::conversation::bound_mention(body, binding);
+        let direct = !binding.is_empty()
+            && (crate::conversation::bound_mention(body, binding)
+                || crate::conversation::quotes_self(v, &rule.self_name));
         if !direct && !quote_for_me(v, binding) {
             return Err(if binding.is_empty() {
                 "无法确认引用对象是登录账号，已跳过"
@@ -248,20 +257,23 @@ impl Proof {
                 "该消息引用其他群友，正文未明确 @ 本人，已跳过"
             });
         }
-        Ok(Self::from_hint(
+        let mut proof = Self::from_hint(
             &Hint {
                 body: body.into(),
                 sender: sender.into(),
             },
             binding,
             direct,
-        ))
+        );
+        proof.quote = quote(v);
+        Ok(proof)
     }
     fn verified(&self, v: &Value) -> bool {
         v["kind"] == "text"
             && (self.direct || quote_for_me(v, &self.binding))
             && v["own"] != true
             && v["text"] == self.body
+            && self.quote == quote(v)
             && (text(v, "sender").is_empty() || v["sender"] == self.sender)
     }
 }
@@ -284,6 +296,9 @@ pub(crate) struct Batch {
     last: Instant,
     // None is a real boundary, not evidence that the next speaker owns it.
     evidence: Vec<Option<Proof>>,
+    // Distance from the end is relative to the sampled room, not a Qt
+    // screen coordinate. Rebound only across a confirmed transcript overlap.
+    protected: Vec<(usize, Proof)>,
     interrupted: bool,
     wait: Duration,
     reason: String,
@@ -302,13 +317,68 @@ impl Batch {
             first: now,
             last: now,
             evidence: vec![],
+            protected: Vec::new(),
             interrupted: false,
             wait: Duration::ZERO,
             reason: String::new(),
         }
     }
     pub(crate) fn priority(&self) -> bool {
-        self.evidence.iter().flatten().any(|e| e.direct)
+        self.guarded() || self.evidence.iter().flatten().any(|e| e.direct)
+    }
+    pub(crate) fn guarded(&self) -> bool {
+        !self.protected.is_empty()
+    }
+    pub(crate) fn known_direct(&self, back: usize, row: &Value) -> Option<&str> {
+        self.protected
+            .iter()
+            .find(|(i, h)| *i == back && h.verified(row))
+            .map(|(_, h)| h.sender.as_str())
+            .or_else(|| {
+                self.evidence
+                    .iter()
+                    .rev()
+                    .nth(back)?
+                    .as_ref()
+                    .filter(|p| p.direct && p.verified(row))
+                    .map(|p| p.sender.as_str())
+            })
+    }
+    pub(crate) fn protect(&mut self, items: Vec<(usize, Hint)>, rows: &[Value], rule: &Rule) {
+        self.protected = items
+            .into_iter()
+            .filter_map(|(back, h)| {
+                let mut row = rows.get(rows.len().checked_sub(back + 1)?)?.clone();
+                row["sender"] = json!(h.sender);
+                Proof::from_row(&row, rule)
+                    .filter(|p| p.direct)
+                    .map(|p| (back, p))
+            })
+            .collect();
+        self.interrupted = true;
+        self.reason = "已核实前文 @ 或引用本人，按原发言人单独处理".into();
+        self.wait = Duration::ZERO;
+    }
+    // A contradictory author invalidates only that participant's proof.
+    pub(crate) fn check_authors(&mut self, frame: &Value) {
+        let Some(rows) = frame["messages"].as_array() else {
+            return;
+        };
+        let consistent = |back: usize, sender: &str| {
+            let Some(index) = rows.len().checked_sub(back + 1) else {
+                return false;
+            };
+            frame["verified_authors"]
+                .get(index.to_string())
+                .is_none_or(|v| v == sender)
+        };
+        self.protected
+            .retain(|(back, h)| consistent(*back, &h.sender));
+        for (back, item) in self.evidence.iter_mut().rev().enumerate() {
+            if item.as_ref().is_some_and(|p| !consistent(back, &p.sender)) {
+                *item = None;
+            }
+        }
     }
     pub(crate) fn age(&self, now: Instant) -> Duration {
         now.saturating_duration_since(self.last)
@@ -394,8 +464,15 @@ impl Batch {
             .map(|item| item.binding.as_str())
             .unwrap_or(&rule.self_name);
         let direct = priority
+            || explicit
+                .as_ref()
+                .is_some_and(|p| p.direct && p.sender == hint.sender && p.body == hint.body)
             || (!binding.is_empty() && crate::conversation::bound_mention(&hint.body, binding));
-        self.push(Some(Proof::from_hint(hint, binding, direct)));
+        let mut proof = Proof::from_hint(hint, binding, direct);
+        if let Some(row) = rows.last().filter(|v| v["text"] == hint.body) {
+            proof.quote = quote(row);
+        }
+        self.push(Some(proof));
         let parts = self
             .evidence
             .iter()
@@ -433,7 +510,19 @@ impl Batch {
         }
     }
     pub(crate) fn queue_item(&self, chat: &str, now: Instant) -> Value {
-        json!({"chat":chat,"parts":self.evidence.iter().flatten().count(),
+        let extra = self
+            .protected
+            .iter()
+            .filter(|(back, h)| {
+                self.evidence
+                    .iter()
+                    .rev()
+                    .nth(*back)
+                    .and_then(Option::as_ref)
+                    .is_none_or(|p| p.sender != h.sender || p.body != h.body)
+            })
+            .count();
+        json!({"chat":chat,"parts":self.evidence.iter().flatten().count()+extra,
             "remaining_ms":self.remaining(now).as_millis() as u64,
             "elapsed_ms":now.saturating_duration_since(self.first).as_millis() as u64,
             "wait_ms":self.wait.as_millis() as u64,"reason":self.reason})
@@ -467,21 +556,25 @@ impl Batch {
     ) -> Option<Vec<Turn>> {
         let tail = rows.last()?;
         let latest = Proof::from_row(tail, rule);
-        let media =
-            tail["kind"] == "image" && tail["own"] != true && self.evidence.last()?.is_none();
-        if !media {
-            let named = self.evidence.last()?.as_ref()?;
-            if tail["sender"] != named.sender
-                || tail["text"] != named.body
-                || tail["own"] == true
-                || tail["kind"] != "text"
-            {
-                return None;
-            }
+        let media = tail["kind"] == "image"
+            && tail["own"] != true
+            && self.evidence.last().is_some_and(Option::is_none);
+        let named = self
+            .evidence
+            .last()
+            .and_then(Option::as_ref)
+            .is_some_and(|p| {
+                tail["sender"] == p.sender
+                    && tail["text"] == p.body
+                    && tail["own"] != true
+                    && tail["kind"] == "text"
+            });
+        if !media && !named && !self.guarded() {
+            return None;
         }
         // Muted groups often change their preview without increasing the
         // unread count. A fresh exact suffix can be longer than that delta.
-        let bound = if rule.policy["independent_source"] != false {
+        let bound = if rule.policy["independent_source"] != false && !self.guarded() {
             rows.iter()
                 .rev()
                 .take(24)
@@ -490,7 +583,13 @@ impl Batch {
         } else {
             0
         };
-        let size = self.evidence.len().max(bound).min(rows.len());
+        let pinned = self
+            .protected
+            .iter()
+            .map(|(back, _)| back + 1)
+            .max()
+            .unwrap_or(0);
+        let size = self.evidence.len().max(bound).max(pinned).min(rows.len());
         let offset = rows.len() - size;
         let mut proofs = vec![None; size.saturating_sub(self.evidence.len())];
         proofs.extend_from_slice(&self.evidence[self.evidence.len().saturating_sub(size)..]);
@@ -503,15 +602,30 @@ impl Batch {
         let last = proofs.last_mut()?;
         // A preview with a native @ badge can be cleared by selecting its
         // session. Only a binding proven on the actual row can authorise it.
-        if !media {
+        if named {
             *last = latest;
         }
+        for (back, p) in &self.protected {
+            let Some(i) = size.checked_sub(back + 1) else {
+                continue;
+            };
+            if p.verified(&span[i])
+                && (crate::conversation::bound_mention(&p.body, &rule.self_name)
+                    || crate::conversation::quotes_self(&span[i], &rule.self_name))
+                && rows.iter().filter(|v| v["text"] == p.body).count() == 1
+            {
+                proofs[i] = Some(p.clone());
+            } else {
+                proofs[i] = None;
+            }
+        }
         for (proof, row) in proofs.iter_mut().zip(span) {
-            if proof.is_none() && row["message_source"].is_string() {
+            if !self.guarded() && proof.is_none() && row["message_source"].is_string() {
                 *proof = Proof::from_row(row, rule)
             }
         }
         if rule.policy["independent_source"] != false
+            && !self.guarded()
             && proofs.iter().any(Option::is_none)
             && self.options.count > 1
         {
@@ -535,7 +649,10 @@ impl Batch {
             let group = proofs[first..]
                 .iter()
                 .take(if ambiguous { 1 } else { self.options.count })
-                .take_while(|p| p.as_ref().is_some_and(|p| &p.sender == speaker));
+                .take_while(|p| {
+                    p.as_ref()
+                        .is_some_and(|p| &p.sender == speaker && p.quote.is_none())
+                });
             let target = first
                 + group
                     .enumerate()
@@ -544,8 +661,10 @@ impl Batch {
             let chosen = proofs[target].as_ref()?;
             let same = |idx: usize| {
                 !ambiguous
+                    && chosen.quote.is_none()
                     && proofs[idx].as_ref().is_some_and(|p| {
                         p.sender == chosen.sender
+                            && p.quote.is_none()
                             && !(chosen.direct && !p.direct && p.body.contains(['@', '＠']))
                     })
             };
@@ -579,6 +698,12 @@ impl Batch {
             newest["parts"] = json!(parts);
             if chosen.direct && !chosen.binding.is_empty() {
                 newest["self_mention"] = json!(chosen.binding);
+                if crate::conversation::quotes_self(&newest, &rule.self_name) {
+                    newest["direct_quote"] = json!(true);
+                }
+                if end < size {
+                    newest["interleaved_batch"] = json!(true);
+                }
             }
             newest["merge_wait_ms"] =
                 json!(now.saturating_duration_since(self.first).as_millis() as u64);

@@ -35,7 +35,7 @@ fn valid_uid(id: &str) -> bool {
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
     })
 }
-fn fingerprint(title: &str, id: &str) -> String {
+pub(super) fn fingerprint(title: &str, id: &str) -> String {
     format!(
         "history_{}",
         crate::store::hash(&json!([title, id]).to_string())
@@ -313,7 +313,7 @@ async fn ingest(app: &Arc<crate::App>, frame: &Value, e: Evidence) -> R<Option<V
             return Ok(None);
         };
         recheck(app, &rule, &image, &chat, &e).await?;
-        local::captured(&chat, &image, &bytes)?
+        local::captured(&chat, &image, &bytes, (&e.uid, None))?
     };
     // This write follows (and never anticipates) the photo commit. Retry
     // ledger confirmation even if an earlier attempt already stored the file.

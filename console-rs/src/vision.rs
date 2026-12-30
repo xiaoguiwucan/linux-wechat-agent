@@ -29,6 +29,34 @@ pub(crate) fn defaults(id: &str, config: &Value) -> Value {
 // the model input changes. The original file, checksum and OCR stay intact.
 static RESIZE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
+// Some tiny embedded pictures arrive as a small tile in a taller
+// uniformly padded canvas. Do this only for the model preview. All
+// non-matte pixels and a thin border must survive, including at the edges.
+fn icon_preview(img: image::DynamicImage) -> image::DynamicImage {
+    use image::GenericImageView;
+    let (w, h) = img.dimensions();
+    let matte = img.get_pixel(0, 0);
+    let (mut left, mut top, mut right, mut bottom) = (w, h, 0, 0);
+    for (x, y, p) in img.pixels() {
+        if p != matte {
+            left = left.min(x);
+            right = right.max(x + 1);
+            top = top.min(y);
+            bottom = bottom.max(y + 1);
+        }
+    }
+    if left < 2
+        || top < 2
+        || w - right < 2
+        || h - bottom < 2
+        || right.saturating_sub(left) < w / 2
+        || bottom.saturating_sub(top) < h / 2
+    {
+        return img;
+    }
+    img.crop_imm(left - 1, top - 1, right - left + 2, bottom - top + 2)
+}
+
 fn resized(bytes: Vec<u8>, edge: u32, small_preview: bool) -> R<Option<(&'static str, Vec<u8>)>> {
     use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
     use std::io::Cursor;
@@ -60,12 +88,13 @@ fn resized(bytes: Vec<u8>, edge: u32, small_preview: bool) -> R<Option<(&'static
     // Very small inputs can collapse into a handful of visual tokens.
     // Preserve pixel boundaries and colors. Never change the archived file.
     let mut small = if icon {
-        let scale = (edge.min(384) / w.max(h)).clamp(1, 8);
-        decoded.resize_exact(w * scale, h * scale, image::imageops::FilterType::Nearest)
+        let tile = icon_preview(decoded);
+        let (w, h) = (tile.width(), tile.height());
+        let scale = (edge.min(384) / w.max(h)).clamp(1, 10);
+        tile.resize_exact(w * scale, h * scale, image::imageops::FilterType::Nearest)
     } else {
         decoded.thumbnail(edge, edge)
     };
-    drop(decoded);
     small.apply_orientation(orientation);
     let mut out = Vec::new();
     let mime = if icon || small.color().has_alpha() {
@@ -368,6 +397,22 @@ pub(crate) async fn test(s: &App, title: &str) -> R<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn model_preview_distinguishes_the_outer_matte_from_a_colored_tile() {
+        let mut img = image::RgbImage::from_pixel(44, 64, image::Rgb([40, 40, 40]));
+        for x in 4..40 {
+            for y in 18..54 {
+                img.put_pixel(x, y, image::Rgb([20, 180, 171]));
+            }
+        }
+        let tile = icon_preview(img.clone().into()).to_rgb8();
+        assert_eq!(tile.dimensions(), (38, 38));
+        assert_eq!(tile.get_pixel(1, 1), img.get_pixel(4, 18));
+        assert_eq!(tile.get_pixel(0, 0), img.get_pixel(3, 17));
+        img.put_pixel(0, 1, image::Rgb([128, 128, 128]));
+        assert_eq!(icon_preview(img.clone().into()).to_rgb8(), img);
+    }
+
     #[tokio::test]
     async fn tiny_preview_preserves_pixels_and_does_not_touch_the_archived_original() {
         let mut img = image::RgbImage::new(59, 33);

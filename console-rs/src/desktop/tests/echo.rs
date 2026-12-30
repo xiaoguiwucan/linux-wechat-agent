@@ -52,6 +52,37 @@ fn trailing(text: &str) -> Value {
     )
 }
 
+#[tokio::test]
+async fn initial_body_without_its_quote_waits_for_the_card_but_never_retypes() {
+    let (driver, shared) = local().await;
+    shared.lock().unwrap().after_return = [Some(trailing(BODY)), Some(trailing(CARD))].into();
+    let revision = crate::workspace::revision(&driver.snapshot().await.unwrap());
+    let out = driver
+        .send_bound(GROUP, BODY, &revision, Some(&quote()))
+        .await
+        .unwrap();
+    assert_eq!(out["confirmed_by"], "native_quote_echo");
+    one_submit(&shared);
+}
+
+#[tokio::test]
+async fn an_explicitly_conflicting_card_stays_unconfirmed_even_if_it_disappears() {
+    let (driver, shared) = local().await;
+    shared.lock().unwrap().after_return = [
+        Some(trailing("没忙啥\n引用 另一位 的消息 : 好的")),
+        Some(trailing(CARD)),
+    ]
+    .into();
+    let revision = crate::workspace::revision(&driver.snapshot().await.unwrap());
+    let out = driver
+        .send_bound(GROUP, BODY, &revision, Some(&quote()))
+        .await
+        .unwrap();
+    assert_eq!(out["uncertain"], true);
+    assert!(out.get("_receipt_probe").is_none());
+    one_submit(&shared);
+}
+
 fn one_submit(shared: &Shared) {
     let state = shared.lock().unwrap();
     assert_eq!(

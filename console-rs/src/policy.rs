@@ -323,6 +323,18 @@ async fn compose(s: &App, cfg: &Value, input: &Value, d: &Value) -> R<Value> {
     }
 }
 
+/// Only a bound group's native row can contribute quoted text. Do this
+/// after thread selection, preserving room metrics but no prior person's
+/// task, conversation or photo. A fallback @ badge is not a group binding.
+fn bind_native_quote(rule: &crate::store::Rule, newest: &Value, input: &mut Value) {
+    if conversation::quotes_self(newest, &rule.self_name) {
+        input["quote_text"] = newest["quote_text"].clone();
+        input["recent"] = json!([]);
+        input["image_context"] = Value::Null;
+        input["image_request"] = json!(false);
+    }
+}
+
 pub async fn plan(
     s: &App,
     rule: &crate::store::Rule,
@@ -367,13 +379,14 @@ pub async fn plan(
         &history,
         threads::Source::Live { adjacent },
     );
+    bind_native_quote(rule, newest, &mut input);
     let mut output = conversation::classify(&s.models, &scoped, &input).await;
     if input["image_request"] == true {
         output["image_request"] = json!(true);
     }
     if recheck && output["self_mention"] != true {
         output["decision"] = json!("silent");
-        output["reason"] = json!("仅允许复核明确提及本人的消息");
+        output["reason"] = json!("仅允许复核明确提及或原生引用本人的消息");
     }
     let lane_counts = if output["lane"] == "passive" {
         counts.passive
@@ -393,9 +406,16 @@ pub async fn plan(
     // a newly confirmed answer. Use the saved group limits for the new turn.
     pacing::apply(&cfg, &input, &mut output, lane_counts, traffic);
     threads::apply(&scoped, &input, &mut output);
+    if output["self_quote"] == true {
+        output["atmosphere_reason"] = json!("原生引用本人优先，不受群聊氛围和参与比例限制");
+    }
     if output["decision"] == "reply" {
         let response = match crate::skills::reply(s, &scoped, &input, &output).await {
             Some(skill) => Ok(skill),
+            None if output["self_quote"] == true => {
+                output["recall"] = json!({"status":"skipped","reason":"仅参考本条微信原生引用，不检索其他对话","count":0,"items":[]});
+                compose(s, &scoped, &input, &output).await
+            }
             None => {
                 output["recall"] = crate::memories::recall(&mut scoped, &input, &output).await;
                 output.as_object_mut().unwrap().remove("visual_anchor");
@@ -446,7 +466,11 @@ pub async fn plan(
                 // A transport outage is different from a rejected answer,
                 // unclear identity, disabled skill, or revoked permission.
                 output["reply"] = json!("刚才连不上，等会儿再问我一下吧");
-                output["reason"] = json!("明确 @ 本人，模型连接失败，改用简短提示");
+                output["reason"] = if output["self_quote"] == true {
+                    json!("原生引用本人，模型连接失败，改用简短提示")
+                } else {
+                    json!("明确 @ 本人，模型连接失败，改用简短提示")
+                };
                 output["send_delay_seconds"] = json!(1.0);
             }
             Err(reason) => {
@@ -624,6 +648,7 @@ fn simulated_parts(cfg: &Value, v: &Value, body: &str) -> R<Vec<String>> {
 pub fn decision(v: &Value, chat: &str) -> Value {
     let mut out = json!({"time":chrono::Utc::now().to_rfc3339(),"chat":chat,"self_mention":v["self_mention"]==true});
     for key in [
+        "self_quote",
         "score",
         "threshold",
         "mode_label",
@@ -686,6 +711,60 @@ pub fn decision(v: &Value, chat: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn verified_quote_is_one_direct_turn_despite_another_thread_and_all_rate_limits() {
+        let models = crate::models::Models::offline(std::path::PathBuf::new());
+        let rule = crate::store::Rule {
+            chat: "演练群".into(),
+            self_name: "青禾".into(),
+            ..Default::default()
+        };
+        let mut cfg = json!({"threshold":100,"semantic":true,"parallel_limit":1,"atmosphere_enabled":true,
+            "min_interval_seconds":3600,"hourly_limit":1,"streak_limit":1,"passive_min_interval_seconds":3600,
+            "passive_hourly_limit":1,"passive_streak_limit":1,"dynamic_cooldown":true,"busy_messages":1});
+        let rows = vec![
+            json!({"sender":"甲","is_self_message":false,"age_seconds":5,"text":"@青禾 你说呢","id":42,
+                "decision":"reply","delivery":"confirmed","lane":"direct","addressee":"assistant","session_state":"started"}),
+            json!({"sender":"","is_self_message":true,"age_seconds":3,"text":"我觉得周一行","reply_to":42,"lane":"direct"}),
+        ];
+        for body in ["为什么", "@青禾 为什么", "@其他人 为什么"] {
+            let newest = json!({"kind":"text","sender":"乙","text":body,"quoted_target":"青禾","quote_text":"建议早上出发"});
+            let mut input = json!({"sender":"乙","text":body,"chat":rule.chat,"self_mention":rule.self_name,
+                "quoted_target":newest["quoted_target"],"parts":[body]});
+            threads::prepare(
+                &mut cfg,
+                &mut input,
+                &rows,
+                threads::Source::Live { adjacent: false },
+            );
+            assert_eq!(input["parallel_full"], true);
+            assert_eq!(input["atmosphere"], "busy");
+            let mut unbound = input.clone();
+            bind_native_quote(&crate::store::Rule::default(), &newest, &mut unbound);
+            assert!(unbound["quote_text"].is_null());
+            input["recent"] = json!(rows);
+            bind_native_quote(&rule, &newest, &mut input);
+            assert_eq!(input["recent"], json!([]));
+            assert_eq!(input["quote_text"], "建议早上出发");
+            let mut out = conversation::classify(&models, &cfg, &input).await;
+            pacing::apply(&cfg, &input, &mut out, (0, 999, 999), 999);
+            threads::apply(&cfg, &input, &mut out);
+            assert_eq!(out["decision"], "reply", "{out}");
+            assert_eq!(out["self_mention"], true);
+            assert_eq!(out["self_quote"], true);
+            assert_eq!(out["lane"], "direct");
+            assert_eq!(out["sender"], "乙");
+            assert_eq!(out["message"], body);
+            assert_eq!(out["cooldown_seconds"], 0);
+            assert_eq!(out["limited"], false);
+            assert_ne!(out["room_limited"], true);
+            assert_eq!(out["semantic_candidate"], false);
+            let record = decision(&out, &rule.chat);
+            assert_eq!(record["self_quote"], true);
+            assert!(!record.to_string().contains("建议早上出发"));
+        }
+    }
 
     #[tokio::test]
     async fn photo_first_preserves_an_adjacent_confirmed_exchange_and_later_visual_replies() {

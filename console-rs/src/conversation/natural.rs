@@ -65,6 +65,13 @@ fn equipment_followup(input: &Value, d: &Value) -> bool {
         })
 }
 
+fn describe_photo(cfg: &Value, input: &Value, d: &Value) -> bool {
+    (d["image_request"] == true
+        || d["visual_thread"] == true
+        || !text(cfg, "photo_evidence").is_empty())
+        && super::picture_description(&language::writer_text(cfg, input, d))
+}
+
 fn max_chars(cfg: &Value, input: &Value, d: &Value) -> (bool, usize) {
     let current = text(input, "text");
     let casual = number(cfg, "casual_max_chars", 36).clamp(8, 200);
@@ -72,7 +79,8 @@ fn max_chars(cfg: &Value, input: &Value, d: &Value) -> (bool, usize) {
         let limit = casual.min(number(cfg, "greeting_max_chars", 16).clamp(4, 60));
         return (false, limit as usize);
     }
-    let detailed = equipment_followup(input, d)
+    let detailed = describe_photo(cfg, input, d)
+        || equipment_followup(input, d)
         || !text(d, "task_goal").is_empty()
         || d["help_request"] == true
         || task(current)
@@ -134,7 +142,10 @@ pub(super) fn instruction(cfg: &Value, input: &Value, d: &Value) -> String {
     }
     let (detailed, limit) = max_chars(cfg, input, d);
     let offer = extension_offer(text(input, "text"));
-    let mut line = if equipment_followup(input, d) {
+    let description = describe_photo(cfg, input, d);
+    let mut line = if description {
+        format!("对方明确请你描述图片，最多 {limit} 字。先说是什么，再用一两句带出最能说明主体的可见细节。只说有依据的内容，别重复上次的短答。")
+    } else if equipment_followup(input, d) {
         let brief = limit.min(90);
         format!("对方在补充刚才问过的设备。接着原问题说一两句，最多 {brief} 字。只给出已能确认的判断和一个具体验证方法。只有品牌和品类、缺少型号时别断言兼容性，别编造功能或参数。说完完整的句子。")
     } else if offer {
@@ -161,7 +172,7 @@ pub(super) fn instruction(cfg: &Value, input: &Value, d: &Value) -> String {
     } else if short_salutation(cfg, input, d) {
         line.push_str("对方只是在打招呼，简短应声就好，不追问来意。");
     } else {
-        if detailed && !offer {
+        if detailed && !offer && !description {
             line.push_str("给出能立刻用的做法。涉及数字、分组和轮换时先核算，保持人数和次数准确，不重复罗列已知条件。");
         }
         if d["followup"] == true || d["session_state"] == "engaged" {
@@ -221,7 +232,11 @@ pub(super) fn quick_greeting(cfg: &Value, input: &Value, d: &Value) -> Option<St
 }
 
 fn short_salutation(cfg: &Value, input: &Value, d: &Value) -> bool {
-    if !text(d, "task_goal").is_empty() || d["help_request"] == true || d["visual_thread"] == true {
+    if d["self_quote"] == true
+        || !text(d, "task_goal").is_empty()
+        || d["help_request"] == true
+        || d["visual_thread"] == true
+    {
         return false;
     }
     let line = language::writer_text(cfg, input, d);

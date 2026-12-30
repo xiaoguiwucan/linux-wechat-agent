@@ -36,7 +36,11 @@ impl Endpoint {
         let payload = self.request(&path, None).await?;
         let start = self.project(pin, &payload).await?;
         check(&start)?;
-        let (at, query) = start.quote_point(&payload, q)?;
+        let (at, query) = if author_only {
+            start.author_point(&payload, q)?
+        } else {
+            start.quote_point(&payload, q)?
+        };
         self.tool(pin, "click", json!({"at":at,"button":"right"}))
             .await?;
         sleep(Duration::from_millis(90)).await;
@@ -61,7 +65,8 @@ impl Endpoint {
             sleep(Duration::from_millis(ms)).await;
             let f = self.frame(Some(pin)).await?;
             check(&f)?;
-            if (f.empty_card(q) || (author_only && f.author_of_card(&q.text).is_some()))
+            if ((!author_only && f.empty_card(q))
+                || (author_only && f.author_of_card(&q.text).is_some()))
                 && f.editor_focused()
             {
                 return Ok(f);

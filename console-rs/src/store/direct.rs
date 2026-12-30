@@ -77,6 +77,44 @@ impl Store {
         .await
     }
 
+    /// If the original question was submitted while the @ was queued, bind
+    /// the additional inbound proof to its original row. Recording another
+    /// question after the echo would break adjacency for the next follow-up.
+    pub(crate) async fn cover_nudge(
+        &self,
+        chat: &str,
+        prior: &str,
+        id: &str,
+        proof: &str,
+        row: &Value,
+    ) -> R<Option<String>> {
+        let (chat, prior, id, proof, row) = (
+            chat.to_owned(),
+            prior.to_owned(),
+            id.to_owned(),
+            proof.to_owned(),
+            row.clone(),
+        );
+        self.run(move|c|{
+            let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let state:Option<String>=tx.query_row("SELECT state FROM deliveries WHERE id=?1 AND chat=?2",params![prior,chat],|r|r.get(0)).optional()?;
+            if state.is_some(){
+                let link:Option<(i64,i64)>=tx.query_row(
+                   "SELECT r.seq,l.decision_seq FROM decision_links l JOIN records r ON r.seq=l.record_seq
+                   WHERE l.request_id=?1 AND r.chat=?2 AND r.sender=?3 AND r.text=?4 AND r.kind='received'",
+                   params![prior,chat,row["sender"].as_str(),row["parts"][0].as_str()],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+                if let Some((seq,d))=link {
+                    if tx.execute("INSERT OR IGNORE INTO direct_inbounds(proof,request_id,record_seq,at) VALUES(?1,?2,?3,?4)",
+                       params![proof,id,seq,now()])? ==1 {
+                        tx.execute("UPDATE decisions SET detail=json_set(detail,'$.parts',json(?2),'$.nudge_covered',json('true')) WHERE seq=?1",
+                            params![d,row["parts"].to_string()])?;
+                    }
+                }
+            }
+            tx.commit()?;
+            Ok(state)
+        }).await
+    }
     pub(crate) async fn delivery_state(&self, id: &str) -> R<Option<String>> {
         let id = id.to_owned();
         self.run(move |c| {
@@ -137,6 +175,38 @@ mod tests {
         assert!(!incoming(&other, "same", "other-source").await);
         assert!(incoming(&other, "new-after-echo", "other-trigger").await);
         assert_eq!(s.summary().await.unwrap()["received"], 2);
+    }
+    #[tokio::test]
+    async fn nudge_in_flight_uses_one_confirmed_reply_and_no_late_inbound() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::init(dir.path().into()).unwrap();
+        register(&s).await;
+        let row = json!({"sender":WHO,"parts":[ASK,"@云雀"]});
+        assert_eq!(
+            s.cover_nudge(ROOM, ID, "nudge", "proof2", &row)
+                .await
+                .unwrap(),
+            None
+        );
+        s.reserve_lane(ID.into(), ROOM.into(), "像木槿", "auto", "direct")
+            .await
+            .unwrap();
+        s.finish(ID.into(), "confirmed", "像木槿".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            s.cover_nudge(ROOM, ID, "nudge", "proof2", &row)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("confirmed")
+        );
+        let s = Store::init(dir.path().into()).unwrap();
+        assert!(!incoming(&s, "proof2", "other-id").await);
+        let items = s.recent(ROOM.into(), "".into(), 30).await.unwrap();
+        assert_eq!(items["items"].as_array().unwrap().len(), 2);
+        assert_eq!(items["items"][0]["reply_to"], items["items"][1]["id"]);
+        assert_eq!(items["items"][1]["parts"], row["parts"]);
     }
     #[tokio::test]
     async fn any_keyboard_reservation_prevents_retry_even_on_error_or_restart() {

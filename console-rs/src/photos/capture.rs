@@ -26,6 +26,9 @@ type Key = (String, String);
 type Ledger = HashMap<Key, State>;
 static STATE: LazyLock<Mutex<Ledger>> = LazyLock::new(Default::default);
 const MAX_WINDOW: Duration = Duration::from_secs(3600);
+// A foreground reply may leave the export running. Never cancel a worker
+// while it owns a native context menu or Save As dialog.
+const REPLY_WAIT: Duration = Duration::from_secs(7);
 
 fn register(states: &mut Ledger, key: &Key, uid: &str) -> bool {
     states.retain(|_, state| state.updated.is_some_and(|t| t.elapsed() <= MAX_WINDOW));
@@ -210,13 +213,22 @@ impl CaptureProof {
                 if Self::picture(row) {
                     String::new()
                 } else if row["kind"] == "text"
-                    && row.get("quoted_target").is_none()
                     && !matches!(
                         row["text"].as_str(),
                         None | Some("" | "图片" | "Image" | "[图片]" | "[Image]")
                     )
                 {
-                    crate::store::hash(&sv(row, "text"))
+                    // A preceding native text reply is often the only
+                    // surviving neighbour after focusing a small window.
+                    // Its quoted author never supplies the image sender.
+                    if row.get("quoted_target").is_some() {
+                        crate::store::hash(
+                            &json!([row["text"], row["quoted_target"], row["quote_text"]])
+                                .to_string(),
+                        )
+                    } else {
+                        crate::store::hash(&sv(row, "text"))
+                    }
                 } else {
                     format!("#{}", crate::store::hash(&sv(row, "text")))
                 }
@@ -318,9 +330,7 @@ fn latest<'a>(states: &'a Ledger, key: &Key) -> Option<&'a State> {
 
 pub(super) async fn wait_for_capture(title: &str, sender: &str) -> R<Option<String>> {
     let key = (title.to_string(), sender.to_string());
-    // Allow one read-only interval plus the normal bounded export budget.
-    // A timed-out reader can never fall through to a previous photograph.
-    let deadline = tokio::time::Instant::now() + WRITABLE_WAIT + Duration::from_secs(15);
+    let deadline = tokio::time::Instant::now() + REPLY_WAIT;
     while tokio::time::Instant::now() < deadline {
         {
             let states = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -612,7 +622,19 @@ fn register_frame(states: &mut Ledger, frame: &Value) -> Option<(Photo, CaptureP
         .and_then(|index| crate::recovery::image_uid(frame, index))
         .unwrap_or_default();
     {
-        if !row_id.is_empty() && latest(states, &key).is_some_and(|v| v.row_id == row_id) {
+        if latest(states, &key).is_some_and(|v| {
+            (!row_id.is_empty() && v.row_id == row_id)
+                || ((v.busy || v.capture_failed)
+                    && proof.window.is_some()
+                    && proof.members.is_some()
+                    && v.source.as_ref().is_some_and(|(prev, pin)| {
+                        pin.window == proof.window
+                            && pin.members == proof.members
+                            && pin.locate(prev, frame).is_some_and(|i| {
+                                i + 1 == frame["messages"].as_array().map_or(0, Vec::len)
+                            })
+                    }))
+        }) {
             return None;
         }
         if !register(states, &key, &uid) {
@@ -642,8 +664,7 @@ pub(crate) fn observe(s: &Arc<crate::App>, frame: &Value) {
         let (status, detail) = match &result {
             Ok(Some(_)) => ("ok", "微信原图已核验入库"),
             Ok(None) => ("skip", "已有原图或已被新消息取代"),
-            Err(e) if temporary(e) => ("error", e.as_str()),
-            Err(_) => ("error", "本次原图未完成核验，禁止沿用旧图片"),
+            Err(e) => ("error", capture_reason(e)),
         };
         crate::trace::emit(
             &image.title,
@@ -708,8 +729,49 @@ fn temporary(reason: &str) -> bool {
             | "无法核对微信另存为控件"
             | "微信未能导出完整图片，请检查桌面状态"
             | "群目录尚未就绪"
+            | "群组目录尚未就绪"
             | "图片暂未就绪"
+            | "微信原图仍在加载"
+            | "原图位置或邻近消息变化，等待重新核验"
     )
+}
+fn retry_delay(reason: &str, attempt: i64, limit: i64, elapsed: Duration) -> Option<Duration> {
+    let pause = Duration::from_millis(420 << attempt.min(3));
+    (temporary(reason) && attempt < limit && elapsed + pause < Duration::from_secs(12))
+        .then_some(pause)
+}
+// Keep native failure diagnostics specific but never pass through arbitrary
+// storage, subprocess or network errors that may contain private paths.
+fn capture_reason(reason: &str) -> &str {
+    match reason {
+        s if temporary(s) => s,
+        HOLD_TIMEOUT
+        | "原群窗不存在，已停止操作"
+        | "群窗已更换"
+        | "获取图片时窗口已变化"
+        | "群窗未就绪或有草稿"
+        | "原图对应消息已经变化"
+        | "图片位置无法核对"
+        | "群、作者或图片行已变化，已丢弃"
+        | "图片引用标记已变化"
+        | "获取图片时会话或消息已变化，已丢弃"
+        | "无法核对唯一发言人，请同步本群成员"
+        | "发言人被排除或身份不唯一，已跳过"
+        | "图片为空或超过本群限制"
+        | "微信图片超过本群限制"
+        | "微信返回了不支持的图片格式"
+        | "群设置已变化，已丢弃图片"
+        | "群配置已变化，停止采集"
+        | "图片为空、不完整或超过 8 MB"
+        | "图片尺寸无效或超过 2400 万像素"
+        | "群组名称已变化"
+        | "已有照片的归属、文件或摘要不一致，未覆盖"
+        | "已有图片映射冲突，未覆盖"
+        | "已有索引缺少原图，请核对照片备份后恢复"
+        | "照片目录不可用"
+        | "已有原图归属不符" => reason,
+        _ => "本次原图未完成核验，禁止沿用旧图片",
+    }
 }
 // Only one worker owns a claim. The original retry budget survives a
 // pause, and duplicate polling cannot start an additional export.
@@ -777,11 +839,10 @@ async fn with_retry(s: &crate::App, image: &Photo, proof: &CaptureProof) -> R<Op
             return Ok(None);
         }
         match process(s, image, &rule, proof).await {
-            Err(error)
-                if temporary(&error)
-                    && attempt < retries
-                    && start.elapsed() < Duration::from_secs(12) =>
-            {
+            Err(error) => {
+                let Some(pause) = retry_delay(&error, attempt, retries, start.elapsed()) else {
+                    return Err(error);
+                };
                 {
                     let mut states = STATE.lock().unwrap_or_else(|e| e.into_inner());
                     let Some(state) = states.get_mut(&key).filter(|v| v.id == uid) else {
@@ -797,7 +858,7 @@ async fn with_retry(s: &crate::App, image: &Photo, proof: &CaptureProof) -> R<Op
                     &format!("第 {} 次重试，{error}", attempt + 1),
                     start.elapsed().as_millis() as u64,
                 );
-                tokio::time::sleep(Duration::from_millis(420 << attempt.min(3))).await;
+                tokio::time::sleep(pause).await;
             }
             other => return other,
         }
@@ -843,13 +904,21 @@ async fn process(
         // Keep the foreground lease in capture_photo, then recheck the grant
         // under the workspace lock before allowing the bytes into storage.
         drop(_turn);
+        let _export = rows::export_gate(image).await;
+        {
+            let states = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let key = (image.title.clone(), image.sender.clone());
+            if latest(&states, &key).is_none_or(|v| v.id != uid || v.shared_original.is_some()) {
+                return Ok(None);
+            }
+        }
         let bytes = s
             .desktop
             .capture_photo(
                 &image.title,
+                proof.window,
                 &image.sender,
-                &image.time,
-                &image.anchor,
+                (&image.time, &image.anchor),
                 max_bytes(&rule.policy),
                 |v| {
                     if v["desktop_read_only"] == true || !current(image) {
@@ -877,7 +946,17 @@ async fn process(
             return Err("群设置已变化，已丢弃图片".into());
         }
         authorize(&s.models.settings()?, &current, image)?;
-        let stored = local::captured(&chat, image, &bytes)?;
+        let (row, shifted) = {
+            let states = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(state) = states
+                .get(&(image.title.clone(), image.sender.clone()))
+                .filter(|v| v.id == uid)
+            else {
+                return Ok(None);
+            };
+            (state.row_id.clone(), state.shifted_id.clone())
+        };
+        let stored = local::captured(&chat, image, &bytes, (&row, shifted.as_deref()))?;
         if stored["duplicate"] == true && stored["message_uid"] != uid {
             let key = (image.title.clone(), image.sender.clone());
             let mut states = STATE.lock().unwrap_or_else(|e| e.into_inner());

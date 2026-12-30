@@ -12,7 +12,8 @@ pub(super) fn direct(rule: &Rule, newest: &Value) -> bool {
     };
     rule.mode == "auto"
         && rule.strategy == "persona"
-        && crate::conversation::bound_mention(text(newest, "text"), binding)
+        && (crate::conversation::bound_mention(text(newest, "text"), binding)
+            || crate::conversation::quotes_self(newest, &rule.self_name))
 }
 
 // The body alone cannot distinguish a repeated greeting after a confirmed
@@ -30,7 +31,7 @@ pub(super) fn proof(rule: &Rule, frame: &Value, turn: &Turn) -> String {
         .iter()
         .map(|r| (&r["kind"], &r["text"], &r["quoted_target"]))
         .collect::<Vec<_>>();
-    hash(
+    let original = hash(
         &json!([
             (chrono::Utc::now().timestamp() + 28800).div_euclid(86400),
             rule.chat,
@@ -41,7 +42,13 @@ pub(super) fn proof(rule: &Rule, frame: &Value, turn: &Turn) -> String {
             before
         ])
         .to_string(),
-    )
+    );
+    // Keep the old idempotency keys for ordinary @ messages across upgrades.
+    if crate::conversation::quotes_self(&turn.newest, &rule.self_name) {
+        hash(&json!([original, turn.newest["quote_text"]]).to_string())
+    } else {
+        original
+    }
 }
 
 pub(super) struct Source<'a> {
@@ -56,6 +63,7 @@ fn wait_for_image(rule: &Rule, frame: &Value, turn: &Turn) -> bool {
     direct(rule, v)
         && v["multiple_turns"] != true
         && v["image_context"].is_null()
+        && !crate::conversation::quotes_self(v, &rule.self_name)
         && crate::multichat::image_question_wait(rule, text(v, "text")).is_some()
         && frame["messages"]
             .as_array()

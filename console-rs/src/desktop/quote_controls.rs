@@ -1,13 +1,16 @@
 //! Bind a native reply to a single inbound Qt row. The menu is only a
 //! candidate. The native quote card must then attest the author AND body.
-use super::{children, quoted, role, visible, Controls, Frame, Rect, Value};
+use super::{
+    children, quotation, quote_payload, quoted, role, visible, Controls, Frame, Message, Rect,
+    Value,
+};
 use crate::desktop::Quote;
 use serde_json::json;
 type R<T> = Result<T, String>;
 use crate::desktop::AMBIGUOUS_QUOTE as STALE;
 
 impl Frame {
-    fn quote_row(&self, q: &Quote) -> R<()> {
+    fn quote_row(&self, q: &Quote, author_only: bool) -> R<&Message> {
         let mut matching = self
             .messages
             .iter()
@@ -15,20 +18,31 @@ impl Frame {
         let row = matching.next().ok_or(STALE)?;
         if matching.next().is_some()
             || (!row.sender.is_empty() && row.sender != q.sender)
-            || q.sender.trim().is_empty()
+            || (author_only && (!q.sender.is_empty() || !row.sender.is_empty()))
+            || (!author_only && q.sender.trim().is_empty())
             || q.text.trim().is_empty()
             || q.text.contains(['\r', '\n'])
         {
             return Err(STALE.into());
         }
-        Ok(())
+        Ok(row)
     }
     pub(in crate::desktop) fn quote_point(
         &self,
         payload: &Value,
         q: &Quote,
     ) -> R<([i64; 2], Value)> {
-        self.quote_row(q)?;
+        self.text_point(payload, self.quote_row(q, false)?)
+    }
+    // Only the no-send author lookup may start from an unnamed row.
+    pub(in crate::desktop) fn author_point(
+        &self,
+        payload: &Value,
+        q: &Quote,
+    ) -> R<([i64; 2], Value)> {
+        self.text_point(payload, self.quote_row(q, true)?)
+    }
+    fn text_point(&self, payload: &Value, row: &Message) -> R<([i64; 2], Value)> {
         self.require_empty()?;
         if self.panel_open {
             return Err(STALE.into());
@@ -42,10 +56,14 @@ impl Frame {
         let root = Rect::parse(&tree["bounds"]).ok_or(STALE)?;
         let mut hits = children(list).filter(|n| {
             let raw = n["name"].as_str().unwrap_or_default();
-            role(n) == "list item" && visible(n) && quoted(raw).map_or(raw, |p| p.0) == q.text
+            role(n) == "list item" && visible(n) && quoted(raw).map_or(raw, |p| p.0) == row.text
         });
         let n = hits.next().ok_or(STALE)?;
-        if hits.next().is_some() {
+        let source = quotation(n["name"].as_str().ok_or(STALE)?);
+        if hits.next().is_some()
+            || source.map(|v| v.1) != row.quoted_target.as_deref()
+            || source.map(|v| v.2) != row.quote_text.as_deref()
+        {
             return Err(STALE.into());
         }
         let b = Rect::parse(&n["bounds"]).ok_or(STALE)?;
@@ -171,19 +189,41 @@ impl Frame {
     pub(in crate::desktop) fn quote_matches(&self, q: &Quote) -> bool {
         self.quote_visible
             && self.quote_remove.is_some()
-            && self.quote_label.as_ref().is_some_and(|v| q.matches(v))
+            && self.quote_label.as_ref().is_some_and(|v| {
+                q.matches(v) || self.nested_author(v, &q.text) == Some(q.sender.as_str())
+            })
     }
     pub(in crate::desktop) fn empty_card(&self, q: &Quote) -> bool {
         self.quote_matches(q)
             && self.editor_text.as_deref() == Some("")
             && self.send_enabled == Some(false)
     }
-    pub(in crate::desktop) fn author_of_card(&self, body: &str) -> Option<String> {
-        let s = self.quote_label.as_deref()?.strip_prefix("引用 ")?;
-        let author = [" 的消息 : ", " 的消息 ： "]
+    // Some native cards retain the previous quotation. Only accept the
+    // outer author if the entire inner quote matches the unique source
+    // still displayed. Never use a name or @ inside it as the speaker.
+    pub(super) fn nested_author<'a>(&self, label: &'a str, body: &str) -> Option<&'a str> {
+        let (author, payload) = quote_payload(label)?;
+        let (first, target, snippet) = quotation(payload)?;
+        let mut rows = self
+            .messages
             .iter()
-            .find_map(|sep| s.strip_suffix(body)?.strip_suffix(sep))?;
-        (super::valid_sender(author) && self.remove_point().is_some()).then(|| author.to_owned())
+            .filter(|row| row.kind == "text" && row.text == body);
+        let source = rows.next()?;
+        (first == body
+            && rows.next().is_none()
+            && (source.sender.is_empty() || source.sender == author)
+            && source.quoted_target.as_deref() == Some(target)
+            && source.quote_text.as_deref() == Some(snippet))
+        .then_some(author)
+    }
+    pub(in crate::desktop) fn author_of_card(&self, body: &str) -> Option<String> {
+        let label = self.quote_label.as_deref()?;
+        self.remove_point()?;
+        let (author, payload) = quote_payload(label)?;
+        if payload == body {
+            return Some(author.to_owned());
+        }
+        self.nested_author(label, body).map(str::to_owned)
     }
     pub(in crate::desktop) fn remove_point(&self) -> Option<[i64; 2]> {
         self.quote_remove

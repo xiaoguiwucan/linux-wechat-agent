@@ -189,7 +189,7 @@ async function main() {
         const expected = runtimeSettings.get(chat) || {}
         return json({
           chat,
-          version: '0.20.0 · 离线示例',
+          version: '0.21.0 · 离线示例',
           mode: 'auto',
           expected,
           settings: {

@@ -14,6 +14,45 @@ pub(super) enum Call {
     None,
 }
 
+pub(super) enum PictureIntent {
+    Identify,
+    Describe,
+}
+
+/// Read the whole utterance. A question may be followed by a separate
+/// request for details. A picture noun alone is not an invitation to reply.
+pub(super) fn picture_intent(body: &str) -> Option<PictureIntent> {
+    static ASK: LazyLock<Regex> = LazyLock::new(|| {
+        let polite = r"(?:麻烦|请|能不能|能|可以)?你?(?:帮我|帮忙|给我)?再?(?:详细|简单|仔细|具体|简短|大致|大概)?地?";
+        let inspect = r"(?:看(?:看|下|一下)?|识别(?:一下|下)?)";
+        let describe = r"(?:描述|介绍|解读|解释|形容|分析|说说|讲讲|说一说|讲一讲|说一下|说下|讲一下|讲下)(?:一下|下|两句)?";
+        let image = r"(?:这(?:个|张)?|该)?(?:图片?|照片|相片|截图|画面|表情包)";
+        let position = r"(?:上面|上|里面|里|中)?";
+        let subject = format!(r"{image}{position}(?:的?(?:内容|画面|细节|主体|文字|东西))?");
+        let target = format!(r"(?:{image}|这(?:个|只|款|东西|张)?){position}");
+        let question = format!(
+            r"{target}(?:(?:写|画|拍)(?:的|了|的是)|都有|有|是(?:一?个|一?张)?)?(?:啥|什么|谁)(?:类型的?|样的?|风格的?)?(?:图片?|照片|相片|截图|画面|表情包|内容|东西|字|动物|品种|意思|花|植物|牌子|型号|游戏|梗)?"
+        );
+        let ending = r"[呀啊呢呗吗嘛吧啦哦哈，,？?。！!~～]*";
+        Regex::new(&format!(
+            r"^(?P<lead>{polite}(?:{inspect}|(?P<describe>{describe}))[，,]*)?(?:(?P<question>{question})|{subject}){ending}(?P<more>{polite}{describe}(?:{subject})?{ending})?$"
+        )).unwrap()
+    });
+    let body = body.trim();
+    if body.chars().count() > 32 || body.chars().any(char::is_control) {
+        return None;
+    }
+    let compact: String = body.split_whitespace().collect();
+    let matched = ASK.captures(&compact)?;
+    if matched.name("more").is_some() || matched.name("describe").is_some() {
+        Some(PictureIntent::Describe)
+    } else if matched.name("question").is_some() || matched.name("lead").is_some() {
+        Some(PictureIntent::Identify)
+    } else {
+        None
+    }
+}
+
 fn names<'a>(cfg: &'a Value, key: &str) -> impl Iterator<Item = &'a str> {
     cfg[key]
         .as_array()

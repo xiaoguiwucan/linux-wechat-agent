@@ -11,6 +11,51 @@ fn a(body: &str, age: u64) -> Value {
 fn input(sender: &str, body: &str) -> Value {
     json!({"chat":"测试群","sender":sender,"text":body,"self_mention":"小风"})
 }
+#[test]
+fn only_a_recent_confirmed_link_can_resume_after_a_new_photo_scrolls_out_the_prior_question() {
+    let mut question = q("甲", "这是啥啊", 21);
+    question["id"] = json!(3);
+    question["lane"] = json!("direct");
+    question["decision"] = json!("reply");
+    question["delivery"] = json!("confirmed");
+    let mut echo = a("像个小头像", 14);
+    echo["reply_to"] = json!(3);
+    echo["lane"] = json!("direct");
+    for (sender, changed, ok) in [
+        ("甲", "", true),
+        ("乙", "", false),
+        ("甲", "timeout", false),
+        ("甲", "pending", false),
+        ("甲", "unlinked", false),
+        ("甲", "other", false),
+    ] {
+        let mut rows = vec![question.clone(), echo.clone()];
+        let mut cfg = json!({"followup_seconds":120,"parallel_limit":2});
+        match changed {
+            "timeout" => cfg["continuity_seconds"] = json!(11),
+            "unlinked" => rows[1]["reply_to"] = json!(4),
+            "pending" => rows[0]["delivery"] = json!("pending"),
+            "other" => rows.push(q("乙", "你好", 3)),
+            _ => {}
+        }
+        let mut i = input(sender, "这图呢");
+        prepare(&mut cfg, &mut i, &rows, Source::Live { adjacent: false });
+        assert_eq!(i["recent_confirmed_peer"], ok, "{changed}");
+        if changed == "other" {
+            assert!(i["recent"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|msg| msg["sender"] != "乙"));
+        } else {
+            assert!(
+                i["recent"].as_array().unwrap().is_empty(),
+                "{sender}{changed}"
+            );
+        }
+    }
+}
+
 fn active() -> Value {
     json!({"lane":"active","decision":"reply"})
 }

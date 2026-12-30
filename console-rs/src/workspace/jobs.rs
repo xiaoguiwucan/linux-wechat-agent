@@ -24,6 +24,7 @@ impl Batch {
         self.recheck.is_some()
             || self.turns.iter().any(|t| {
                 !text(&t.newest, "self_mention").is_empty()
+                    || crate::conversation::quotes_self(&t.newest, &self.rule.self_name)
                     || (!self.rule.self_name.is_empty()
                         && crate::conversation::bound_mention(
                             text(&t.newest, "text"),
@@ -58,6 +59,7 @@ struct Job {
 #[derive(Default)]
 struct Lane {
     waiting: VecDeque<Job>,
+    previous: Option<follow::Previous>,
     // Newest *accepted* snapshot plus strictly confirmed self echoes.
     // Never use an arbitrary live desktop update to extend a direct turn.
     latest: Value,
@@ -81,6 +83,7 @@ impl Lane {
         self.last_error_at = chrono::Utc::now().to_rfc3339();
     }
     fn invalidate(&mut self) {
+        self.previous = None;
         self.cancel.send_replace(());
         self.latest = Value::Null;
         self.echoes.clear();
@@ -93,8 +96,21 @@ impl Lane {
             let _ = job.done.send(Err(reason.into()));
         }
     }
-    fn push(&mut self, job: Job) -> Result<Option<Job>, Box<Job>> {
+    fn push(&mut self, mut job: Job) -> Result<Option<Job>, Box<Job>> {
         let direct = job.batch.direct();
+        // A priority @ must not overtake its question while both are
+        // waiting behind another task. Transfer that turn into the direct job.
+        if direct
+            && self
+                .waiting
+                .back()
+                .and_then(|j| follow::Previous::remember(&j.batch))
+                .is_some_and(|p| p.connect(&mut job.batch))
+        {
+            if let Some(folded) = self.waiting.pop_back() {
+                let _ = folded.done.send(Ok(()));
+            }
+        }
         let mut displaced = None;
         let first_normal = self.waiting.iter().position(|j| !j.batch.direct());
         if self.waiting.len() >= limit(&job.batch.rule) {
@@ -131,6 +147,26 @@ impl Lane {
 pub(super) struct Queues(BTreeMap<String, Lane>);
 
 impl Queues {
+    pub(super) fn connect(&mut self, batch: &mut Batch) {
+        if let Some(previous) = self
+            .0
+            .get_mut(&batch.rule.chat)
+            .and_then(|l| l.previous.take())
+        {
+            if batch
+                .turns
+                .first()
+                .is_some_and(|t| t.newest["prior_request"].is_null())
+            {
+                previous.connect(batch);
+            }
+        }
+    }
+    pub(super) fn remember(&mut self, batch: &Batch) {
+        if let Some(lane) = self.0.get_mut(&batch.rule.chat) {
+            lane.previous = follow::Previous::remember(batch);
+        }
+    }
     pub(super) fn verified(&self, rule: &Rule, live: &Value) -> bool {
         self.0.get(&rule.chat).is_some_and(|lane| {
             lane.running && still_visible(rule, &lane.latest, live, &lane.echoes, 0)

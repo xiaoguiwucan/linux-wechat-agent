@@ -232,6 +232,8 @@ pub(crate) async fn save_photo(
     match payload.as_slice() {
         [b'O', b'K', b'\n', bytes @ ..] if bytes.len() <= limit => Ok(bytes.to_vec()),
         b"changed" => Err("群、作者或图片行已变化，已丢弃".into()),
+        b"reflow" => Err("原图位置或邻近消息变化，等待重新核验".into()),
+        b"loading" => Err("微信原图仍在加载".into()),
         b"popup" | b"menu" => Err("微信未显示可核验的图片另存为菜单".into()),
         b"dialog" | b"control" => Err("无法核对微信另存为控件".into()),
         b"format" => Err("微信返回了不支持的图片格式".into()),

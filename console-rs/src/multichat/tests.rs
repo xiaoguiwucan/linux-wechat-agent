@@ -42,6 +42,291 @@ fn resolve(watcher: &mut Scheduler, rule: &Rule, view: &Value) -> Vec<Turn> {
     media::annotate(rule, view, &mut turns, &p.images);
     turns
 }
+
+#[test]
+fn attestation_delta_requires_a_live_unchanged_room_and_never_scans_the_first_page() {
+    let r = rule("实时增量核验群");
+    let other = rule("另一独立窗口");
+    let rules = std::slice::from_ref(&r);
+    for detached in [true, false] {
+        let mut w = Scheduler::default();
+        let make = |words: &[&str]| {
+            if detached {
+                child_view(&r, words)
+            } else {
+                frame(&r.chat, "乙", words)
+            }
+        };
+        let old = make(&["起点"]);
+        let fresh = make(&["起点", Q, "路过"]);
+        let single = if detached {
+            &fresh["detached"][0]
+        } else {
+            &fresh
+        };
+        assert_eq!(w.new_rows(single, &r), 0);
+        w.observe(&old, rules);
+        assert_eq!(w.new_rows(single, &r), 2);
+        assert_eq!(w.new_rows(single, &r), 2);
+        assert_eq!(w.new_rows(single, &other), 0);
+        for (ptr, value) in [
+            ("/members", json!(9)),
+            ("/window_id", json!(75)),
+            ("/popup", json!(true)),
+            ("/draft", json!(true)),
+            ("/sessions/0/time", json!("昨天 17:26")),
+            ("/messages/2/time", json!("昨天 17:26")),
+            ("/messages/0/text", json!("不相交的历史")),
+        ] {
+            let mut bad = single.clone();
+            *bad.pointer_mut(ptr).unwrap() = value;
+            assert_eq!(w.new_rows(&bad, &r), 0, "{ptr}");
+        }
+        for (key, value) in [
+            ("signed_out", json!(true)),
+            ("desktop_read_only", json!(true)),
+            ("logged_in", json!(false)),
+        ] {
+            let mut bad = single.clone();
+            bad[key] = value;
+            assert_eq!(w.new_rows(&bad, &r), 0, "{key}");
+        }
+        let mut bad = single.clone();
+        bad["sessions"][0]["duplicate"] = json!(true);
+        assert_eq!(w.new_rows(&bad, &r), 0);
+        w.observe(&fresh, rules);
+        assert_eq!(w.new_rows(single, &r), 0);
+    }
+}
+
+#[test]
+fn displaced_native_mention_keeps_its_own_speaker_and_anchor_despite_a_foreign_quote() {
+    let question = "@演示8号\u{2005}新版本做好了吗";
+    for merge in [false, true] {
+        let mut r = rule("多人插话核验群");
+        r.self_name = "演示8号".into();
+        r.policy["merge_enabled"] = json!(merge);
+        let rules = std::slice::from_ref(&r);
+        for kind in ["named", "unknown", "quoted", "own"] {
+            let mut w = Scheduler::default();
+            w.observe(&child_view(&r, &["没事"]), rules);
+            let mut f = child_view(&r, &["没事", question, "好的测试丙", "又开始做项目了？"]);
+            let room = &mut f["detached"][0];
+            room["verified_authors"] = json!({"1":"测试乙","2":"测试乙"});
+            room["messages"][2]["quoted_target"] = json!("测试丙");
+            room["messages"][2]["quote_text"] = json!("第三方旧消息");
+            match kind {
+                "unknown" => {
+                    room["messages"][3]["sender"] = json!("");
+                    room["sessions"][0]["preview"] = json!("");
+                }
+                "quoted" => room["messages"][3]["quoted_target"] = json!("测试丙"),
+                "own" => room["messages"][3]["own"] = json!(true),
+                _ => {}
+            }
+            w.observe(&f, rules);
+            assert_eq!(w.choose(rules, &BTreeMap::new()), Some(0), "{merge} {kind}");
+            let turns = resolve(&mut w, &r, &f["detached"][0]);
+            assert_eq!(
+                turns.len(),
+                if kind == "named" { 2 } else { 1 },
+                "{merge} {kind}"
+            );
+            let direct = &turns[0];
+            assert_eq!(direct.anchor, 1);
+            assert_eq!(direct.newest["sender"], "测试乙");
+            assert_eq!(direct.newest["self_mention"], "演示8号");
+            assert_eq!(direct.newest["parts"], json!([question]));
+            assert_eq!(direct.newest["interleaved_batch"], true);
+            assert_eq!(direct.transcript.len(), 2);
+            assert!(direct.newest["quote_text"].is_null());
+            assert_eq!(f["detached"][0]["messages"][1]["sender"], "");
+            w.observe(&f, rules);
+            assert!(w.queue().is_empty(), "{merge} {kind}");
+        }
+    }
+}
+
+#[test]
+fn displaced_mentions_are_not_recovered_from_old_rows_or_from_a_guessed_sender() {
+    let r = rule("非尾行证据门槛群");
+    let rules = std::slice::from_ref(&r);
+    for kind in ["first", "old", "missing", "wrong", "own", "conflict"] {
+        let mut w = Scheduler::default();
+        let mut f = frame(&r.chat, "甲", &["起点", Q, "路过"]);
+        f["messages"][2]["sender"] = json!("");
+        f["sessions"][0]["preview"] = json!("");
+        f["verified_authors"] = json!({"1":"乙"});
+        if kind != "first" {
+            w.observe(
+                &frame(
+                    &r.chat,
+                    "甲",
+                    if kind == "old" {
+                        &["起点", Q]
+                    } else {
+                        &["起点"]
+                    },
+                ),
+                rules,
+            );
+        }
+        match kind {
+            "missing" => f["verified_authors"] = json!({}),
+            "wrong" => f["messages"][1]["text"] = json!("@小明 不是叫你"),
+            "own" => f["messages"][1]["own"] = json!(true),
+            "conflict" => f["messages"][1]["sender"] = json!("丙"),
+            _ => {}
+        }
+        w.observe(&f, rules);
+        assert!(w.queue().is_empty(), "{kind}");
+    }
+}
+
+#[test]
+fn two_verified_non_tail_mentions_survive_a_busy_lane_with_no_cross_room_or_quote_leak() {
+    let rules = [rule("插话排队甲群"), rule("插话排队乙群")];
+    let q1 = "@演示助手\u{2005}项目完成了吗";
+    let q2 = "@演示助手\u{2005}晚上几点开会";
+    for conflict in [false, true] {
+        let mut w = Scheduler::default();
+        w.observe(&during_send(&rules, &["开始"], &["开始"]), &rules);
+        let sample = ["开始", q1, "别的事", q2, "甲的插话"];
+        let mut live = during_send(&rules, &sample, &sample);
+        live["detached"][0]["verified_authors"] = json!({"1":"测试乙","3":"测试丙"});
+        w.observe(&live, &rules);
+        assert!(w
+            .choose(&rules, &BTreeMap::from([(rules[0].chat.clone(), false)]))
+            .is_none());
+        let mut more = during_send(
+            &rules,
+            &["开始", q1, "别的事", q2, "甲的插话", "匿名尾行"],
+            &sample,
+        );
+        more["detached"][0]["messages"][5]["sender"] = json!("");
+        if conflict {
+            more["detached"][0]["verified_authors"] = json!({"1":"其他成员"});
+        }
+        w.observe(&more, &rules);
+        assert_eq!(w.choose(&rules, &BTreeMap::new()), Some(0));
+        let turns = resolve(&mut w, &rules[0], &more["detached"][0]);
+        let direct = turns
+            .iter()
+            .filter(|t| t.newest["self_mention"].is_string())
+            .collect::<Vec<_>>();
+        assert_eq!(direct.len(), if conflict { 1 } else { 2 });
+        if !conflict {
+            assert_eq!(direct[0].anchor, 1);
+            assert_eq!(direct[0].newest["sender"], "测试乙");
+            assert_eq!(direct[0].newest["parts"], json!([q1]));
+        }
+        let last = direct.last().unwrap();
+        assert_eq!(last.anchor, 3);
+        assert_eq!(last.newest["sender"], "测试丙");
+        assert_eq!(last.newest["parts"], json!([q2]));
+        let other = resolve(&mut w, &rules[1], &more["detached"][1]);
+        assert!(other.iter().all(|t| t.newest["self_mention"].is_null()));
+        w.observe(&more, &rules);
+        assert!(w.queue().is_empty());
+    }
+}
+#[test]
+fn interrupted_window_recovers_only_a_fresh_attested_suffix_at_27_seconds() {
+    for scenario in ["popup", "readonly", "unread", "expired", "foreign", "first"] {
+        let r = rule("中断后核验测试群");
+        let rules = std::slice::from_ref(&r);
+        let mut w = Scheduler::default();
+        let start = Instant::now();
+        let old = child_view(&r, &["起点"]);
+        let mut restored = child_view(&r, &["起点", Q, "别人的引用", "新话题"]);
+        restored["detached"][0]["messages"][2]["quoted_target"] = json!("其他人");
+        let mut blocked = restored.clone();
+        blocked["detached"][0]["popup"] = json!(true);
+        if scenario != "first" {
+            w.observe(&old, rules);
+        }
+        w.clock = Some(start + Duration::from_secs(1));
+        w.observe(&blocked, rules);
+        assert_eq!(w.new_rows(&blocked["detached"][0], &r), 0);
+        w.clock = Some(start + Duration::from_secs(15));
+        if scenario == "readonly" {
+            let mut held = restored.clone();
+            held["detached"][0]["desktop_read_only"] = json!(true);
+            w.observe(&held, rules);
+            assert_eq!(w.new_rows(&held["detached"][0], &r), 0);
+        } else if scenario == "unread" {
+            let mut partial = child_view(&r, &["起点", Q]);
+            partial["detached"][0]["messages"][1]["sender"] = json!("");
+            partial["detached"][0]["messages"][1]["time"] = json!("");
+            w.observe(&partial, rules);
+        }
+        if scenario == "foreign" {
+            restored["detached"][0]["window_id"] = json!(999);
+        }
+        w.clock = Some(start + Duration::from_secs(if scenario == "expired" { 61 } else { 27 }));
+        let recover = matches!(scenario, "popup" | "readonly" | "unread");
+        assert_eq!(
+            w.new_rows(&restored["detached"][0], &r),
+            if recover { 3 } else { 0 },
+            "{scenario}"
+        );
+        if recover {
+            restored["detached"][0]["verified_authors"] = json!({"1":"测试乙"});
+        }
+        w.observe(&restored, rules);
+        if recover {
+            assert_eq!(w.choose(rules, &BTreeMap::new()), Some(0), "{scenario}");
+            let turns = resolve(&mut w, &r, &restored["detached"][0]);
+            assert_eq!(turns[0].newest["parts"], json!([Q]));
+            assert_eq!(turns[0].newest["sender"], "测试乙");
+            assert_eq!(turns[0].anchor, 1);
+        }
+        w.observe(&restored, rules);
+        assert!(w.queue().is_empty(), "{scenario}");
+    }
+}
+
+#[test]
+fn direct_native_quote_is_a_single_request_even_with_an_explicit_at() {
+    for question in ["具体几点？", "@演示助手\u{2005}具体几点？"] {
+        for displaced in [false, true] {
+            let r = rule("原生引用独立核验");
+            let rules = std::slice::from_ref(&r);
+            let mut w = Scheduler::default();
+            w.observe(&frame(&r.chat, "甲", &["起点"]), rules);
+            let mut f = if displaced {
+                frame(&r.chat, "甲", &["起点", question, "外人的事", "路过"])
+            } else {
+                frame(&r.chat, "乙", &["起点", question])
+            };
+            f["messages"][1]["quoted_target"] = json!("演示助手");
+            f["messages"][1]["quote_text"] = json!("明天上班\n会议照常");
+            if displaced {
+                f["verified_authors"] = json!({"1":"乙"});
+                f["messages"][2]["quoted_target"] = json!("丙");
+                f["messages"][2]["quote_text"] = json!("第三方的事");
+            }
+            w.observe(&f, rules);
+            assert!(w.chats[&r.chat].pending.as_ref().unwrap().batch.priority());
+            let turns = resolve(&mut w, &r, &f);
+            let direct = turns
+                .iter()
+                .filter(|t| t.newest["self_mention"] == "演示助手")
+                .collect::<Vec<_>>();
+            assert_eq!(direct.len(), 1);
+            let t = direct[0];
+            assert_eq!(t.anchor, 1);
+            assert_eq!(t.newest["sender"], "乙");
+            assert_eq!(t.newest["direct_quote"], true);
+            assert_eq!(t.newest["text"], question);
+            assert_eq!(t.newest["parts"], json!([question]));
+            assert_eq!(t.newest["quote_text"], "明天上班\n会议照常");
+            w.observe(&f, rules);
+            assert!(w.queue().is_empty());
+        }
+    }
+}
+
 #[test]
 fn named_mention_survives_loss_of_its_sender_after_photo_and_quotes_the_text_only() {
     for sender in ["测试甲", "测试乙"] {

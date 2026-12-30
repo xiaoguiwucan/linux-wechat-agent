@@ -95,6 +95,43 @@ impl Frame {
         let Some((echo, next)) = added.split_first() else {
             return Echo::Pending;
         };
+        // A reply to a quoted row can keep both quotation lines. Never
+        // treat a free-form three-line message as an incoming native card.
+        // For this receipt alone require a named self preview, both original
+        // layers, and the precise unique source before and after Return.
+        if let Some(q) = quote.filter(|_| echo.text != body) {
+            let nested = echo
+                .text
+                .strip_prefix(body)
+                .and_then(|s| s.strip_prefix('\n'));
+            let mine = self
+                .session(&self.active)
+                .ok()
+                .and_then(|s| super::preview_fields(&s.preview))
+                .is_some_and(|(sender, text, badge, _)| {
+                    !badge && text == body && matches!(sender, "我" | "自己" | "Me" | "You")
+                });
+            if !next.is_empty()
+                || echo.kind != "text"
+                || echo.foreign_author()
+                || !mine
+                || before
+                    .messages
+                    .iter()
+                    .any(|m| m.text == body || m.text == echo.text)
+                || !nested.is_some_and(|label| {
+                    before.nested_author(label, &q.text) == Some(q.sender.as_str())
+                        && self.nested_author(label, &q.text) == Some(q.sender.as_str())
+                })
+            {
+                return Echo::Conflict;
+            }
+            return if self.require_empty().is_ok() {
+                Echo::Confirmed { trailing: 0 }
+            } else {
+                Echo::Pending
+            };
+        }
         // The first appended row must be this exact draft. Never search
         // ahead for a better match or borrow a quotation from another row.
         // Explicit contrary evidence must not disappear on the next poll
@@ -102,12 +139,19 @@ impl Frame {
         if echo.kind != "text"
             || echo.text != body
             || echo.foreign_author()
-            || !echo.echo_quote_matches(quote)
             || next.iter().any(|row| row.text == body)
             || echo.sender.is_empty()
                 && self.messages.iter().filter(|m| m.text == body).count()
                     <= before.messages.iter().filter(|m| m.text == body).count()
         {
+            return Echo::Conflict;
+        }
+        if !echo.echo_quote_matches(quote) {
+            // The body and its native quote can be published in successive
+            // frames. An absent quotation alone is not a positive receipt.
+            if quote.is_some() && echo.quoted_target.is_none() && echo.quote_text.is_none() {
+                return Echo::Pending;
+            }
             return Echo::Conflict;
         }
         if self.require_empty().is_err() {

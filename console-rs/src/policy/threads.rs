@@ -236,6 +236,24 @@ fn select(cfg: &Value, input: &mut Value, rows: &[Value], source: Source) {
         Source::Live { adjacent } => adjacent || interleaved || another_active,
         _ => true,
     };
+    // A newly posted photo may scroll the previous question offscreen.
+    // A confirmed link to this member can establish the pacing lane, but
+    // cannot restore old context or authorise using any earlier picture.
+    let answered_here = matches!(source, Source::Live { adjacent: false })
+        && count == 1
+        && !another_active
+        && !interleaved
+        && cfg["sender_ambiguous"] != true
+        && cfg["continuity_guard"] != false
+        && live.first().is_some_and(|s| {
+            s.age
+                <= number(cfg, "followup_seconds", 120).min(number(cfg, "continuity_seconds", 120))
+                && s.history.last().is_some_and(|echo| {
+                    echo["is_self_message"] == true
+                        && echo["reply_to"].is_i64()
+                        && rows.last() == Some(echo)
+                })
+        });
     let selected = live
         .into_iter()
         .find(|s| s.name == sender && intact && cfg["sender_ambiguous"] != true);
@@ -244,6 +262,8 @@ fn select(cfg: &Value, input: &mut Value, rows: &[Value], source: Source) {
         || another_active
             && (last_sender != sender || matches!(source, Source::Live { adjacent: false }));
     input["parallel_count"] = json!(count);
+    input["recent_confirmed_peer"] = json!(answered_here);
+    input["single_speaker_thread"] = json!(count == 1 && !another_active);
     input["parallel_limit"] = json!(limit);
     input["parallel_full"] = json!(selected.is_none() && count >= limit);
     input["interleaved"] = json!(needs_quote);

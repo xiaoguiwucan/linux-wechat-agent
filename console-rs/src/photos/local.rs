@@ -26,6 +26,90 @@ pub(crate) fn use_local_ocr(settings: &Value) -> bool {
     }
 }
 
+// A 4K desktop title can disappear entirely from the resized VLM input.
+// Only inspect the local, original top strip for a short visible word.
+// Discard the rest of the OCR (paths, account names, keys and document text).
+pub(super) fn wide_png(settings: &Value, data: &[u8]) -> bool {
+    if settings["local_slot"] != true
+        || use_local_ocr(settings)
+        || !data.starts_with(b"\x89PNG\r\n\x1a\n")
+        || data.len() < 33
+    {
+        return false;
+    }
+    let w = u32::from_be_bytes(data[16..20].try_into().unwrap());
+    let h = u32::from_be_bytes(data[20..24].try_into().unwrap());
+    w >= 1440
+        && h >= 640
+        && w >= h
+        && w.saturating_mul(h) <= 10_000_000
+        && u64::from(w)
+            >= settings["image_max_edge"]
+                .as_u64()
+                .unwrap_or(640)
+                .saturating_mul(2)
+}
+
+fn heading(s: &str) -> Option<String> {
+    let line = s.strip_prefix("图片文字 · ")?.lines().next()?;
+    let title = line
+        .split_whitespace()
+        .find(|word| word.chars().filter(|c| c.is_alphabetic()).count() >= 3)?;
+    if !(4..=24).contains(&title.len())
+        || !title.chars().all(|c| c.is_ascii_alphabetic())
+        || !title.starts_with(|c: char| c.is_ascii_uppercase())
+        || !title.chars().any(|c| c.is_ascii_lowercase())
+    {
+        return None;
+    }
+    Some(title.to_owned())
+}
+pub(super) async fn screen_heading(settings: &Value, data: &[u8]) -> Option<String> {
+    if !wide_png(settings, data) {
+        return None;
+    }
+    let src = data.to_vec();
+    let preview = tokio::task::spawn_blocking(move || {
+        let img = image::load_from_memory_with_format(&src, image::ImageFormat::Png).ok()?;
+        let tile = img.crop_imm(
+            0,
+            0,
+            img.width().min(1120),
+            (img.height() / 10).clamp(96, 180),
+        );
+        let mut out = std::io::Cursor::new(Vec::new());
+        tile.write_to(&mut out, image::ImageFormat::Png).ok()?;
+        Some(out.into_inner())
+    })
+    .await
+    .ok()??;
+    heading(&ocr(&preview).await.ok()?)
+}
+
+#[test]
+fn only_a_short_heading_is_retained_from_a_downsampled_local_screen() {
+    let mut img = vec![0u8; 33];
+    img[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+    img[16..20].copy_from_slice(&3840_u32.to_be_bytes());
+    img[20..24].copy_from_slice(&1920_u32.to_be_bytes());
+    let cfg = json!({"local_slot":true,"vision_engine":"remote","image_max_edge":640});
+    assert!(wide_png(&cfg, &img));
+    assert!(!wide_png(&json!({"local_slot":false}), &img));
+    assert_eq!(
+        heading("图片文字 · 7 | PaperBox & private_name\n其他内容").as_deref(),
+        Some("PaperBox")
+    );
+    for s in [
+        "图片文字 · me@example.org",
+        "图片文字 · 192.168.0.1/home",
+        "图片文字 · 登录名 PrivateName",
+        "图片文字 · Token_abcdef",
+        "图片文字 · 123\nExample",
+    ] {
+        assert_eq!(heading(s), None);
+    }
+}
+
 pub(crate) async fn ocr(bytes: &[u8]) -> Result<String, String> {
     static JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     let _permit = JOBS
@@ -163,13 +247,14 @@ pub(super) fn upload(p: &Value) -> Result<Value, String> {
     save(&root, &mut db, &chat, &bytes)
 }
 fn save(root: &Path, db: &mut Connection, chat: &str, bytes: &[u8]) -> Result<Value, String> {
-    persist(root, db, chat, bytes, None)
+    persist(root, db, chat, bytes, None, ("", None))
 }
 
 pub(super) fn captured(
     chat: &str,
     image: &super::capture::Photo,
     bytes: &[u8],
+    rows: (&str, Option<&str>),
 ) -> Result<Value, String> {
     let root = crate::runtime();
     let mut db = Connection::open_with_flags(
@@ -178,7 +263,7 @@ pub(super) fn captured(
     )
     .map_err(|_| "群组目录尚未就绪")?;
     db.busy_timeout(Duration::from_secs(2)).map_err(db_err)?;
-    persist(&root, &mut db, chat, bytes, Some(image))
+    persist(&root, &mut db, chat, bytes, Some(image), rows)
 }
 
 // A real-time capture and an independently verified history row have
@@ -234,6 +319,7 @@ fn persist(
     chat: &str,
     bytes: &[u8],
     image: Option<&super::capture::Photo>,
+    rows: (&str, Option<&str>),
 ) -> Result<Value, String> {
     let (mime, ext) = limits(bytes)?;
     let tx = db
@@ -255,13 +341,18 @@ fn persist(
     let ts = image.map_or_else(|| chrono::Utc::now().timestamp(), |img| img.seen);
     let n = if let Some(img)=image {
         let history=img.fingerprint.starts_with("history_");
-        // Serialize both directions of the race. A live event can arrive
-        // while the historical worker is between export and persistence.
+        // Recovery can win the race with live export. A second upload of
+        // identical bytes by the same person is still a new message. Only
+        // merge a live capture with the original or verified shifted row.
+        let history_id = |id:&str| format!("wechat_{}",history::fingerprint(&title,id));
+        let primary=history_id(rows.0);
+        let shifted=rows.1.map(history_id);
         let prior=tx.query_row("SELECT m.message_uid, m.sender_display_name, m.content_sha256, mm.media_path
             FROM messages m LEFT JOIN message_media mm ON m.message_uid=mm.message_uid AND m.chat_username=mm.chat_username AND mm.status='ready' AND mm.media_type='image'
             WHERE m.chat_username=?1 AND m.source_message_db='wechat_capture' AND m.type_label='image' AND (m.message_uid=?2 OR
-            ((?6 OR m.message_table='gallery_history') AND m.content_sha256=?3 AND m.sender_display_name=?4 AND m.create_time BETWEEN ?5-120 AND ?5+120))
-            ORDER BY m.message_uid=?2 DESC, ABS(m.create_time-?5),m.message_uid LIMIT 1",params![chat,uid,sha,img.sender,ts,history],|r|Ok((txt(r,0),txt(r,1),txt(r,2),txt(r,3)))).optional().map_err(db_err)?;
+            ((?6 OR (m.message_table='gallery_history' AND m.message_uid IN (?7,?8)))
+             AND m.content_sha256=?3 AND m.sender_display_name=?4 AND m.create_time BETWEEN ?5-120 AND ?5+120))
+            ORDER BY m.message_uid=?2 DESC, ABS(m.create_time-?5),m.message_uid LIMIT 1",params![chat,uid,sha,img.sender,ts,history,primary,shifted],|r|Ok((txt(r,0),txt(r,1),txt(r,2),txt(r,3)))).optional().map_err(db_err)?;
         if let Some((previous,author,hash,file))=prior{
             if author!=img.sender || hash!=sha || !valid_original(root,&file,&hash){
                 return Err("已有照片的归属、文件或摘要不一致，未覆盖".into())
@@ -547,16 +638,17 @@ mod tests {
             [&a],
         )
         .unwrap();
-        assert!(persist(root.path(), &mut db, &a, &png, Some(&image)).is_err());
+        let row = ("rc_a", None);
+        assert!(persist(root.path(), &mut db, &a, &png, Some(&image), row).is_err());
         db.execute("DELETE FROM chat_members WHERE member_username='two'", [])
             .unwrap();
-        assert!(persist(root.path(), &mut db, &b, &png, Some(&image)).is_err());
+        assert!(persist(root.path(), &mut db, &b, &png, Some(&image), row).is_err());
         let manual = save(root.path(), &mut db, &a, &png).unwrap();
-        let saved = persist(root.path(), &mut db, &a, &png, Some(&image)).unwrap();
+        let saved = persist(root.path(), &mut db, &a, &png, Some(&image), row).unwrap();
         assert_ne!(manual["message_uid"], saved["message_uid"]);
         assert_eq!(saved["message_uid"], image.uid());
         assert_eq!(
-            persist(root.path(), &mut db, &a, &png, Some(&image)).unwrap()["duplicate"],
+            persist(root.path(), &mut db, &a, &png, Some(&image), row).unwrap()["duplicate"],
             true
         );
         assert_eq!(
@@ -594,9 +686,11 @@ mod tests {
             fingerprint: "live".into(),
             anchor: String::new(),
         };
-        let live = persist(root.path(), &mut db, &a, &png, Some(&img)).unwrap();
-        img.fingerprint = "history_1".into();
-        let same = persist(root.path(), &mut db, &a, &png, Some(&img)).unwrap();
+        let one = ("rc_a", None);
+        let two = ("rc_b", None);
+        let live = persist(root.path(), &mut db, &a, &png, Some(&img), one).unwrap();
+        img.fingerprint = history::fingerprint("A", one.0);
+        let same = persist(root.path(), &mut db, &a, &png, Some(&img), one).unwrap();
         assert_eq!(same["message_uid"], live["message_uid"]);
         assert_eq!(same["duplicate"], true);
         assert_eq!(
@@ -606,29 +700,53 @@ mod tests {
         assert!(verified_history(root.path(), &db, "other", &img.uid())
             .unwrap()
             .is_none());
-        img.fingerprint = "history_2".into();
+        img.fingerprint = history::fingerprint("A", two.0);
         img.seen = 1200;
-        let new = persist(root.path(), &mut db, &a, &png, Some(&img)).unwrap();
+        let new = persist(root.path(), &mut db, &a, &png, Some(&img), two).unwrap();
         assert_eq!(new["duplicate"], false);
         assert_eq!(
-            persist(root.path(), &mut db, &a, &png, Some(&img)).unwrap()["duplicate"],
+            persist(root.path(), &mut db, &a, &png, Some(&img), two).unwrap()["duplicate"],
             true
         );
         assert!(recent_within(&db, &a, "甲", 1210, 120).unwrap().is_empty());
         let historical_id = img.uid();
         img.fingerprint = "live_after_history".into();
-        let shared = persist(root.path(), &mut db, &a, &png, Some(&img)).unwrap();
+        let shared = persist(root.path(), &mut db, &a, &png, Some(&img), two).unwrap();
         assert_eq!(shared["duplicate"], true);
         assert_eq!(shared["message_uid"], historical_id);
-        img.fingerprint = "history_2".into();
+        let shifted = persist(
+            root.path(),
+            &mut db,
+            &a,
+            &png,
+            Some(&img),
+            ("rc_shifted", Some(two.0)),
+        )
+        .unwrap();
+        assert_eq!(shifted["message_uid"], historical_id);
+        img.fingerprint = history::fingerprint("A", two.0);
         img.sender = "乙".into();
-        assert!(persist(root.path(), &mut db, &a, &png, Some(&img)).is_err());
+        assert!(persist(root.path(), &mut db, &a, &png, Some(&img), two).is_err());
         assert_eq!(
             db.query_row("SELECT COUNT(*) FROM message_media", [], |r| r
                 .get::<_, i64>(0))
                 .unwrap(),
             2
         );
+        // A genuine re-send within the old +/-120s window must own a
+        // fresh UID, including when the earlier analysis failed.
+        for (id, who) in [("rc_c", "甲"), ("rc_d", "甲"), ("rc_e", "乙")] {
+            img.seen += 1;
+            img.fingerprint = id.to_owned();
+            img.sender = who.to_owned();
+            let fresh = persist(root.path(), &mut db, &a, &png, Some(&img), (id, None)).unwrap();
+            assert_eq!(fresh["message_uid"], img.uid());
+            assert_eq!(fresh["duplicate"], false);
+            assert_eq!(
+                verified_history(root.path(), &db, &a, &img.uid()).unwrap(),
+                Some((img.uid(), who.to_owned()))
+            );
+        }
     }
     #[test]
     fn image_author_timing_and_group_are_all_required() {

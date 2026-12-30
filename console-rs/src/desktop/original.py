@@ -89,9 +89,16 @@ def historical_index(messages, proof):
     check(len(target) == 4 and target[2] >= 180 and target[3] >= 72)
     check(0 < messages.get_child_count() <= 512)
     rows = [messages.get_child_at_index(i) for i in range(messages.get_child_count())]
-    hits = [i for i, row in enumerate(rows)
-            if row and row.get_role_name() == "list item" and showing(row)
-            and rect(row) == target and exact_name(row.get_name(), proof)]
+    candidates = [i for i, row in enumerate(rows)
+                  if row and row.get_role_name() == "list item" and showing(row)
+                  and exact_name(row.get_name(), proof)]
+    hits = [i for i in candidates if rect(rows[i]) == target]
+    # A resized thumbnail or an incoming text can move an otherwise intact
+    # row. Never click its old position or substitute a new position here.
+    # Ask the controller for fresh author, window and neighbour evidence.
+    moved = not hits and len(candidates) == 1
+    if moved:
+        hits = candidates
     check(len(hits) == 1)
     index, = hits
     for key, offset in (("previous", -1), ("next", 1)):
@@ -101,6 +108,10 @@ def historical_index(messages, proof):
         item = rows[index + offset]
         check(item and showing(item) and item.get_role_name() == "list item")
         check(digest(item.get_name().replace("\r\n", "\n")) == proof[key])
+    if moved:
+        _, _, w, h = rect(rows[index])
+        check(w >= 180 and h >= (144 if proof.get("quoted") else 72), "loading")
+        raise ValueError("reflow")
     return index
 
 
@@ -155,7 +166,8 @@ def pinned(window, group, sender, timestamp, anchor):
         # 153px is the observed short photo + quote. Keep the entire row
         # visible and reserve its lower portion for the inline quotation.
         # Never slide the probe down towards the quotation to rescue a crop.
-        check((x, y, w, h) == tuple(proof["rect"]) and h >= 144)
+        check((x, y, w, h) == tuple(proof["rect"]))
+        check(h >= 144, "loading")
         check(all(inside(box, x, y) and inside(box, x+w-1, y+h-1)
                   for box in (messages, window)))
         at = (x+85, y+60)
@@ -189,9 +201,10 @@ def press(node):
 def photo_option(menu):
     items = list(controls(menu))
     choices = named(items, ["menu item"], SAVE_NAMES)
+    check(not named(items, ["menu item"], ["撤回", "Recall"]), "changed")
     check(len(choices) == 1 and named(items, ["menu item"], ["编辑", "Edit"])
           and named(items, ["menu item"], ["用窗口打开", "Open in New Window"]), "menu")
-    check(not named(items, ["menu item"], ["撤回", "Recall"]), "changed")
+    check(choices[0].get_state_set().contains(A.StateType.ENABLED), "loading")
     return choices[0]
 
 
@@ -277,8 +290,9 @@ def save(app, window, scope, selection, directory, limit):
         check(all(n.get_role_name() == "frame" and rect(n)[2:] != (420, 130)
                   for n in before if showing(n)), "popup")
         A.generate_mouse_event(*point, "abs")
-        if scope[2] == "history" and json.loads(scope[3]).get("quoted") is True:
-            check(pinned(window, *scope) == selection)
+        # Hovering or decoding a thumbnail can reflow the list. Re-read
+        # every target before opening a context menu, including plain images.
+        check(pinned(window, *scope) == selection)
         A.generate_mouse_event(*point, "b3c")
         menu = popup(app, "popup menu")
         option = photo_option(menu)
@@ -325,7 +339,8 @@ def save(app, window, scope, selection, directory, limit):
         with os.fdopen(os.open(target, os.O_RDONLY | os.O_NOFOLLOW), "rb") as image:
             info = os.fstat(image.fileno())
             check(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1, "file")
-            check(20 <= info.st_size <= limit, "limit")
+            check(info.st_size <= limit, "limit")
+            check(info.st_size >= 20, "loading")
             data = image.read(limit+1)
             check(len(data) == info.st_size and os.fstat(image.fileno()).st_size == info.st_size, "file")
         return data
@@ -368,6 +383,6 @@ if __name__ == "__main__":
         run()
     except Exception as error:
         code = str(error) if type(error) is ValueError else ""
-        if code not in ("changed","menu","popup","dialog","control","format","file","limit"):
+        if code not in ("changed","reflow","loading","menu","popup","dialog","control","format","file","limit"):
             code = "unavailable"
         sys.stdout.write(code)

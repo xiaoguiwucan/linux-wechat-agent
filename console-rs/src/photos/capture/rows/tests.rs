@@ -32,6 +32,116 @@ fn receipt(frame: &Value, index: usize, uid: &str) -> Receipt {
 }
 
 #[test]
+fn plain_photo_reflow_then_question_and_bare_mention_keep_one_verified_claim() {
+    let mut frame = snapshot();
+    let question = frame["messages"].as_array_mut().unwrap().pop().unwrap();
+    let clock = &question["time"];
+    frame["messages"][2] = json!({"kind":"image","image_candidate":true,
+        "text":"[图片]","time":clock,"sender":"甲"});
+    let key = (sv(&frame, "active"), "甲".to_owned());
+    let mut states = Ledger::new();
+    let (photo, pin) = observe_claim(&mut states, &frame).unwrap();
+    let id = photo.uid();
+    let start = Instant::now() - Duration::from_millis(6619);
+    let state = states.get_mut(&key).unwrap();
+    state.updated = Some(start);
+    state.retries_left = Some(2);
+    let elapsed = |ms: u64| start + Duration::from_millis(ms);
+    // Focus crops the older row, leaving only the earlier text quote.
+    frame["messages"].as_array_mut().unwrap().remove(0);
+    assert_eq!(pin.locate(&photo, &frame), Some(1));
+    assert!(observe_claim(&mut states, &frame).is_none());
+    assert_eq!(states[&key].id, id);
+    let failure = "原图位置或邻近消息变化，等待重新核验";
+    assert_eq!(capture_reason(failure), failure);
+    assert!(temporary(failure) && temporary("微信原图仍在加载"));
+    assert_eq!(capture_reason("群窗已更换"), "群窗已更换");
+    assert!(!capture_reason("private/path.jpg").contains("private"));
+    finish(&mut states, &key, &id, Some(failure.into()));
+    assert!(register_frame(&mut states, &frame).is_none());
+    assert_eq!(states[&key].retries_left, Some(2));
+    frame["messages"][1] = json!({"kind":"text","text":"图片","image_candidate":true});
+    frame["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"kind":"text","sender":"甲","time":clock,"text":"这是啥啊"}));
+    let pause = retry_delay(failure, 0, 2, elapsed(1418) - start).unwrap();
+    assert!(elapsed(1418) + pause < elapsed(2749));
+    assert!(retry_delay(failure, 2, 2, elapsed(2749) - start).is_none());
+    assert!(retry_delay(failure, 1, 2, Duration::from_millis(11500)).is_none());
+    assert!(retry_delay(
+        "群、作者或图片行已变化，已丢弃",
+        0,
+        2,
+        elapsed(1418) - start
+    )
+    .is_none());
+    states
+        .get_mut(&key)
+        .unwrap()
+        .source
+        .as_mut()
+        .unwrap()
+        .0
+        .seen -= (elapsed(2749) - start).as_secs() as i64;
+    for (k, v) in [
+        ("window_id", json!(11)),
+        ("members", json!(31)),
+        ("active", json!("其他群")),
+    ] {
+        let mut other = frame.clone();
+        other[k] = v;
+        assert!(retry_claim(&mut states, &other).is_none());
+    }
+    let mut other = frame.clone();
+    other["messages"][0]["quoted_target"] = json!("乙");
+    assert!(retry_claim(&mut states, &other).is_none());
+    other = frame.clone();
+    other["messages"][1]["sender"] = json!("乙");
+    assert!(retry_claim(&mut states, &other).is_none());
+    let (mut original, _) = observe_claim(&mut states, &frame).unwrap();
+    assert_eq!(original.uid(), id);
+    assert_eq!(states[&key].retries_left, Some(1));
+    assert!(observe_claim(&mut states, &frame).is_none());
+    frame["messages"][2]["sender"] = json!("");
+    frame["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"kind":"text","sender":"甲","time":clock,"text":"@青禾3号"}));
+    original.seen -= (elapsed(6619) - elapsed(2749)).as_secs() as i64;
+    assert_eq!(pin.locate(&original, &frame), Some(1));
+    assert_eq!(owner(&mut states, &frame, 1), Some("甲".to_owned()));
+    let saved = receipt(&frame, 1, "wechat_new");
+    assert!(tail_result(&states, &saved.row, &frame, 1, "甲").is_err());
+    assert!(tail_result(&states, &saved.row, &frame, 1, "乙").is_err());
+    saved.latest(&mut states, &frame, 1);
+    assert_eq!(states[&key].shared_original.as_deref(), Some("wechat_new"));
+    finish(&mut states, &key, &id, None);
+    assert_eq!(
+        tail_result(&states, &saved.row, &frame, 1, "甲").unwrap(),
+        Some("wechat_new".to_owned())
+    );
+    assert!(observe_claim(&mut states, &frame).is_none());
+}
+
+#[tokio::test]
+async fn changed_row_id_does_not_allow_parallel_exports_for_one_author() {
+    let frame = snapshot();
+    let row = Row::read(&frame, 2).unwrap();
+    let photo = row.photo("甲");
+    let _first = export_gate(&photo).await;
+    let mut shifted = row.clone();
+    shifted.id = "new_clock".into();
+    let delayed = shifted.photo("甲");
+    let gated = |photo: &Photo| gate((photo.title.clone(), format!("sender/{}", photo.sender)));
+    assert!(gated(&delayed).try_lock().is_err());
+    assert!(gated(&shifted.photo("乙")).try_lock().is_ok());
+    shifted.title = "其他群".into();
+    assert!(gated(&shifted.photo("甲")).try_lock().is_ok());
+    assert!(gate(row.key()).try_lock().is_ok());
+}
+
+#[test]
 fn image_after_echo_survives_cropped_top_and_later_video() {
     let frame = snapshot();
     let r = receipt(&frame, 2, "first");

@@ -18,38 +18,39 @@ pub(super) fn expects_image(rule: &Rule, body: &str) -> bool {
     Options::enabled(rule)
         && rule.policy["image_capture"] == true
         && !crate::photos::previous_reference(body)
-        && [
-            "这是啥",
-            "这啥",
-            "这是什么",
-            "这个是什么",
-            "这个是啥",
-            "这是个什么",
-            "这是个啥",
-            "哪种",
-            "看看这个",
-            "看一下这个",
-            "这张",
-            "图片",
-            "看图",
-            "识图",
-            "照片",
-            "这只",
-            "图里",
-            "图中",
-            "什么动物",
-            "啥动物",
-            "什么品种",
-            "图上",
-            "这图",
-            "下图",
-            "截图",
-            "发张图",
-            "发个图",
-            "看这个图",
-        ]
-        .iter()
-        .any(|word| body.contains(word))
+        && (crate::conversation::picture_prompt(body)
+            || [
+                "这是啥",
+                "这啥",
+                "这是什么",
+                "这个是什么",
+                "这个是啥",
+                "这是个什么",
+                "这是个啥",
+                "哪种",
+                "看看这个",
+                "看一下这个",
+                "这张",
+                "图片",
+                "看图",
+                "识图",
+                "照片",
+                "这只",
+                "图里",
+                "图中",
+                "什么动物",
+                "啥动物",
+                "什么品种",
+                "图上",
+                "这图",
+                "下图",
+                "截图",
+                "发张图",
+                "发个图",
+                "看这个图",
+            ]
+            .iter()
+            .any(|word| body.contains(word)))
 }
 /// The merger has already bound this one photo to a single sender. A
 /// caption, a bare image or a third-party mention is not a request.
@@ -70,6 +71,9 @@ pub(crate) fn photo_question(rule: &Rule, row: &Value) -> bool {
     rule.policy["image_casual"] != false && asks_about_picture(body)
 }
 pub(crate) fn asks_about_picture(body: &str) -> bool {
+    if crate::conversation::picture_prompt(body) {
+        return true;
+    }
     let contains = |words: &[&str]| words.iter().any(|word| body.contains(word));
     contains(&[
         "这是啥",
@@ -729,6 +733,35 @@ mod question_tests {
             newest,
         };
         (r, frame, turn, images)
+    }
+
+    #[test]
+    fn colloquial_photo_requests_use_the_same_language_before_and_after_author_checks() {
+        let (mut r, _, _, _) = pending_photo();
+        let mut row = json!({"sender":"青鸟","image_context":{"sender":"青鸟","uid":"rc_example"}});
+        for question in [
+            "这是啥啊",
+            "这是啥图啊描述下",
+            "帮我描述一下这张图片",
+            "图里有什么？简单说说",
+            "这是什么",
+            "这个是啥",
+            "看这是啥",
+            "这款是什么牌子",
+            "这张图上写的啥",
+        ] {
+            row["text"] = json!(question);
+            assert!(expects_image(&r, question), "{question}");
+            assert!(asks_about_picture(question), "{question}");
+            assert_eq!(question_lookback(&r, question), Duration::from_secs(30));
+            assert!(photo_question(&r, &row), "{question}");
+            row["image_context"]["sender"] = json!("白鹭");
+            assert!(!photo_question(&r, &row));
+            row["image_context"]["sender"] = json!("青鸟");
+        }
+        r.policy["image_capture"] = json!(false);
+        assert!(!expects_image(&r, "这是啥啊"));
+        assert!(!photo_question(&r, &row));
     }
 
     #[test]

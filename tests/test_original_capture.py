@@ -220,6 +220,44 @@ class QuotedImageTests(unittest.TestCase):
                       (*names, "撤回"), (*names, "另存为…")):
             with self.assertRaises(ValueError):
                 self.option(menu(*items))
+        loading = menu(*names)
+        loading.items[-1].get_state_set = lambda: Namespace(contains=lambda state: state != 2)
+        with self.assertRaisesRegex(ValueError, "^loading$"):
+            self.option(loading)
+        loading.items.append(Node("menu item", "撤回"))
+        with self.assertRaisesRegex(ValueError, "^changed$"):
+            self.option(loading)
+
+    def test_ordinary_reflow_requires_a_new_row_proof_not_a_neighbor_guess(self):
+        self.row.name = "图片"
+        self.proof.pop("quoted")
+        self.proof["name"] = self.digest(self.row.name)
+        self.row.rect.height = 52
+        with self.assertRaisesRegex(ValueError, "^loading$"):
+            self.select()
+        self.row.rect.height = 153
+        self.row.rect.y = 548
+        self.messages.items.append(Node("list item", "这是啥啊", rect=(409, 701, 2342, 61)))
+        with self.assertRaisesRegex(ValueError, "^reflow$"):
+            self.select()
+        self.previous.name = "其他人的前文"
+        with self.assertRaisesRegex(ValueError, "^changed$"):
+            self.select()
+        self.previous.name = "前文"
+        self.proof.update(rect=[409, 548, 2342, 153], next=self.digest("这是啥啊"))
+        self.assertEqual(self.select(), ((494, 608), 1))
+        self.row.rect.y -= 20
+        self.messages.items.append(Node("list item", "图片", rect=(409, 721, 2342, 90)))
+        with self.assertRaisesRegex(ValueError, "^changed$"):
+            self.select()
+
+    def test_moved_quoted_image_never_reuses_the_old_click_or_another_quote(self):
+        self.row.rect.y -= 20
+        with self.assertRaisesRegex(ValueError, "^reflow$"):
+            self.select()
+        self.row.name = self.raw.replace("乙", "丙")
+        with self.assertRaisesRegex(ValueError, "^changed$"):
+            self.select()
 
 
 @unittest.skipUnless(hasattr(os, "O_NOFOLLOW"), "Linux native save path")

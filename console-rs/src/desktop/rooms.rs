@@ -443,38 +443,106 @@ impl Desktop {
     }
 }
 
+// A normal poll may only attest the existing text-before-photo case.
+// The scheduler can additionally attest a small, proven newly appended
+// suffix. A divider time on a non-tail row is not the time it arrived.
+fn mention_rows(frame: &Value, rule: &Rule, added: Option<usize>) -> Vec<usize> {
+    let Some(rows) = frame["messages"].as_array().filter(|a| a.len() >= 2) else {
+        return vec![];
+    };
+    let end = rows.len() - 1;
+    let last = &rows[end];
+    if frame["active"] != rule.chat
+        || rule.chat.is_empty()
+        || rule.self_name.trim().is_empty()
+        || frame["window_id"].as_u64().is_none()
+        || frame["members"].as_u64().is_none()
+        || frame["desktop_read_only"] == true
+        || !(frame["detached_verified"] == true
+            || frame["focused"] == true && frame["editable"] == true)
+        || ["group", "logged_in", "verified"]
+            .iter()
+            .any(|k| frame[*k] != true)
+        || ["draft", "panel_open", "popup", "searching"]
+            .iter()
+            .any(|k| frame[*k] != false)
+        || !crate::multichat::recent_clock(text(last, "time"))
+        || !(frame["verified_authors"].is_null() || frame["verified_authors"].is_object())
+    {
+        return vec![];
+    }
+    let count = match added {
+        Some(n) if rule.mode == "auto" && (2..=rows.len().min(24)).contains(&n) => n,
+        None if last["kind"] == "image" && !text(last, "sender").is_empty() => 2,
+        _ => return vec![],
+    };
+    (rows.len() - count..end)
+        .rev()
+        .filter(|&i| {
+            let a = &rows[i];
+            let body = text(a, "text");
+            a["kind"] == "text"
+                && a["own"] != true
+                && text(a, "sender").is_empty()
+                && a["image_candidate"] != true
+                && (crate::conversation::quotes_self(a, &rule.self_name)
+                    || (a["quoted_target"].is_null()
+                        && a["quote_text"].is_null()
+                        && body.contains(['@', '＠'])
+                        && crate::conversation::bound_mention(body, &rule.self_name)))
+                && frame["verified_authors"].get(i.to_string()).is_none()
+                && (added.is_some()
+                    || text(a, "time").is_empty()
+                    || crate::multichat::recent_clock(text(a, "time")))
+                && !body.chars().any(char::is_control)
+                && rows.iter().filter(|v| v["text"] == body).count() == 1
+        })
+        .take(2)
+        .collect()
+}
+
+impl Desktop {
+    /// `added` includes the current tail, not previously visible history.
+    /// Do not queue behind a send/export or interrupt a card while removing it.
+    pub(crate) async fn attest_mentions(&self, frame: &mut Value, rule: &Rule, added: usize) {
+        let start = Instant::now();
+        for i in mention_rows(frame, rule, Some(added)) {
+            if start.elapsed() > Duration::from_millis(850) {
+                break;
+            }
+            let Ok(_lease) = self.lock.try_write() else {
+                break;
+            };
+            let Ok(ep) = self.endpoint() else { break };
+            ep.attest_row(frame, rule, i).await;
+        }
+    }
+}
+
 impl Endpoint {
+    async fn attest(&self, frame: &mut Value, r: &Rule) {
+        for i in mention_rows(frame, r, None) {
+            self.attest_row(frame, r, i).await;
+        }
+    }
+
     // Only a natively attested card can supply a missing author. Never type
     // or submit anything during this check. Keep the transcript immutable.
-    async fn attest(&self, frame: &mut Value, r: &Rule) {
-        if frame["draft"] != false
-            || frame["panel_open"] != false
-            || frame["popup"] != false
-            || frame["verified"] != true
-            || frame["searching"] != false
-        {
-            return;
-        }
-        let Some(rows) = frame["messages"].as_array().filter(|a| a.len() >= 2) else {
-            return;
-        };
-        let i = rows.len() - 2;
-        let (a, b) = (&rows[i], &rows[i + 1]);
-        let body = text(a, "text");
-        let sender = text(b, "sender");
-        if b["kind"] != "image"
-            || sender.is_empty()
-            || a["kind"] != "text"
-            || !text(a, "sender").is_empty()
-            || r.self_name.is_empty()
-            || !crate::conversation::bound_mention(body, &r.self_name)
-            || !crate::multichat::recent_clock(text(b, "time"))
-            || (!text(a, "time").is_empty() && !crate::multichat::recent_clock(text(a, "time")))
-            || rows.iter().filter(|v| v["text"] == body).count() != 1
-        {
-            return;
-        }
-        let key = format!("check/{}/{}", revision(frame), text(b, "time"));
+    async fn attest_row(&self, frame: &mut Value, r: &Rule, i: usize) {
+        let rows = &frame["messages"];
+        let body = text(&rows[i], "text");
+        let clock = rows
+            .as_array()
+            .and_then(|rows| rows.last())
+            .map(|row| text(row, "time"))
+            .unwrap_or_default();
+        let key = format!(
+            "check/{}/{clock}/{}",
+            revision(frame),
+            crate::store::hash(
+                &json!([body, rows[i]["quoted_target"], rows[i]["quote_text"]]).to_string()
+            )
+        );
         if !permit(key, 150) {
             return;
         }
@@ -485,7 +553,17 @@ impl Endpoint {
             let pin = &f.window;
             let check = |cur: &Frame| -> R<()> {
                 cur.require_group(&r.chat)?;
-                if cur.summary()["messages"] != frame["messages"] {
+                let live = cur.summary();
+                if live["window_id"] != frame["window_id"]
+                    || live["members"] != frame["members"]
+                    || live["panel_open"] != false
+                    || live["detached_verified"] != frame["detached_verified"]
+                {
+                    return Err("群窗或群信息已变化".into());
+                }
+                // The quote bar can hide earlier rows. Always remove our
+                // unchanged card before comparing the restored transcript.
+                if live["messages"] != frame["messages"] && cur.author_of_card(body).is_none() {
                     return Err("消息已变化".into());
                 }
                 Ok(())
@@ -493,7 +571,7 @@ impl Endpoint {
             check(&f)?;
             f.require_empty()?;
             let q = Quote {
-                sender: sender.into(),
+                sender: String::new(),
                 text: body.into(),
             };
             let opened = self.open_card(pin, &q, &check, true).await?;
@@ -508,11 +586,27 @@ impl Endpoint {
             }
             let point = card.remove_point().ok_or("引用栏已变化")?;
             self.tool(pin, "click", json!({"at":point})).await?;
-            sleep(Duration::from_millis(80)).await;
-            let done = self.frame(Some(pin)).await?;
-            check(&done)?;
-            done.require_empty()?;
-            Ok::<_, String>(author)
+            for delay in [80, 140, 220] {
+                sleep(Duration::from_millis(delay)).await;
+                let done = self.frame(Some(pin)).await?;
+                done.require_group(&r.chat)?;
+                if done.require_empty().is_ok() && check(&done).is_ok() {
+                    if author.trim() != author
+                        || author.chars().count() > 128
+                        || author.chars().any(char::is_control)
+                        || author.contains(['@', '＠'])
+                        || author.eq_ignore_ascii_case(&r.self_name)
+                        || matches!(
+                            author.to_ascii_lowercase().as_str(),
+                            "我" | "自己" | "me" | "you" | "系统消息" | "未知成员"
+                        )
+                    {
+                        return Err("引用作者不明确或为当前帐号".into());
+                    }
+                    return Ok::<_, String>(author);
+                }
+            }
+            Err("移除引用后未能复核群消息".into())
         }
         .await;
         if let Ok(author) = result {

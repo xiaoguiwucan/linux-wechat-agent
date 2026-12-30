@@ -471,7 +471,7 @@ struct Message {
     sender: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     quoted_target: Option<String>,
-    #[serde(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     quote_text: Option<String>,
     // A native mention of this account requires evidence from this exact row
     // and this snapshot's selected session. Never reuse a previous badge.
@@ -569,22 +569,54 @@ fn quoted(raw: &str) -> Option<(&str, &str)> {
 fn quotation(raw: &str) -> Option<(&str, &str, &str)> {
     let (first, quoted) = raw.split_once('\n')?;
     let body = first.strip_suffix('\r').unwrap_or(first);
+    if body.trim().is_empty() || !single_line(body) || !single_line(quoted) {
+        return None;
+    }
+    let (target, snippet) = quote_payload(quoted)?;
+    Some((body, target, snippet))
+}
+
+fn quote_payload(quoted: &str) -> Option<(&str, &str)> {
     let quote = quoted.strip_prefix("引用 ")?;
-    let (target, snippet) = quote
-        .split_once(" 的消息 : ")
-        .or_else(|| quote.split_once(" 的消息 ： "))?;
-    let target = target.trim();
-    if body.trim().is_empty()
-        || !single_line(body)
-        || !single_line(quote)
-        || snippet.trim().is_empty()
+    let (target, snippet) = [" 的消息 : ", " 的消息 ： "]
+        .iter()
+        .filter_map(|sep| quote.split_once(sep))
+        .min_by_key(|(target, _)| target.len())?;
+    if snippet.trim().is_empty()
+        || !single_line(target)
+        || target.trim() != target
+        || target.chars().any(char::is_control)
         || target.chars().count() > 128
         || !valid_sender(target)
         || target.contains(['@', '＠'])
     {
         return None;
     }
-    Some((body, target, snippet))
+    Some((target, snippet))
+}
+
+/// The private scheduler needs exact text to distinguish two otherwise
+/// identical quoted turns. Keep the public live/open payload free of it.
+pub(crate) fn redact_quote_text(frame: &mut Value) {
+    if let Some(rows) = frame.get_mut("messages").and_then(Value::as_array_mut) {
+        for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+            row.remove("quote_text");
+        }
+    }
+    if let Some(sessions) = frame.get_mut("sessions").and_then(Value::as_array_mut) {
+        for session in sessions {
+            if let Some(preview) = session.get_mut("preview") {
+                if let Some((body, _, _)) = preview.as_str().and_then(quotation) {
+                    *preview = Value::from(body);
+                }
+            }
+        }
+    }
+    if let Some(rooms) = frame.get_mut("detached").and_then(Value::as_array_mut) {
+        for room in rooms {
+            redact_quote_text(room);
+        }
+    }
 }
 fn valid_sender(name: &str) -> bool {
     !name.is_empty() && !name.contains([':', '：']) && !name.starts_with('[')

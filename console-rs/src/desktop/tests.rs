@@ -8,6 +8,7 @@ use axum::{
 };
 use std::sync::Mutex;
 
+mod attest;
 mod echo;
 mod followup_timing;
 mod multichat;
@@ -285,7 +286,11 @@ fn quoted_photo_uses_the_named_sidebar_author_and_exact_raw_control_hash() {
         assert_eq!(row["image_candidate"], true);
         assert_eq!(row["quoted_image_sha"], sha);
         assert_eq!(row["self_mention"], "");
-        assert!(row.get("quote_text").is_none());
+        assert_eq!(row["quote_text"], "早先文字");
+        assert!(crate::multichat::quoted_photo(row));
+        let mut public = summary.clone();
+        redact_quote_text(&mut public);
+        assert!(public["messages"][2].get("quote_text").is_none());
         assert!(row.get("photo_row").is_none());
         let proof = frame.photo_row(2).unwrap();
         assert_eq!(proof["quoted"], true);
@@ -684,6 +689,7 @@ struct Fake {
     after_return: std::collections::VecDeque<Option<Value>>,
     menu: Option<String>,
     selected_quote: Option<String>,
+    crop_quote: bool,
     wrong_author: bool,
     corrupt_echo: bool,
     actions: Vec<Value>,
@@ -770,6 +776,12 @@ async fn action(State(shared): State<Shared>, Json(action): Json<Value>) -> Json
             assert_eq!(action["arguments"]["at"], json!([404, 310]));
             let label = state.menu.take().unwrap();
             state.selected_quote = Some(label.clone());
+            if state.crop_quote {
+                state.tree["tree"]["children"][4]["children"]
+                    .as_array_mut()
+                    .unwrap()
+                    .remove(0);
+            }
             let nodes = state.tree["tree"]["children"].as_array_mut().unwrap();
             nodes.push(control("invalid", &label, geometry(300, 688, 100, 24)));
             nodes.push(control(
@@ -777,6 +789,18 @@ async fn action(State(shared): State<Shared>, Json(action): Json<Value>) -> Json
                 "删除引用消息",
                 geometry(404, 688, 16, 16),
             ));
+        }
+        Some("click")
+            if state.selected_quote.is_some() && action["arguments"]["at"] == json!([412, 696]) =>
+        {
+            state.selected_quote.take();
+            state.tree["tree"]["children"]
+                .as_array_mut()
+                .unwrap()
+                .truncate(6);
+            if let Some(next) = state.on_select.take() {
+                state.tree = next;
+            }
         }
         Some("click") => {
             if let Some(next) = state.on_select.take() {

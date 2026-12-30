@@ -244,6 +244,7 @@ pub(super) fn trusted(rule: &Rule, sender: &str) -> bool {
 fn mention(rule: &Rule, body: &str, row: &Value) -> bool {
     !text(row, "self_mention").is_empty()
         || crate::conversation::bound_mention(body, &rule.self_name)
+        || crate::conversation::quotes_self(row, &rule.self_name)
         || (rule.self_name.is_empty() && body.contains(['@', '＠']))
 }
 
