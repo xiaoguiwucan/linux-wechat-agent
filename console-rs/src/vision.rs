@@ -22,7 +22,10 @@ pub(crate) fn defaults(id: &str, config: &Value) -> Value {
         "room_isolation":true,"room_recovery_seconds":15,"recovery_pages":3,"feed_dedup_seconds":30,
         "natural_chat":true,"topic_interest":"","interest_bonus":12,"quiet_bonus":8,
         "topic_mode":"off","topic_gap_minutes":10,"topic_hourly_limit":5,"topic_repeat_minutes":30,
-        "topic_window_seconds":300,"topic_confidence_pct":75,"topic_pair_enabled":true,
+        "topic_window_seconds":300,"topic_confidence_pct":75,
+        "topic_dynamic_enabled":true,"topic_floor_pct":60,"topic_ceiling_pct":90,"topic_activity_pct":65,
+        "topic_interest_weight":10,"topic_learn_enabled":true,"topic_profile_days":7,
+        "topic_learn_min":2,"topic_preview_enabled":true,"topic_pair_enabled":true,
         "topic_text_enabled":true,"topic_image_enabled":true,"topic_article_enabled":true,"topic_folded_enabled":true,
         "quiet_minutes":30,"answered_penalty":20,
         "continuity_guard":true,"continuity_seconds":120,"semantic_followup":true,"casual_brevity":true,"recall_retries":2,"recall_retry_ms":80,"image_context_limit":3,"vision_fast":true,"vision_fast_tokens":64,"vision_priority":true,"vision_wait_seconds":45,"vision_slow_seconds":10,"missed_alerts":true,"reply_alert_seconds":45})
@@ -224,6 +227,15 @@ pub(crate) fn runtime_key(k: &str) -> bool {
             | "topic_repeat_minutes"
             | "topic_window_seconds"
             | "topic_confidence_pct"
+            | "topic_dynamic_enabled"
+            | "topic_floor_pct"
+            | "topic_ceiling_pct"
+            | "topic_activity_pct"
+            | "topic_interest_weight"
+            | "topic_learn_enabled"
+            | "topic_profile_days"
+            | "topic_learn_min"
+            | "topic_preview_enabled"
             | "topic_pair_enabled"
             | "topic_text_enabled"
             | "topic_image_enabled"
@@ -281,7 +293,6 @@ fn merge(policy: &mut Value, v: &Value) -> R<bool> {
     if !patch.is_object() || filter(patch) != *patch {
         return Err("只能在此修改本群的运行与接话参数".into());
     }
-    crate::store::validate_policy(patch)?;
     let mut next = policy.clone();
     if next.is_null() {
         next = json!({});
@@ -539,6 +550,30 @@ mod tests {
         assert!(crate::store::validate_policy(&p).is_ok());
         assert_eq!(p["quote_image"], true);
         assert_eq!(p["image_question_wait_ms"], 12000);
+    }
+
+    #[test]
+    fn partial_topic_changes_validate_merged_bounds_and_stay_scoped() {
+        let mut p = json!({"topic_floor_pct":55, "topic_ceiling_pct":58,"threshold":39});
+        let old = p.clone();
+        for patch in [
+            json!({"topic_floor_pct":59}),
+            json!({"topic_learn_min":1}),
+            json!({"topic_learn_enabled":0}),
+            json!({"topic_interest_weight":26}),
+            json!({"topic_activity_pct":101}),
+            json!({"topic_profile_days":31}),
+            json!({"topic_hourly_limit":6}),
+            json!({"topic_dynamic_enabled":"false"}),
+        ] {
+            assert!(merge(&mut p, &json!({"settings":patch,"expected":filter(&old)})).is_err());
+            assert_eq!(p, old);
+        }
+        assert!(merge(&mut p,&json!({"settings":{"topic_ceiling_pct":57,"topic_activity_pct":0,"topic_preview_enabled":false},"expected":filter(&old)})).unwrap());
+        assert_eq!(p["threshold"], 39);
+        assert_eq!(p["topic_floor_pct"], 55);
+        assert_eq!(p["topic_ceiling_pct"], 57);
+        assert_eq!(p["topic_preview_enabled"], false);
     }
 
     #[tokio::test]

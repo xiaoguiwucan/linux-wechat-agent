@@ -98,7 +98,7 @@ const keywords: Record<string, string> = {
   models: '大模型 API DeepSeek 密钥',
   settings: '夜间 自动登录 守护 重启',
   tools: '工具 搜索 联网 技能',
-  diagnostics: '诊断 原图 图片 视觉 召回 长期记忆 队列 异步 掉线 补收 接话习惯 兴趣 话题 引用 重试 隔离 去重 断线 重连',
+  diagnostics: '诊断 原图 图片 视觉 召回 长期记忆 队列 异步 掉线 补收 接话习惯 兴趣画像 跟话题 动态接话意愿 接话判断 候选句 引用 重试 隔离 去重 断线 重连',
   services: '诊断 健康 同步',
   traces: '追踪 跟踪 消息处理 流程 阶段 原图 耗时 错误 排查 多群 群窗口 监听',
 }

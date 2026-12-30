@@ -25,6 +25,7 @@ import { BUILTIN_LABELS } from './SkillStudio'
 import { healthLabel, type Readiness } from './SkillHealth'
 import './diagnostics.css'
 import { Recovery, useRecovery, phaseName } from './Recovery'
+import { TopicInsights } from './TopicInsights'
 
 type Field = boolean | string | number
 type Options = Record<string, Field>
@@ -113,6 +114,15 @@ const runtimeDefaults: Options = {
   topic_repeat_minutes: 30,
   topic_window_seconds: 300,
   topic_confidence_pct: 75,
+  topic_dynamic_enabled: true,
+  topic_activity_pct: 65,
+  topic_floor_pct: 60,
+  topic_ceiling_pct: 90,
+  topic_interest_weight: 10,
+  topic_learn_enabled: true,
+  topic_profile_days: 7,
+  topic_learn_min: 2,
+  topic_preview_enabled: true,
   topic_pair_enabled: true,
   topic_text_enabled: true,
   topic_image_enabled: true,
@@ -173,7 +183,13 @@ const preciseFields = {
   topic_hourly_limit: ['每小时上限', 1, 5, '次', 'habits', '本群最近一小时最多跟话题几次。'],
   topic_repeat_minutes: ['同话题间隔', 10, 120, '分钟', 'habits', '再次参与同一话题前至少等待多久。'],
   topic_window_seconds: ['话题回看时长', 60, 900, '秒', 'habits', '只参考本群这段时间内的公开发言。'],
-  topic_confidence_pct: ['最低置信度', 50, 95, '%', 'habits', '模型判断适合接话的把握低于此值时保持安静。'],
+  topic_confidence_pct: ['最低置信度', 50, 95, '%', 'habits', '动态模式以此为基础调整接话门槛。'],
+  topic_activity_pct: ['接话积极度', 0, 100, '%', 'habits', '越高越愿意参与公开讨论。'],
+  topic_floor_pct: ['门槛下限', 50, 95, '%', 'habits', '门槛最低可降至此值。'],
+  topic_ceiling_pct: ['门槛上限', 50, 95, '%', 'habits', '门槛最高可升至此值。'],
+  topic_interest_weight: ['兴趣权重', 0, 25, '点', 'habits', '兴趣匹配对动态门槛的影响。'],
+  topic_profile_days: ['学习天数', 1, 30, '天', 'habits', '使用本群近期的公开讨论。'],
+  topic_learn_min: ['最少提及', 2, 10, '次', 'habits', '独立提及次数不足时不纳入画像。'],
 } as const
 type PreciseField = keyof typeof preciseFields
 const topicModes = [
@@ -189,8 +205,13 @@ const topicSources = [
   ['topic_article_enabled', '文章'],
   ['topic_folded_enabled', '折叠消息'],
 ] as const
-const topicNumbers = new Set<string>([...topicLimits, ...topicCriteria])
-const topicOptions = new Set([...topicNumbers, 'topic_pair_enabled', ...topicSources.map(([key]) => key)])
+const dynamicFields = ['topic_activity_pct', 'topic_interest_weight', 'topic_floor_pct', 'topic_ceiling_pct'] as const
+const learningFields = ['topic_profile_days', 'topic_learn_min'] as const
+const topicNumbers = new Set<string>([...topicLimits, ...topicCriteria, ...dynamicFields, ...learningFields])
+const topicOptions = new Set([
+  ...topicNumbers, 'topic_pair_enabled', ...topicSources.map(([key]) => key),
+  'topic_dynamic_enabled', 'topic_learn_enabled', 'topic_preview_enabled',
+])
 
 // An old diagnostics response may still contain the previous cap. Preserve
 // its expected snapshot so the next edit can use the normal stale-write check.
@@ -353,7 +374,12 @@ export function Diagnostics({ notify }: { notify: Notify }) {
   const lowerLimit = hourlyLimit > 0 && hourlyLimit < Number(value('topic_hourly_limit'))
   // Disabled topic settings retain the saved limits. Hidden edits must
   // neither block saving a different field nor silently change this group.
-  const hiddenLimit = (key: string) => !followingTopics && topicOptions.has(key)
+  const dynamic = !!value('topic_dynamic_enabled')
+  const learning = !!value('topic_learn_enabled')
+  const hiddenLimit = (key: string) =>
+    (!followingTopics && topicOptions.has(key)) ||
+    (!dynamic && dynamicFields.some((k) => k === key)) ||
+    (!learning && learningFields.some((k) => k === key))
   const diff = Object.fromEntries(
     Object.entries(draft).filter(([k, v]) => !hiddenLimit(k) && (data?.settings[k] ?? runtimeDefaults[k]) !== v),
   )
@@ -379,7 +405,9 @@ export function Diagnostics({ notify }: { notify: Notify }) {
       }
     : invalidTopic
       ? { field: 'topic_interest', tab: 'habits', error: '偏好话题最多 160 字，不能包含空字符。' }
-      : undefined
+      : followingTopics && dynamic && Number(value('topic_floor_pct')) > Number(value('topic_ceiling_pct'))
+        ? { field: 'topic_floor_pct', tab: 'habits', error: '动态门槛下限不能高于上限。' }
+        : undefined
   const dirty = Object.keys(diff).length > 0
   const recovery = useRecovery(chat, tab === 'overview' || tab === 'recovery')
   const updated = useRef(false)
@@ -675,7 +703,7 @@ export function Diagnostics({ notify }: { notify: Notify }) {
               正在核对本群运行数据…
             </div>
           ))}
-        {data && ph && p && (
+        {data && data.chat === chat && ph && p && (
           <>
             {tab === 'overview' ? (
               <div className="dx-content">
@@ -960,7 +988,7 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                   </div>
                 )}
                 {tab === 'habits' && (
-                  <div className={'dx-columns dx-habits' + (followingTopics ? ' dx-following' : '')}>
+                  <div className="dx-columns dx-habits">
                     <div className="dx-topic">
                       <div className="dx-topic-head">
                         <h3 id="dx-topic-heading">
@@ -987,6 +1015,7 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                             ? '没人发新消息就不接话，不会定时主动发言。'
                             : '默认关闭。可先观察本群闲聊，再决定是否接话。'}
                       </small>
+                      {toggle('natural_chat', '自然参与群聊', '公开提问也会考虑兴趣、上次发言和已有回答。')}
                       {followingTopics && (
                         <>
                           <small className="dx-topic-status" data-tone={topicReady ? 'good' : 'warn'}>
@@ -999,6 +1028,20 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                               </button>
                             )}
                           </small>
+                          {toggle('topic_dynamic_enabled', '动态接话意愿')}
+                          {dynamic && (
+                            <details className="dx-tune">
+                              <summary>
+                                调整积极度与门槛
+                                <span>
+                                  {value('topic_activity_pct')}% · {value('topic_floor_pct')}–{value('topic_ceiling_pct')}%
+                                </span>
+                              </summary>
+                              <small>积极度越高越愿意接话。兴趣权重控制匹配话题时门槛的调整幅度。</small>
+                              <div className="dx-topic-limits dx-topic-criteria">{dynamicFields.map(precise)}</div>
+                            </details>
+                          )}
+                          {toggle('topic_preview_enabled', '记录候选句', '先拟一句，再判断是否值得发。关闭后仍会判断，后续不记录候选内容。')}
                           {toggle('topic_pair_enabled', '参与两位群友的公开讨论')}
                           <div className="dx-topic-sources" role="group" aria-label="跟话题的消息类型">
                             {topicSources.map(([key, label]) => toggle(key, label))}
@@ -1006,29 +1049,37 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                           <small>
                             只根据已核实的内容接话。仅有标题、缩略图或折叠预览时，不推测正文和图片细节。
                           </small>
-                          <div className="dx-topic-limits dx-topic-criteria">{topicCriteria.map(precise)}</div>
-                          <small>只参考回看时段内的公开发言。置信度越高，接话越谨慎。</small>
-                          <div className="dx-topic-limits">{topicLimits.map(precise)}</div>
+                          <details className="dx-tune">
+                            <summary>
+                              节奏与置信度
+                              <span>间隔 {value('topic_gap_minutes')} 分钟 · 基准 {value('topic_confidence_pct')}%</span>
+                            </summary>
+                            <small>
+                              {dynamic
+                                ? '以最低置信度为基准，结合群聊热度、兴趣和打扰风险调整门槛。'
+                                : '采用固定门槛，最低置信度越高，接话越谨慎。'}
+                            </small>
+                            <div className="dx-topic-limits dx-topic-criteria">{topicCriteria.map(precise)}</div>
+                            <div className="dx-topic-limits">{topicLimits.map(precise)}</div>
+                          </details>
                           <small>
                             必须用微信原生引用，无法确认原消息就不发。
                             {lowerLimit
-                              ? '本群主动接话每小时最多 ' + hourlyLimit + ' 次，仍以此为上限。'
-                              : '本群主动接话限额更低时按更低的执行。'}
-                            跟话题限制不影响 @ 本人和引用本人必回。
+                              ? '受本群策略限制，每小时最多 ' + hourlyLimit + ' 次。'
+                              : '主动接话每小时最多 ' + (value('topic_hourly_limit') || '—') + ' 次。'}
+                            @ 本人和引用本人必回，不受此限制。
                           </small>
                         </>
                       )}
                     </div>
-                    <div className="dx-participation">
-                      <h3>
-                        <MessagesSquare size={17} />
-                        什么时候接话
-                      </h3>
-                      {toggle(
-                        'natural_chat',
-                        '自然参与群聊',
-                        '默认开启。面对公开提问时，考虑兴趣、上次发言和已有回答。',
-                      )}
+                    <TopicInsights
+                      key={chat}
+                      chat={chat}
+                      preview={!!value('topic_preview_enabled') && data.settings.topic_preview_enabled !== false}
+                      learning={learning}
+                      topics={topics}
+                      onAdd={(next) => set('topic_interest', next)}
+                    >
                       <label className="dx-select" htmlFor="dx-topic_interest">
                         <span>
                           偏好话题 <small>{topicLength} / 160 字</small>
@@ -1044,9 +1095,33 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                           onChange={(e) => set('topic_interest', e.target.value)}
                         />
                         <small id="dx-topic-help">
-                          默认留空。每个词至少 2 字，用逗号、顿号、分号或换行分隔。
+                          每个词 2 至 24 字，用逗号、顿号、分号或换行分隔。
                         </small>
                       </label>
+                      {followingTopics && (
+                        <>
+                          {toggle('topic_learn_enabled', '自动学习本群兴趣')}
+                          {learning && (
+                            <details className="dx-tune">
+                              <summary>
+                                调整学习范围
+                                <span>近 {value('topic_profile_days')} 天 · 至少 {value('topic_learn_min')} 次</span>
+                              </summary>
+                              <small>根据本群的公开讨论学习，合并同一人短时间内的重复提及。</small>
+                              <div className="dx-topic-limits dx-topic-criteria">{learningFields.map(precise)}</div>
+                            </details>
+                          )}
+                        </>
+                      )}
+                    </TopicInsights>
+                    <details className="dx-extra dx-participation">
+                      <summary>
+                        <MessagesSquare size={17} />
+                        <span>
+                          公开提问评分
+                          <small>兴趣 +{value('interest_bonus')} · 已获答复 −{value('answered_penalty')}</small>
+                        </span>
+                      </summary>
                       <div className="dx-fields">
                         {precise('interest_bonus')}
                         {precise('answered_penalty')}
@@ -1061,12 +1136,19 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                             : '自然参与已关闭，保留以上设置，继续使用原有评分。'}
                         </small>
                       </div>
-                    </div>
-                    <div className="dx-quotes">
-                      <h3>
+                    </details>
+                    <details className="dx-extra dx-quotes">
+                      <summary>
                         <Quote size={17} />
-                        微信原生引用
-                      </h3>
+                        <span>
+                          微信原生引用
+                          <small>
+                            优先引用 · {value('quote_direct') ? '@ 本人' : ''}
+                            {value('quote_direct') && value('quote_image') ? '、' : ''}
+                            {value('quote_image') ? '看图提问' : !value('quote_direct') ? '关闭' : ''}
+                          </small>
+                        </span>
+                      </summary>
                       {toggle('quote_direct', '@ 本人优先引用', '默认关闭。开启后优先引用点名提问的原文。')}
                       {toggle('quote_image', '看图提问优先引用', '默认开启。优先引用可核验的看图问题。')}
                       <small className="dx-tip">
@@ -1077,12 +1159,15 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                           本群引用与评分设置 ↗
                         </button>
                       </div>
-                    </div>
-                    <div className="dx-reply">
-                      <h3>
+                    </details>
+                    <details className="dx-extra dx-reply">
+                      <summary>
                         <RefreshCw size={17} />
-                        明确 @ 本人的重试
-                      </h3>
+                        <span>
+                          明确 @ 本人的重试
+                          <small>{value('direct_retry_seconds')} 秒内最多重试 {value('direct_retry_limit')} 次</small>
+                        </span>
+                      </summary>
                       <div className="dx-fields">
                         {precise('direct_retry_limit')}
                         {precise('direct_retry_seconds')}
@@ -1098,7 +1183,7 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                           核对投递过程 ↗
                         </button>
                       </div>
-                    </div>
+                    </details>
                   </div>
                 )}
                 {tab === 'vision' && (
@@ -1412,7 +1497,12 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                       onClick={() => {
                         if (['vision_wait_seconds', 'vision_fast_tokens'].includes(invalid.field)) adjustSpeed()
                         else move(invalid.tab)
-                        requestAnimationFrame(() => document.getElementById('dx-' + invalid.field)?.focus())
+                        requestAnimationFrame(() => {
+                          const input = document.getElementById('dx-' + invalid.field)
+                          const panel = input?.closest('details')
+                          if (panel) panel.open = true
+                          input?.focus()
+                        })
                       }}
                     >
                       前往{tabs.find(([id]) => id === invalid.tab)?.[1]}修正

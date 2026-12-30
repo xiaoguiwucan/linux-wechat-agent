@@ -80,8 +80,11 @@ fn restricted_lane(cfg: &Value, lane: &str, counts: (i64, i64, i64)) -> Option<&
             &json!({"min_interval_seconds":cfg["passive_min_interval_seconds"],"hourly_limit":cfg["passive_hourly_limit"],"streak_limit":cfg["passive_streak_limit"]}),
             counts,
         ),
-        "active" if cfg["topic_mode"] == "auto" && counts.1 >= 5 => {
-            Some("本群最近一小时已主动参与 5 次")
+        "active"
+            if cfg["topic_mode"] == "auto"
+                && counts.1 >= cfg["topic_hourly_limit"].as_i64().unwrap_or(5).clamp(1, 5) =>
+        {
+            Some("本群最近一小时主动接话次数已满")
         }
         _ => restricted(cfg, counts),
     }
@@ -744,6 +747,8 @@ pub fn decision(v: &Value, chat: &str) -> Value {
         "topic_kind",
         "topic_evidence",
         "topic_candidate",
+        "topic_subject",
+        "topic_review_detail",
         "topic_limited",
         "topic_observed",
         "score",
@@ -1111,6 +1116,10 @@ mod tests {
 
     #[test]
     fn independent_lanes_never_limit_direct_mentions() {
+        let topic_cfg = json!({"topic_mode":"auto","topic_hourly_limit":2});
+        assert!(restricted_lane(&topic_cfg, "active", (900, 2, 0)).is_some());
+        assert!(restricted_lane(&topic_cfg, "passive", (900, 2, 0)).is_none());
+        assert!(restricted_lane(&topic_cfg, "direct", (0, 999, 999)).is_none());
         let cfg = json!({"hourly_limit":1,"streak_limit":1,"min_interval_seconds":60,"passive_hourly_limit":8,"passive_streak_limit":5,"passive_min_interval_seconds":0});
         assert!(restricted_lane(&cfg, "active", (2, 1, 1)).is_some());
         assert!(restricted_lane(&cfg, "passive", (2, 1, 1)).is_none());

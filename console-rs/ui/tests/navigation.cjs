@@ -69,6 +69,7 @@ async function main() {
     const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
     let upload, patch
     const runtimeSettings = new Map()
+    let insightsWrongChat = false
     let traceFailure = false
     const traceChats = []
     const allEvents = [
@@ -184,12 +185,41 @@ async function main() {
             { chat: '乙群', mode: 'auto', policy: { semantic: false, atmosphere_enabled: false, quote_mode: 'off' } },
           ],
         })
+      if (name === '/v1/topic-insights') {
+        const chat = insightsWrongChat ? '甲群' : url.searchParams.get('chat')
+        const days = runtimeSettings.get(chat)?.topic_profile_days || 7
+        const learned = [{ name: '天文观测', count: 5, speakers: 3, weight: 72 }]
+        const review = {
+          subject: '城市观星', kind: 'article', verdict: 'reply', audience: 'group', reason: '可以补充观测角度',
+          candidate: '赶上晴天才有戏呀', confidence_pct: 83, threshold_pct: 71, base_pct: 75,
+          dynamic: true, interest_pct: 62, intrusion_pct: 0, value_pct: 73, natural_pct: 88,
+          modifiers: [{ label: '兴趣契合', delta: -6 }, { label: '近期发言占比', delta: 2 }],
+        }
+        const row = {
+          id: 6, time: '2026-12-30T07:15:38Z', decision: 'silent', delivery: 'observed',
+          topic_public: true, topic_candidate: 'article', topic_review_detail: review, sender: '不展示此昵称',
+        }
+        return json({
+          ok: true, chat,
+          profile: { enabled: true, learned: chat === '甲群' ? [] : learned, manual: [], days, min: 2 },
+          items: chat === '甲群' ? [] : [
+            row,
+            { ...row, id: 5, delivery: 'confirmed', decision: 'reply', topic_join: true },
+            { ...row, id: 4, delivery: 'uncertain', decision: 'reply' },
+            { ...row, id: 3, delivery: 'skipped', reason: '已达到本群上限', topic_review_detail: null },
+            { ...row, id: 2, delivery: 'pending', decision: 'reply', topic_review_detail: { ...review, profile_available: false } },
+            { ...row, id: 1, delivery: 'skipped', topic_public: false,
+              topic_review_detail: { verdict: 'directed', audience: 'directed', candidate: '定向内容不可见' } },
+            { ...row, id: 7, delivery: 'skipped', confidence: 0.68, topic_review_detail: null },
+          ],
+        })
+      }
       if (name === '/v1/diagnostics') {
         const chat = url.searchParams.get('chat')
         const expected = runtimeSettings.get(chat) || {}
         return json({
           chat,
-          version: '0.23.0 · 离线示例',
+          version: '0.24.0 · 离线示例',
           mode: 'auto',
           expected,
           settings: {
@@ -555,12 +585,76 @@ async function main() {
     const sources = topicPanel.getByRole('group', { name: '跟话题的消息类型' })
     const source = (name) => sources.getByRole('switch', { name, exact: true })
     const pair = sw('参与两位群友的公开讨论')
+    const openSettings = async (label) => {
+      const summary = page.locator('.dx-habits summary').filter({ hasText: label })
+      if (!(await summary.evaluate((el) => el.parentElement.open))) await summary.click()
+    }
     assert.equal(await topicChoice('关闭').getAttribute('aria-pressed'), 'true')
     assert.equal(await num('跟话题间隔').count(), 0)
     assert.equal(await sources.count(), 0)
     assert.equal(await pair.count(), 0)
     await topicChoice('仅观察').click()
     await topicPanel.getByText(/只记录哪些闲聊/).waitFor()
+    const panel = page.locator('.dx-insights')
+    const review = panel.locator('.dx-review')
+    const history = panel.getByLabel('查看接话记录')
+    await review.getByText('仅观察 · 未发送').waitFor()
+    await preview('habits-insights-desktop', page.locator('.dx'))
+    await page.setViewportSize({ width: 390, height: 2300 })
+    await preview('habits-insights-phone', page.locator('.dx'))
+    await page.setViewportSize({ width: 1440, height: 1450 })
+    assert.match(await review.innerText(), /值得接话/)
+    assert.match(await panel.innerText(), /手动 0 项 · 学习 1 项/)
+    assert.match(await review.innerText(), /赶上晴天/)
+    assert.doesNotMatch(await panel.innerText(), /不展示此昵称/)
+    assert.match(await history.locator('option').first().innerText(), /15:15:38.*文章.*城市观星/)
+    assert.match(await review.innerText(), /动态门槛 71%/)
+    await review.getByText('查看判断依据').click()
+    assert.match(await review.innerText(), /兴趣契合 -6 点.*近期发言占比 \+2 点/)
+    assert.match(await review.innerText(), /打扰风险\s*0%/)
+    for (const [id, label] of [['5', '已确认发送'], ['4', '发送结果待核实'], ['2', '等待投递确认']]) {
+      await history.selectOption(id)
+      await review.getByText(label).waitFor()
+    }
+    assert.match(await review.innerText(), /未能读取本群兴趣画像/)
+    await history.selectOption('7')
+    assert.match(await review.innerText(), /历史把握 68%.*未记录门槛与判断详情/)
+    assert.doesNotMatch(await review.innerText(), /动态门槛|固定门槛/)
+    await history.selectOption('3')
+    assert.match(await review.innerText(), /已达到本群上限/)
+    assert.doesNotMatch(await review.innerText(), /门槛|接话把握|候选句/)
+    await history.selectOption('1')
+    assert.doesNotMatch(await review.innerText(), /定向内容不可见/)
+    await history.selectOption('')
+    await sw('记录候选句').uncheck()
+    assert.doesNotMatch(await review.innerText(), /候选句|赶上晴天/)
+    await sw('记录候选句').check()
+    await panel.getByRole('button', { name: '天文观测加入偏好' }).click()
+    assert.equal(await page.getByLabel('偏好话题').inputValue(), '天文观测')
+    assert.ok(await panel.getByRole('button', { name: '天文观测已加入偏好' }).isDisabled())
+    insightsWrongChat = true
+    await click('刷新判断')
+    await panel.getByText(/刷新失败/).waitFor()
+    assert.match(await review.innerText(), /城市观星/)
+    insightsWrongChat = false
+    await click('刷新判断')
+    await panel.getByText(/刷新失败/).waitFor({ state: 'hidden' })
+    await topicPanel.getByText('调整积极度与门槛').click()
+    await panel.getByText('调整学习范围').click()
+    await setRange('接话积极度', 0, 100, 65, 79)
+    await setRange('兴趣权重', 0, 25, 10, 0)
+    await setRange('门槛下限', 50, 95, 60, 56)
+    await setRange('门槛上限', 50, 95, 90, 92)
+    await setRange('学习天数', 1, 30, 7, 18)
+    await setRange('最少提及', 2, 10, 2, 3)
+    await num('门槛下限').fill('93')
+    assert.ok(await save.isDisabled())
+    await click('多群调度')
+    await click('前往接话习惯修正')
+    await page.waitForFunction(() => document.activeElement?.id === 'dx-topic_floor_pct')
+    await num('门槛下限').fill('56')
+    await panel.getByText('调整学习范围').click()
+    await review.getByText('查看判断依据').click()
     assert.match(await topicStatus.innerText(), /氛围判断、语义判断、微信原生引用/)
     assert.match(await topicPanel.innerText(), /必须用微信原生引用/)
     assert.match(await topicPanel.innerText(), /已核实的内容.*折叠预览/)
@@ -573,6 +667,7 @@ async function main() {
     assert.match(await topicStatus.innerText(), /至少一种消息类型/)
     await source('文字').check()
     assert.doesNotMatch(await topicStatus.innerText(), /至少一种消息类型/)
+    await openSettings('节奏与置信度')
     await setRange('话题回看时长', 60, 900, 300, 420)
     await setRange('最低置信度', 50, 95, 75, 89)
     await setRange('跟话题间隔', 5, 60, 10, 15)
@@ -581,9 +676,12 @@ async function main() {
     for (const width of [320, 390, 1130, 1440]) {
       await page.setViewportSize({ width, height: 1450 })
       assert.ok(await topicPanel.evaluate((el) => el.scrollWidth <= el.clientWidth + 1))
+      assert.ok(await panel.evaluate((el) => el.scrollWidth <= el.clientWidth + 1))
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1))
       if (width === 390 || width === 1440) await preview('topic-' + width, topicPanel)
+      if (width === 390 || width === 1440) await preview('insights-' + width, panel)
     }
+    await openSettings('微信原生引用')
     assert.ok(await sw('看图提问优先引用').isChecked())
     assert.ok(!(await sw('@ 本人优先引用').isChecked()))
     const topics = page.getByRole('textbox', { name: '偏好话题' })
@@ -596,6 +694,9 @@ async function main() {
     await click('前往接话习惯修正')
     await page.waitForFunction(() => document.activeElement?.id === 'dx-topic_interest')
     await topics.fill(words)
+    await openSettings('公开提问评分')
+    await openSettings('微信原生引用')
+    await openSettings('明确 @ 本人的重试')
     await setRange('兴趣加分', 0, 30, 12, 16)
     await setRange('已获答复减分', 0, 40, 20, 35)
     await setRange('安静时长', 5, 240, 30, 50)
@@ -625,6 +726,12 @@ async function main() {
         topic_repeat_minutes: 45,
         topic_window_seconds: 420,
         topic_confidence_pct: 89,
+        topic_activity_pct: 79,
+        topic_floor_pct: 56,
+        topic_ceiling_pct: 92,
+        topic_interest_weight: 0,
+        topic_profile_days: 18,
+        topic_learn_min: 3,
         topic_pair_enabled: false,
         topic_image_enabled: false,
         topic_article_enabled: false,
@@ -644,6 +751,8 @@ async function main() {
     await page.getByLabel('诊断群组').selectOption('甲群')
     await page.waitForFunction(() => document.querySelector('.dx footer')?.innerText.includes('甲群'))
     assert.equal(await topics.inputValue(), '')
+    await panel.getByText(/本群暂无接话判断/).waitFor()
+    assert.doesNotMatch(await panel.innerText(), /城市观星|天文观测|候选句/)
     assert.ok(await sw('自然参与群聊').isChecked())
     assert.equal(await topicChoice('关闭').getAttribute('aria-pressed'), 'true')
     await topicChoice('低频接话').click()
@@ -653,11 +762,13 @@ async function main() {
     assert.match(await topicPanel.innerText(), /没人发新消息/)
     assert.ok(await pair.isChecked())
     assert.ok(await source('图片').isChecked())
+    await openSettings('节奏与置信度')
     assert.equal(await num('话题回看时长').inputValue(), '300')
     assert.equal(await num('最低置信度').inputValue(), '75')
     assert.equal(await num('每小时上限').inputValue(), '5')
     await preview('habits-following', page.locator('.dx-habits'))
     await click('撤销')
+    await openSettings('公开提问评分')
     assert.equal(await num('安静加分').inputValue(), '8')
     await preview('habits-desktop', page.locator('.dx'))
     await page.setViewportSize({ width: 390, height: 2100 })
@@ -665,6 +776,8 @@ async function main() {
     await page.setViewportSize({ width: 1440, height: 1450 })
     await page.getByLabel('诊断群组').selectOption('乙群')
     await page.waitForFunction(() => document.querySelector('.dx footer')?.innerText.includes('乙群'))
+    await openSettings('公开提问评分')
+    await openSettings('节奏与置信度')
     assert.equal(await num('安静加分').inputValue(), '0')
     assert.equal(await topics.inputValue(), words)
     assert.ok(!(await sw('自然参与群聊').isChecked()))
@@ -687,19 +800,38 @@ async function main() {
       assert.equal(await topicChoice(choice).getAttribute('aria-pressed'), 'true')
     }
     await saveTopicMode('低频接话', 'auto')
+    await topicPanel.getByText('调整积极度与门槛').click()
+    await panel.getByText('调整学习范围').click()
+    assert.equal(await num('兴趣权重').inputValue(), '0')
+    assert.equal(await num('学习天数').inputValue(), '18')
+    await num('门槛下限').fill('94')
+    await num('最少提及').fill('1')
+    assert.ok(await save.isDisabled())
+    await sw('动态接话意愿').uncheck()
+    await sw('自动学习本群兴趣').uncheck()
+    await sw('记录候选句').uncheck()
+    await save.click()
+    await page.waitForFunction(() => document.querySelector('.dx footer')?.innerText.includes('乙群'))
+    assert.deepEqual(patch.settings, { topic_dynamic_enabled: false, topic_learn_enabled: false, topic_preview_enabled: false })
+    await review.getByText('仅观察 · 未发送').waitFor()
+    assert.doesNotMatch(await panel.innerText(), /候选句|赶上晴天|天文观测/)
+    console.log('PASS  动态门槛、候选与投递分离、兴趣学习、跨群隔离、九项分群配置与刷新失败恢复')
     await source('图片').check()
     await pair.check()
+    await openSettings('节奏与置信度')
     await num('最低置信度').fill('49')
     await num('同话题间隔').fill('9')
     assert.ok(await save.isDisabled())
     await saveTopicMode('关闭', 'off')
     await topicChoice('仅观察').click()
+    await openSettings('节奏与置信度')
     assert.equal(await num('同话题间隔').inputValue(), '45')
     assert.equal(await num('最低置信度').inputValue(), '89')
     assert.ok(!(await source('图片').isChecked()))
     assert.ok(!(await pair.isChecked()))
     await click('撤销')
     console.log('PASS  跟话题三种模式、消息类型、两人讨论、回看与置信度、旧限额、引用与分群保存')
+    await openSettings('明确 @ 本人的重试')
     await num('重试有效期').fill('')
     assert.ok(await save.isDisabled())
     await click('撤销')

@@ -118,6 +118,8 @@ const runtimeKey = (key: string) =>
     'topic_mode', 'topic_gap_minutes', 'topic_hourly_limit', 'topic_repeat_minutes',
     'topic_window_seconds', 'topic_confidence_pct', 'topic_pair_enabled', 'topic_text_enabled',
     'topic_image_enabled', 'topic_article_enabled', 'topic_folded_enabled',
+    'topic_dynamic_enabled', 'topic_floor_pct', 'topic_ceiling_pct', 'topic_activity_pct',
+    'topic_interest_weight', 'topic_learn_enabled', 'topic_profile_days', 'topic_learn_min', 'topic_preview_enabled',
     'continuity_guard', 'continuity_seconds', 'semantic_followup', 'casual_brevity',
     'vision_fast', 'vision_fast_tokens', 'vision_priority', 'vision_wait_seconds', 'vision_slow_seconds',
     'missed_alerts', 'reply_alert_seconds',

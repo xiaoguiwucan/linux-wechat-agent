@@ -77,6 +77,7 @@ async fn view(
         "models" => s.models.list().await,
         "rule" => s.store.rule().await.map(|r| json!({"rule":r})),
         "merge-queue" => Ok(s.monitor.lock().await.merge_feed()),
+        "topic-insights" => policy::topic::insights(&s, text(&params, "chat")).await,
         "decisions" => s.store.decisions(text(&params, "chat").to_owned()).await,
         "rules" => match s.store.rules().await {
             Ok(rules) => {

@@ -447,7 +447,13 @@ fn local(cfg: &Value, input: &Value) -> Value {
             "本群存在同名成员，无法可靠区分发言者，仅回应可引用原文的明确 @",
         );
     }
-    if call == Call::Other {
+    // A native quote of somebody else can interrupt an existing conversation.
+    // Self quotes were verified above. A real @ takes priority over the card.
+    if call == Call::Other
+        || (input["review_public"] == true
+            && call != Call::Direct
+            && !text(input, "quoted_target").is_empty())
+    {
         session::mark(
             &mut out,
             "interrupted",
@@ -738,25 +744,31 @@ fn local(cfg: &Value, input: &Value) -> Value {
         out["semantic_reason"] = json!(continuity::SEMANTIC);
         return stop(out, continuity::SEMANTIC);
     }
-    // Only route ordinary public speech here. Direct calls, questions
-    // and existing threads keep their own classification and priority.
+    // Reserve ordinary conversation for topic review. A privacy rejection,
+    // disabled source or parallel batch must never revive a high score.
+    // Explicit requests and established threads keep their original route.
     if input["review_public"] == true
         && out["semantic_candidate"] != true
-        && topic::reviewable(cfg, input, &out)
+        && !help
+        && !pending_help
+        && !greeting
+        && !paired
+        && !picture_prompt(body)
+        && !task_signal(body).0
     {
-        out["topic_review"] = json!(true);
-        out["semantic_candidate"] = json!(false);
+        let reason = if cfg["topic_text_enabled"] == false {
+            "本群未启用普通聊天跟话题"
+        } else if input["multiple_turns"] == true {
+            "多轮消息同时到达，暂不主动插话"
+        } else if !topic::is_public_line(cfg, input, &out) {
+            "无法确认适合公开参与，不主动插话"
+        } else {
+            out["topic_review"] = json!(true);
+            "未满足本群跟话题条件"
+        };
         out["decision"] = json!("silent");
-        out["session_state"] = json!("idle");
-        out["session_reason"] = json!("等待群聊语义判断，未开启个人对话");
-        return stop(
-            out,
-            if cfg["topic_text_enabled"] == false {
-                "本群未启用普通聊天跟话题"
-            } else {
-                "未满足本群跟话题条件"
-            },
-        );
+        session::mark(&mut out, "idle", "本轮未开启个人对话");
+        return stop(out, reason);
     }
     if out["semantic_candidate"] != true
         && cfg["semantic"] == true

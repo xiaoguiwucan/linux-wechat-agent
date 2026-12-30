@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{path::PathBuf, time::Duration};
 mod direct;
+pub(crate) mod interest;
 #[cfg(test)]
 mod receipt_tests;
 mod topic;
@@ -122,6 +123,11 @@ pub fn validate_policy(value: &Value) -> R<()> {
         return Ok(());
     }
     let data = value.as_object().ok_or("群策略必须为对象")?;
+    if value["topic_floor_pct"].as_u64().unwrap_or(60)
+        > value["topic_ceiling_pct"].as_u64().unwrap_or(90)
+    {
+        return Err("接话门槛下限不能高于上限".into());
+    }
     for (key, v) in data {
         let valid = match key.as_str() {
             "image_capture" | "image_analyze" | "image_casual" | "window_monitor"
@@ -149,7 +155,16 @@ pub fn validate_policy(value: &Value) -> R<()> {
             "topic_hourly_limit" => v.as_u64().is_some_and(|n| (1..=5).contains(&n)),
             "topic_repeat_minutes" => v.as_u64().is_some_and(|n| (10..=120).contains(&n)),
             "topic_window_seconds" => v.as_u64().is_some_and(|n| (60..=900).contains(&n)),
-            "topic_confidence_pct" => v.as_u64().is_some_and(|n| (50..=95).contains(&n)),
+            "topic_dynamic_enabled" | "topic_learn_enabled" | "topic_preview_enabled" => {
+                v.is_boolean()
+            }
+            "topic_learn_min" => v.as_u64().is_some_and(|n| (2..=10).contains(&n)),
+            "topic_profile_days" => v.as_u64().is_some_and(|n| (1..=30).contains(&n)),
+            "topic_interest_weight" => v.as_u64().is_some_and(|n| n <= 25),
+            "topic_activity_pct" => v.as_u64().is_some_and(|n| n <= 100),
+            "topic_floor_pct" | "topic_ceiling_pct" | "topic_confidence_pct" => {
+                v.as_u64().is_some_and(|n| (50..=95).contains(&n))
+            }
             "topic_pair_enabled"
             | "topic_text_enabled"
             | "topic_image_enabled"

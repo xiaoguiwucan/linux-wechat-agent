@@ -334,6 +334,10 @@ impl Models {
                 p.temperature.min(0.35),
                 p.timeout_seconds.max(90),
             )
+        } else if input["topic_review"] == true {
+            // One structured verdict, including the model's reasoning token
+            // budget. A truncated result is never retried or partially sent.
+            (p.max_tokens.max(1024), p.temperature, p.timeout_seconds)
         } else {
             (p.max_tokens, p.temperature, p.timeout_seconds)
         };

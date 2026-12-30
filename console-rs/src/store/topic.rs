@@ -4,14 +4,14 @@ use rusqlite::params;
 impl Store {
     // All automated writers hold the shared submit lock up to and
     // including reservation. Count uncertain receipts conservatively.
-    pub(crate) async fn active_slots_full(&self, chat: &str) -> R<bool> {
+    pub(crate) async fn active_slots_full(&self, chat: &str, cap: i64) -> R<bool> {
         let chat = chat.to_owned();
         self.run(move |c| {
             c.query_row(
-                "SELECT COUNT(*)>=5 FROM deliveries d LEFT JOIN response_lane r ON d.id=r.id
+                "SELECT COUNT(*)>=?3 FROM deliveries d LEFT JOIN response_lane r ON d.id=r.id
               WHERE d.chat=?1 AND d.mode='auto' AND d.state IN ('confirmed','pending','uncertain')
                 AND d.at>?2-3600 AND COALESCE(r.lane,'active')='active'",
-                params![chat, now()],
+                params![chat, now(), cap.clamp(1, 5)],
                 |r| r.get(0),
             )
         })
@@ -90,9 +90,10 @@ mod tests {
                 .reserve_lane(id.clone(), "群组".into(), &id, "auto", lane)
                 .await
                 .unwrap();
-            assert_eq!(store.active_slots_full("群组").await.unwrap(), i == 6);
+            assert_eq!(store.active_slots_full("群组", 5).await.unwrap(), i == 6);
+            assert_eq!(store.active_slots_full("群组", 2).await.unwrap(), i >= 1);
         }
-        assert!(!store.active_slots_full("其他群").await.unwrap());
+        assert!(!store.active_slots_full("其他群", 1).await.unwrap());
     }
     #[tokio::test]
     async fn topic_budget_counts_actual_room_receipts_once_and_keeps_original_triggers() {

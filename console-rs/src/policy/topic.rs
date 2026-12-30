@@ -70,7 +70,11 @@ fn excerpt(kind: &str, row: &Value) -> String {
     let raw = match kind {
         "article" if !text(row, "share_title").trim().is_empty() => [
             text(row, "share_title"),
-            text(row, "share_summary"),
+            if text(row, "share_summary").trim() == text(row, "share_title").trim() {
+                ""
+            } else {
+                text(row, "share_summary")
+            },
             text(row, "share_source"),
         ]
         .into_iter()
@@ -109,7 +113,9 @@ pub(super) async fn prepare(cfg: &Value, input: &mut Value, row: &Value, simulat
         text(row, "share_kind")
     };
     if !matches!(kind, "article" | "image" | "folded") {
-        input["review_public"] = json!(enabled(cfg) && input["multiple_turns"] != true);
+        // Do not let the generic score route send ordinary banter if the
+        // semantic review path is paused, disabled or unsafe for this batch.
+        input["review_public"] = json!(matches!(text(cfg, "topic_mode"), "auto" | "observe"));
         return;
     }
     input["topic_kind"] = json!(kind);
@@ -257,9 +263,13 @@ pub(super) async fn consider(
         out["topic_limited"] = json!(true);
         return;
     }
+    let chat = text(input, "chat");
+    let mut judging = input.clone();
+    judging["topic_quiet_seconds"] = json!(quiet_seconds(chat, history));
     if !budget.simulated {
-        let Ok(entries) = s.store.topic_history(text(input, "chat")).await else {
+        let Ok(entries) = s.store.topic_history(chat).await else {
             out["reason"] = json!("暂时无法核对本群接话次数，保持安静");
+            out["topic_limited"] = json!(true);
             return;
         };
         if let Some(reason) = blocked(cfg, trigger(input, text(input, "text")), &entries) {
@@ -267,13 +277,107 @@ pub(super) async fn consider(
             out["topic_limited"] = json!(true);
             return;
         }
+        judging["topic_recent_joins"] =
+            json!(entries.iter().filter(|(age, _)| *age < 3600).count());
+    } else {
+        judging["topic_recent_joins"] = json!(history
+            .iter()
+            .filter(|v| v["chat"] == chat
+                && v["topic_join"] == true
+                && v["delivery"] == "confirmed"
+                && v["age_seconds"].as_u64().is_some_and(|a| a < 3600))
+            .count());
     }
     if input["evaluate_only"] == true {
         out["reason"] = json!("有可接的话题，未开启本次语义验证");
         return;
     }
-    let verdict = offer::consider(&s.models, cfg, input, &candidate).await;
+    let mut judging_cfg = cfg.clone();
+    // Don't persist the profile, or change the configuration checked under
+    // the submit lock. Profile I/O failure must never relax a hard limit.
+    let profile = s.store.topic_profile(chat, cfg).await;
+    let available = profile.is_ok();
+    judging_cfg["topic_profile"] =
+        profile.unwrap_or_else(|_| json!({"enabled":false,"learned":[]}));
+    let (verdict, mut detail) =
+        offer::consider(&s.models, &judging_cfg, &judging, &candidate).await;
     apply(cfg, out, verdict, budget.simulated);
+    detail["profile_available"] = json!(available);
+    detail["quiet_seconds"] = judging["topic_quiet_seconds"].clone();
+    detail["recent_joins"] = judging["topic_recent_joins"].clone();
+    save_review(cfg, input, out, detail);
+}
+
+fn quiet_seconds(chat: &str, history: &[Value]) -> Option<u64> {
+    history
+        .iter()
+        .filter(|r| r["chat"] == chat && r["is_self_message"] != true)
+        .filter_map(|r| r["age_seconds"].as_u64())
+        .min()
+}
+
+fn save_review(cfg: &Value, input: &Value, out: &mut Value, mut detail: Value) {
+    let public = out["topic_public"] == true && detail["audience"] == "group";
+    if !public || cfg["topic_preview_enabled"] == false {
+        detail["candidate"] = json!("");
+    }
+    if !public || !offer::is_safe_subject(cfg, input, text(&detail, "subject")) {
+        detail["subject"] = json!("");
+    } else if cfg["topic_learn_enabled"] != false {
+        out["topic_subject"] = detail["subject"].clone();
+    }
+    out["topic_review_detail"] = detail;
+}
+
+// Keep the original verdict separate from the actual receipt. Older
+// decisions do not contain the threshold or the draft used at that time.
+fn insight(row: &Value, preview: bool) -> Option<Value> {
+    if !row["topic_candidate"].is_string()
+        && row["topic_public"] != true
+        && row["topic_limited"] != true
+        && !row["topic_review_detail"].is_object()
+    {
+        return None;
+    }
+    let mut detail = row["topic_review_detail"].clone();
+    if detail.is_object()
+        && (!preview || row["topic_public"] != true || detail["audience"] != "group")
+    {
+        detail["candidate"] = json!("");
+    }
+    let delivery = if row["topic_observed"] == true {
+        "observed"
+    } else {
+        text(row, "delivery")
+    };
+    Some(
+        json!({"id":row["seq"],"time":row["time"],"decision":row["decision"],"delivery":delivery,
+      "reason":row["reason"],"topic_candidate":row["topic_candidate"], "topic_kind":row["topic_kind"],
+      "topic_join":row["topic_join"]==true,"topic_public":row["topic_public"]==true,
+      "topic_limited":row["topic_limited"]==true,"topic_observed":row["topic_observed"]==true,
+      "confidence":row["confidence"],"topic_review_detail":detail}),
+    )
+}
+
+pub(crate) async fn insights(s: &App, chat: &str) -> Result<Value, String> {
+    if chat.trim().is_empty() || chat.chars().count() > 128 || crate::discovery::ambiguous(chat) {
+        return Err("请先核对唯一群名".into());
+    }
+    let rule = s
+        .store
+        .for_chat(chat)
+        .await?
+        .ok_or("请先在自动接话中创建本群规则")?;
+    let cfg = super::merged(s, chat, &rule.policy).await?;
+    let profile = s.store.topic_profile(chat, &cfg).await?;
+    let rows = s.store.decisions(chat.into()).await?;
+    let items: Vec<_> = rows["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|d| insight(d, cfg["topic_preview_enabled"] != false))
+        .collect();
+    Ok(json!({"ok":true,"chat":chat,"profile":profile,"items":items}))
 }
 
 fn apply(cfg: &Value, out: &mut Value, verdict: offer::Outcome, preview: bool) {
@@ -320,6 +424,59 @@ fn apply(cfg: &Value, out: &mut Value, verdict: offer::Outcome, preview: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn room_interval_excludes_self_and_other_groups() {
+        let history = [
+            json!({"chat":"甲","age_seconds":7789}),
+            json!({"chat":"乙","age_seconds":4}),
+            json!({"chat":"甲","age_seconds":1,"is_self_message":true}),
+        ];
+        assert_eq!(quiet_seconds("甲", &history), Some(7789));
+        assert_eq!(quiet_seconds("丙", &history), None);
+        let card =
+            json!({"share_title":"一个新话题","share_summary":"一个新话题 ","share_source":"来源"});
+        assert_eq!(excerpt("article", &card), "一个新话题 · 来源");
+    }
+
+    #[test]
+    fn public_review_separates_preview_learning_and_delivery() {
+        let input = json!({"chat":"群甲","sender":"群友丙"});
+        let review = json!({"subject":"桌面设备","audience":"group","candidate":"这桌上能清爽不少","verdict":"reply"});
+        let base = json!({"topic_public":true,"topic_candidate":"article","topic_observed":true,"message":"一条原消息","sender":"群友丙"});
+        let mut observed = base.clone();
+        save_review(&json!({}), &input, &mut observed, review.clone());
+        let projected = super::super::decision(&observed, "群甲");
+        assert_eq!(projected["topic_subject"], "桌面设备");
+        let item = insight(&projected, true).unwrap();
+        assert_eq!(item["delivery"], "observed");
+        assert_eq!(
+            item["topic_review_detail"]["candidate"],
+            review["candidate"]
+        );
+        assert!(item.get("message").is_none() && item.get("sender").is_none());
+        assert_eq!(
+            insight(&projected, false).unwrap()["topic_review_detail"]["candidate"],
+            ""
+        );
+        let mut hidden = base.clone();
+        save_review(
+            &json!({"topic_learn_enabled":false,"topic_preview_enabled":false}),
+            &input,
+            &mut hidden,
+            review.clone(),
+        );
+        assert!(hidden["topic_subject"].is_null());
+        assert_eq!(hidden["topic_review_detail"]["candidate"], "");
+        let mut directed = base.clone();
+        directed["topic_public"] = json!(false);
+        save_review(&json!({}), &input, &mut directed, review);
+        assert!(directed["topic_subject"].is_null());
+        assert_eq!(directed["topic_review_detail"]["subject"], "");
+        assert_eq!(directed["topic_review_detail"]["candidate"], "");
+        assert!(insight(&json!({"lane":"direct","self_mention":true}), true).is_none());
+        assert!(insight(&base, true).unwrap()["topic_review_detail"].is_null());
+    }
+
     #[test]
     fn observe_never_becomes_a_draft_or_a_private_thread() {
         let cfg = json!({"topic_mode":"observe","natural_chat":true,"semantic":true,"atmosphere_enabled":true,"auto_reply_enabled":true});

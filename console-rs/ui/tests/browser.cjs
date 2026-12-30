@@ -1097,6 +1097,8 @@ async function browserTest() {
       topic_mode: 'auto', topic_gap_minutes: 12, topic_hourly_limit: 3, topic_repeat_minutes: 40,
       topic_window_seconds: 540, topic_confidence_pct: 81, topic_pair_enabled: false,
       topic_text_enabled: false, topic_image_enabled: true, topic_article_enabled: false, topic_folded_enabled: false,
+      topic_dynamic_enabled: false, topic_floor_pct: 58, topic_ceiling_pct: 89, topic_activity_pct: 0,
+      topic_interest_weight: 0, topic_learn_enabled: false, topic_profile_days: 10, topic_learn_min: 5, topic_preview_enabled: false,
       room_isolation: false, room_recovery_seconds: 15, recovery_pages: 1,
       continuity_guard: false, continuity_seconds: 60, semantic_followup: false, casual_brevity: false,
       vision_fast: false, vision_fast_tokens: 48, vision_priority: false, vision_wait_seconds: 31,

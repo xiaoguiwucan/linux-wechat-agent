@@ -129,20 +129,10 @@ fn known_name(cfg: &Value, input: &Value, body: &str) -> bool {
     .any(|name| named(body, name))
 }
 
-pub(super) fn private_output(cfg: &Value, input: &Value, line: &str) -> bool {
+pub(crate) fn private_output(cfg: &Value, input: &Value, line: &str) -> bool {
     PRIVATE.is_match(line) || known_name(cfg, input, line)
 }
 
-// Apply the source toggle after identifying public speech, so that
-// disabling ordinary chatter cannot re-route it to the score generator.
-pub(super) fn reviewable(cfg: &Value, input: &Value, d: &Value) -> bool {
-    if cfg["topic_text_enabled"] != false {
-        return is_public_line(cfg, input, d);
-    }
-    let mut probe = cfg.clone();
-    probe["topic_text_enabled"] = json!(true);
-    is_public_line(&probe, input, d)
-}
 pub(crate) fn is_public_line(cfg: &Value, input: &Value, decision: &Value) -> bool {
     let Some((_, body)) = content(cfg, input) else {
         return false;
@@ -230,6 +220,7 @@ pub(crate) fn candidate(
         || decision["decision"] != "silent"
         || decision["semantic_candidate"] == true
         || decision["source"] == "semantic"
+        || input["multiple_turns"] == true
         || input["answered_nearby"] == true
         || input["interleaved"] == true
         || input["atmosphere"] == "busy"
@@ -401,6 +392,76 @@ mod tests {
             d["followup"] = json!(true);
             assert!(candidate(&cfg, &input, &d, &[]).is_none());
         }
+    }
+    #[test]
+    fn a_dropped_public_candidate_cannot_fall_back_to_the_old_active_route() {
+        let cfg = json!({"threshold":38,"semantic":true,"semantic_high":64});
+        let mut input = question("你发的视频怎么这么离谱？");
+        let legacy = super::super::local(&cfg, &input);
+        assert_eq!(legacy["decision"], "reply");
+        assert!(legacy["score"].as_i64().unwrap() > 64);
+        input["review_public"] = json!(true);
+        let check = |cfg: &Value, row: &Value| {
+            let d = super::super::local(cfg, row);
+            assert_eq!(d["decision"], "silent", "{d}");
+            assert_ne!(d["semantic_candidate"], true);
+            assert_ne!(d["topic_review"], true);
+            assert_eq!(d["session_state"], "idle");
+            assert!(candidate(cfg, row, &d, &[]).is_none());
+        };
+        check(&cfg, &input);
+        input["text"] = json!("记得之前那个视频，笑死我了");
+        let d = super::super::local(&cfg, &input);
+        assert_eq!(d["topic_review"], true);
+        assert!(candidate(&cfg, &input, &d, &[]).is_some());
+        let mut disabled = cfg.clone();
+        disabled["topic_text_enabled"] = json!(false);
+        check(&disabled, &input);
+        input["multiple_turns"] = json!(true);
+        check(&cfg, &input);
+        input["text"] = json!("这个价格怎么突然涨了？");
+        check(&cfg, &input);
+    }
+    #[test]
+    fn parallel_chatter_guard_preserves_questions_tasks_mentions_and_self_quotes() {
+        let cfg = json!({"threshold":38,"semantic":true,"topic_text_enabled":false});
+        for body in [
+            "大家有没有人知道表格怎么合并？",
+            "有人吗 在吗",
+            "帮我写个排班表",
+            "看看这是啥图啊",
+        ] {
+            let mut row = question(body);
+            row["multiple_turns"] = json!(true);
+            let before = super::super::local(&cfg, &row);
+            row["review_public"] = json!(true);
+            let after = super::super::local(&cfg, &row);
+            assert_eq!(before, after, "{body}");
+        }
+        let mut row = question("再详细点");
+        row["review_public"] = json!(true);
+        row["multiple_turns"] = json!(true);
+        row["recent"] = json!([
+            {"sender":"青鸟","text":"表格里的两列怎么合并","age_seconds":20,"is_self_message":false},
+            {"sender":"","text":"用 Excel 的公式可以合并两列。","age_seconds":15,"is_self_message":true}
+        ]);
+        let d = super::super::local(&cfg, &row);
+        assert_eq!(d["lane"], "passive", "{d}");
+        row["quoted_target"] = json!("另一位成员");
+        row["quote_text"] = json!("刚才的原话");
+        let d = super::super::local(&cfg, &row);
+        assert_eq!(d["decision"], "ignore", "{d}");
+        assert_eq!(d["addressee"], "other");
+        row["text"] = json!("@小舟 你发的视频怎么这么离谱？");
+        let d = super::super::local(&cfg, &row);
+        assert_eq!(d["lane"], "direct");
+        assert_eq!(d["decision"], "reply");
+        row["text"] = json!("那你再说说");
+        row["quoted_target"] = json!("小舟");
+        let d = super::super::local(&cfg, &row);
+        assert_eq!(d["lane"], "direct");
+        assert_eq!(d["self_quote"], true);
+        assert_eq!(d["decision"], "reply");
     }
     #[test]
     fn scoped_review_is_structural_and_only_the_policy_may_opt_in_high_scores() {

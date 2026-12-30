@@ -420,12 +420,197 @@
   margin: 10px 0;
 }
 .dx-habits {
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   grid-template-areas:
-    'preferences topic'
-    'preferences quotes'
-    'preferences replies';
-  grid-template-rows: auto auto 1fr;
-  row-gap: 18px;
+    'insights insights insights topic topic topic'
+    'preferences preferences quotes quotes replies replies';
+  gap: 16px 26px;
+}
+.dx-extra {
+  min-width: 0;
+  border-top: 1px solid #dfebe5;
+  container-type: inline-size;
+}
+.dx-extra summary {
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 600;
+  color: #1b4939;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 60px;
+}
+.dx-extra summary svg {
+  color: #228058;
+}
+.dx-extra summary::after {
+  margin-left: auto;
+  margin-right: 5px;
+  content: '';
+  width: 7px;
+  height: 7px;
+  transform: rotate(45deg);
+  border: solid #228058;
+  border-width: 0 2px 2px 0;
+}
+.dx-extra[open] summary::after {
+  transform: rotate(225deg);
+}
+@container (max-width: 445px) {
+  .dx-extra .dx-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.dx-insights {
+  grid-area: insights;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.dx-insights > select {
+  width: 100%;
+  font-size: 13px;
+  text-overflow: ellipsis;
+}
+.dx-insights .dx-subtitle {
+  flex-wrap: wrap;
+  gap: 5px 10px;
+}
+.dx-insights .dx-subtitle small {
+  font-size: 12px;
+}
+.dx-insights h3 button,
+.dx-interests button,
+.dx-review-top,
+.dx-meter-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.dx-review {
+  container-type: inline-size;
+  padding: 12px;
+  background: #f6f9f7;
+  border: 1px solid #deebe4;
+  border-radius: 10px;
+  margin-top: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.dx-review-top {
+  margin-bottom: 7px;
+  flex-wrap: wrap;
+}
+.dx-review-top b {
+  margin-left: auto;
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: #516960;
+  background: #e7eeea;
+}
+.dx-review p {
+  margin: 7px 0;
+  padding: 8px 10px;
+  border-left: 3px solid #93b7a6;
+  line-height: 1.6;
+  background: white;
+}
+.dx-review p span {
+  color: #537063;
+  font-size: 12px;
+  margin-right: 10px;
+}
+.dx-meter-label {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  font-size: 13px;
+  margin: 10px 0 6px;
+}
+.dx-meter {
+  position: relative;
+  border-radius: 4px;
+  height: 6px;
+  background: #dce8e2;
+}
+.dx-meter i {
+  display: block;
+  height: 100%;
+  background: #258158;
+  border-radius: inherit;
+}
+.dx-meter b {
+  position: absolute;
+  top: -3px;
+  height: 12px;
+  width: 3px;
+  background: #183d31;
+  border-radius: 2px;
+  outline: 1px solid #fff;
+}
+.dx-tune summary,
+.dx-factor summary {
+  cursor: pointer;
+  padding: 10px 0;
+  color: #176849;
+  font-size: 13px;
+  font-weight: 600;
+}
+.dx-tune summary span {
+  display: inline-block;
+  margin-left: 10px;
+  font-weight: 400;
+}
+.dx-factor summary {
+  padding-bottom: 0;
+}
+.dx-factor[open] summary {
+  padding-bottom: 6px;
+}
+.dx-metric-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(76px, 1fr));
+  gap: 10px;
+  margin-top: 5px;
+}
+.dx-metric-grid .dx-meter {
+  margin-top: 5px;
+}
+.dx-metric-grid > div[data-risk='true'] i {
+  background: #ac6b20;
+}
+@container (max-width: 340px) {
+  .dx-metric-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.dx-interests {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 7px;
+  max-height: 125px;
+  overflow-y: auto;
+}
+.dx-interests button {
+  flex-wrap: wrap;
+  font-size: 13px;
+  font-weight: 600;
+  color: #176849;
+  background: #edf6f1;
+  border: 1px solid #dcece2;
+  border-radius: 7px;
+  padding: 6px 8px;
+}
+.dx-interests button:enabled:hover {
+  background: #dceee4;
+}
+.dx-interests button:disabled {
+  opacity: 1;
+  color: #516960;
+  background: #f6f9f7;
+}
+.dx-interests button small {
+  font-size: 12px;
 }
 .dx-participation {
   grid-area: preferences;
@@ -460,7 +645,8 @@
   font-weight: 600;
   text-decoration: underline;
 }
-.dx-topic .dx-toggle {
+.dx-topic .dx-toggle,
+.dx-insights .dx-toggle {
   min-height: 40px;
   gap: 5px;
   padding: 6px 0;
@@ -502,18 +688,11 @@
   display: block;
   margin-left: 0;
 }
-@media (min-width: 1101px) {
-  .dx-habits.dx-following {
-    grid-template-areas:
-      'preferences topic'
-      'quotes replies';
-    grid-template-rows: auto auto;
-  }
-}
 @media (max-width: 1100px) {
   .dx-habits {
-    grid-template-areas: 'topic' 'preferences' 'quotes' 'replies';
-    grid-template-rows: auto;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: 'insights' 'topic' 'preferences' 'quotes' 'replies';
+    gap: 12px;
   }
 }
 @media (max-width: 420px) {

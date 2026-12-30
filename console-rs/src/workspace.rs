@@ -285,9 +285,15 @@ async fn deliver_checked(
             }
             if settings["topic_mode"] == "auto"
                 && input["lane"] == "active"
-                && (input["quote"].is_null() || s.store.active_slots_full(name).await?)
+                && (input["quote"].is_null()
+                    || s.store
+                        .active_slots_full(
+                            name,
+                            settings["topic_hourly_limit"].as_i64().unwrap_or(5),
+                        )
+                        .await?)
             {
-                return Err("本群主动接话需引用且每小时最多 5 次".into());
+                return Err("本群主动接话缺少原生引用或已达本群每小时上限".into());
             }
             if input["topic_join"] == true {
                 if !input["quote"].is_object()
