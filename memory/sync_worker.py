@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import signal
 import sqlite3
 import sys
@@ -12,8 +13,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from decrypt_sync import refresh_decrypted
-from media_sync import sync_media
+from history_source import Unavailable, files_at, fingerprint, origin_for, selection, stage, validate_plain
 from memory_ingest import ingest_memory
 
 
@@ -37,46 +37,73 @@ def handle_stop(signum, frame) -> None:  # noqa: ARG001
     STOP = True
 
 
-def repair_memory_indexes(memory_db: Path) -> dict:
-    started = time.time()
-    with sqlite3.connect(memory_db, timeout=30) as conn:
-        conn.execute("PRAGMA busy_timeout=30000")
-        conn.execute("REINDEX")
-        check = conn.execute("PRAGMA integrity_check").fetchone()[0]
-    return {"ok": check == "ok", "integrity_check": check, "elapsed_seconds": round(time.time() - started, 3)}
+def last_status(file: Path) -> dict:
+    if file.is_file() and not file.is_symlink() and file.stat().st_size < 128 * 1024:
+        try:
+            return json.loads(file.read_text("utf8"))
+        except (OSError, ValueError):
+            pass
+    return {}
 
 
 def run_once(args) -> dict:
     started = time.time()
-    refresh = refresh_decrypted(
-        source_db_dir=args.source_db_dir,
-        decrypted_dir=args.decrypted_dir,
-        keys_file=args.keys_file,
-        state_file=args.decrypt_state_file,
-        force=args.force_refresh,
-    )
-    repair = None
+    result = {"ok": False, "started_at": now_iso(), "interval_seconds": args.interval}
     try:
-        ingest = ingest_memory(args.decrypted_dir, args.memory_db)
-    except sqlite3.DatabaseError as exc:
-        if "database disk image is malformed" not in str(exc).lower():
-            raise
-        repair = repair_memory_indexes(args.memory_db)
-        if not repair.get("ok"):
-            raise
-        ingest = ingest_memory(args.decrypted_dir, args.memory_db)
-    media = sync_media(args)
-    return {
-        "ok": not refresh["failed"],
-        "started_at": datetime.fromtimestamp(started, timezone.utc).isoformat(timespec="seconds"),
-        "finished_at": now_iso(),
-        "elapsed_seconds": round(time.time() - started, 3),
-        "interval_seconds": args.interval,
-        "refresh": refresh,
-        "repair": repair,
-        "ingest": ingest,
-        "media": media,
-    }
+        selected = selection(args.runtime_dir)
+        if not selected:
+            raise Unavailable("disabled")
+        source = origin_for(args)
+        signature = files_at(source.directory)
+        stamp = fingerprint(source, signature, selected)
+        previous = last_status(args.status_file)
+        if (not args.force_refresh and previous.get("ok") and previous.get("snapshot") == stamp
+                and args.memory_db.is_file() and args.memory_db.stat().st_size > 0
+                and previous.get("archive_inode") == args.memory_db.stat().st_ino):
+            result.update(ok=True, state="ready", snapshot=stamp, unchanged=True,
+                          archive_inode=previous["archive_inode"], ingest=previous.get("ingest", {}))
+            if result["ingest"].get("unverified_groups"):
+                result["state"] = "identity_pending"
+        else:
+            # The original authorized adapter operates on a stable copy only.
+            # No fallback to another account, extraction, or partial publish.
+            with stage(source, signature, args.runtime_dir / "wechat-decrypt" / "staging") as frozen:
+                readable = frozen
+                if not source.plaintext:
+                    from decrypt_sync import refresh_decrypted
+                    # Keep all derivative files under the private temp directory.
+                    readable = frozen.parent / "view"
+                    refresh = refresh_decrypted(
+                        source_db_dir=frozen, decrypted_dir=readable, keys_file=args.keys_file,
+                        state_file=frozen.parent / "view-state.json", force=True,
+                    )
+                    if refresh.get("failed"):
+                        raise Unavailable("invalid_snapshot")
+                validate_plain(readable)
+                if selection(args.runtime_dir) != selected:
+                    raise Unavailable("snapshot_changed")
+                ingest = ingest_memory(readable, args.memory_db, selected_groups=selected)
+            result.update(ok=True, state="ready", snapshot=stamp, unchanged=False,
+                          archive_inode=args.memory_db.stat().st_ino,
+                          ingest={k: ingest[k] for k in ("chats", "messages", "matched_groups", "changed_rows", "unverified_groups")})
+            if ingest["unverified_groups"]:
+                result["state"] = "identity_pending"
+            # Media updates are isolated from text sync. An authorized export
+            # never starts network requests or consults a live media directory.
+            if not source.plaintext and args.config_file.is_file():
+                try:
+                    from media_sync import sync_media
+                    sync_media(args)
+                    result["media"] = "ready"
+                except Exception:
+                    result["media"] = "unavailable"
+    except Unavailable as exc:
+        result["state"] = exc.args[0]
+        result["ok"] = result["state"] == "disabled"
+    except (OSError, sqlite3.Error, ValueError, RuntimeError):
+        result["state"] = "source_error"
+    result.update(finished_at=now_iso(), elapsed_seconds=round(time.time() - started, 3))
+    return result
 
 
 def parse_args(argv: list[str] | None = None):
@@ -120,24 +147,29 @@ def resolve_args(args):
 
 
 def main(argv: list[str] | None = None) -> int:
+    os.umask(0o077)
     args = resolve_args(parse_args(argv))
     signal.signal(signal.SIGTERM, handle_stop)
     signal.signal(signal.SIGINT, handle_stop)
 
+    previous = None
+    reported = 0.0
     while not STOP:
         try:
             status = run_once(args)
-            write_json(args.status_file, status)
-            print(json.dumps(status, ensure_ascii=False), flush=True)
-        except Exception as exc:
-            status = {
-                "ok": False,
-                "finished_at": now_iso(),
-                "interval_seconds": args.interval,
-                "error": str(exc),
-            }
-            write_json(args.status_file, status)
-            print(json.dumps(status, ensure_ascii=False), file=sys.stderr, flush=True)
+        except Exception:
+            status = {"ok": False, "finished_at": now_iso(), "interval_seconds": args.interval,
+                      "state": "source_error"}
+        # Do not print private paths, message data, usernames or adapter output.
+        mark = (status["state"], status.get("snapshot"))
+        if args.once or mark != previous or time.monotonic() - reported >= 60:
+            try:
+                write_json(args.status_file, status)
+                print(json.dumps({"state": status["state"], "ok": status["ok"]}), flush=True)
+                previous, reported = mark, time.monotonic()
+            except OSError:
+                print("history status could not be persisted", file=sys.stderr, flush=True)
+                status["ok"] = False
 
         if args.once:
             return 0 if status.get("ok") else 1

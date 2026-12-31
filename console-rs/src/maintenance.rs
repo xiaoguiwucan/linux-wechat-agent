@@ -11,7 +11,8 @@ use std::{
 
 mod projection;
 pub(crate) use projection::{
-    active_id, is_workspace, source_name, source_path, workspace_id, workspace_path, WORKSPACE,
+    active_id, binding, is_workspace, overlays, source_name, source_path, workspace_id,
+    workspace_path, WORKSPACE,
 };
 
 pub(crate) fn initialize(root: &Path) -> Result<(), String> {
@@ -39,6 +40,12 @@ pub(crate) struct Window {
 
 fn pending(root: &Path, settings: &Value, now: i64) -> rusqlite::Result<Vec<Window>> {
     let mut db = Connection::open(root.join("ai-memory/ai_memory.sqlite"))?;
+    let merged = projection::extraction_reservations(root)?;
+    let requested = text(settings, "chat_username");
+    let requested = merged
+        .get(requested)
+        .filter(|s| !s.is_empty())
+        .map_or(requested, String::as_str);
     let mut out = vec![];
     for (file, local) in [("memory/wechat_memory.sqlite", false), (WORKSPACE, true)] {
         let path = root.join(file);
@@ -61,11 +68,11 @@ fn pending(root: &Path, settings: &Value, now: i64) -> rusqlite::Result<Vec<Wind
         let mut q=source.prepare(&format!("SELECT c.username,COALESCE((SELECT MAX(rowid) FROM messages WHERE chat_username=c.username),0)
             FROM chats c WHERE c.is_group=1 AND (?1='' OR c.username=?1) {scope}"))?;
         let tx = db.transaction()?;
-        for row in q.query_map([text(settings, "chat_username")], |r| {
+        for row in q.query_map([requested], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
         })? {
             let (chat, last) = row?;
-            if is_workspace(&chat) != local {
+            if is_workspace(&chat) != local || merged.contains_key(&chat) {
                 continue;
             }
             let cursor: Option<(i64, i64)> = tx
@@ -93,8 +100,15 @@ fn pending(root: &Path, settings: &Value, now: i64) -> rusqlite::Result<Vec<Wind
             let limit = settings["limit"].as_i64().unwrap_or(80).clamp(1, 500);
             // A burst larger than the limit must not skip older rows. Pick
             // the first window, freeze it, and let the next pass catch up.
-            let mut ids=source.prepare_cached("SELECT rowid FROM messages WHERE chat_username=?1 AND rowid>?2 AND rowid<=?3
-                AND type_label='text' AND trim(COALESCE(NULLIF(message_content,''),compress_content,''))<>'' ORDER BY rowid LIMIT ?4")?;
+            // Historical backfill is locally searchable. Never bill the model
+            // for a backlog solely because reconciliation inserted old rows.
+            let live = if local {
+                "AND message_table<>'history_items'"
+            } else {
+                ""
+            };
+            let mut ids=source.prepare_cached(&format!("SELECT rowid FROM messages WHERE chat_username=?1 AND rowid>?2 AND rowid<=?3
+                {live} AND type_label='text' AND trim(COALESCE(NULLIF(message_content,''),compress_content,''))<>'' ORDER BY rowid LIMIT ?4"))?;
             let ids = ids
                 .query_map(params![chat, prev, last, min.max(limit)], |r| {
                     r.get::<_, i64>(0)
@@ -170,6 +184,17 @@ async fn extract_due(s: &App, sem: &Value) {
         return;
     };
     for window in list.into_iter().take(3) {
+        // A previous job can spend seconds inside the model while another
+        // room changes its history settings. Recheck before reading raw data.
+        let chat = window.chat.clone();
+        let allowed = tokio::task::spawn_blocking(move || {
+            projection::extraction_reservations(&crate::runtime())
+                .is_ok_and(|reserved| !reserved.contains_key(&chat))
+        })
+        .await;
+        if !matches!(allowed, Ok(true)) {
+            continue;
+        }
         let data = json!({"chat":window.chat,"limit":sem["limit"],"batch_size":sem["batch_size"]});
         let result = crate::memories::extract(s, &Value::Null, &data, Some(&window)).await;
         if result.as_ref().is_err_and(|s| s == "记忆提取正在运行") {

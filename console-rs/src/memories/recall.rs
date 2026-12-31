@@ -9,7 +9,7 @@ use retry::read;
 
 static READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 #[cfg(test)]
-pub(super) fn fixture_context(
+pub(crate) fn fixture_context(
     ai: &Connection,
     archive: &Connection,
     chat: &str,
@@ -29,6 +29,7 @@ const DAY: i64 = 86_400;
 
 struct Query {
     chat: String,
+    title: String,
     sender: String,
     body: String,
     current: Vec<String>,
@@ -81,6 +82,7 @@ impl Query {
             visual_anchor: None,
             image_limit: cfg["image_context_limit"].as_u64().unwrap_or(3).clamp(1, 8) as usize,
             chat: sv(&cfg["recall_chat_id"]),
+            title: sv(&input["chat"]),
             sender: sv(&cfg["recall_sender"]),
             body: clip(body, 256),
             current,

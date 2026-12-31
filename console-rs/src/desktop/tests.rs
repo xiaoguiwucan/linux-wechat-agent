@@ -37,6 +37,16 @@ fn item(name: &str, y: i32, h: i32) -> Value {
     control("list item", name, geometry(280, y, 920, h))
 }
 
+pub(super) fn current_minute() -> String {
+    let mut now = chrono::Local::now();
+    if now.offset().local_minus_utc() == 0
+        && std::env::var("TZ").is_ok_and(|tz| tz == "Asia/Shanghai")
+    {
+        now += chrono::Duration::hours(8);
+    }
+    now.format("%H:%M").to_string()
+}
+
 pub(super) fn payload() -> Value {
     let bounds = geometry(0, 0, 1200, 800);
     let mut root = control("frame", "微信", bounds.clone());
@@ -85,7 +95,7 @@ pub(super) fn payload() -> Value {
     json!({"id":4,"tree":root,"rect":bounds})
 }
 
-fn muted_room() -> (Value, Value, Value) {
+pub(super) fn muted_room() -> (Value, Value, Value) {
     let mut d = desktop();
     d["windows"][0]["minimized"] = json!(true);
     let mut sibling = d["windows"][0].clone();
@@ -1056,8 +1066,9 @@ async fn monitor_flow(mode: &str, trigger: &str, delayed_preview: bool) {
     }
     {
         let mut state = shared.lock().unwrap();
+        let clock = current_minute();
         state.tree["tree"]["children"][3]["children"][0]["name"] =
-            json!(format!("演练甲群\n[1条] \n小禾: {body}\n09:19"));
+            json!(format!("演练甲群\n[1条] \n小禾: {body}\n{clock}"));
     }
     workspace::poll(&app).await.unwrap();
     assert_eq!(requests.lock().unwrap().len(), 1);
@@ -1147,7 +1158,9 @@ async fn only_explicitly_rechecked_latest_mention_can_resume_once_after_binding(
     {
         let mut state = shared.lock().unwrap();
         let controls = &mut state.tree["tree"]["children"];
-        controls[3]["children"][0]["name"] = json!("演练甲群\n小禾: @演练助手\u{2005}在吗\n09:19");
+        let clock = current_minute();
+        controls[3]["children"][0]["name"] =
+            json!(format!("演练甲群\n小禾: @演练助手\u{2005}在吗\n{clock}"));
         controls[4]["children"].as_array_mut().unwrap().push(item(
             "@演练助手\u{2005}在吗",
             411,
@@ -1205,7 +1218,9 @@ async fn persona_silence_leaves_next_alias_eligible_and_uses_only_the_planned_re
     let incoming = |body: &str, y| {
         let mut state = shared.lock().unwrap();
         let controls = &mut state.tree["tree"]["children"];
-        controls[3]["children"][0]["name"] = json!(format!("{chat}\n[1条] \n小禾: {body}\n09:19"));
+        let clock = current_minute();
+        controls[3]["children"][0]["name"] =
+            json!(format!("{chat}\n[1条] \n小禾: {body}\n{clock}"));
         controls[4]["children"]
             .as_array_mut()
             .unwrap()

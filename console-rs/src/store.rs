@@ -416,7 +416,14 @@ impl Store {
             .map_err(db_err)?;
         conn.execute("DELETE FROM records WHERE at<?1", [now() - 30 * 86400])
             .map_err(db_err)?;
+        conn.execute_batch(include_str!("history_sync/schema.sql"))
+            .map_err(db_err)?;
+        conn.execute_batch(include_str!("maintenance/history_changes.sql"))
+            .map_err(db_err)?;
         Ok(db)
+    }
+    pub(crate) fn data_dir(&self) -> &std::path::Path {
+        self.0.parent().expect("workspace database has a parent")
     }
     fn open(&self) -> R<Connection> {
         let c = Connection::open(&self.0).map_err(db_err)?;

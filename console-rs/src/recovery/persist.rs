@@ -295,7 +295,8 @@ fn insert(db: &Connection, name: &str, item: &Item, now: i64) -> rusqlite::Resul
         && item.at > 0
         && db.query_row(
             "SELECT EXISTS(SELECT 1 FROM recovery_items WHERE chat=?1 AND kind='text' AND body=?2
-            AND sender=?3 AND at/60=?4/60 AND (source<>?5 OR uid=?6))",
+            AND sender=?3 AND at/60=?4/60 AND (source<>?5 OR uid=?6)
+            AND (source<>'archive' OR NOT EXISTS (SELECT 1 FROM history_settings WHERE chat=?1)))",
             params![name, item.body, item.sender, item.at, item.source, item.uid],
             |r| r.get::<_, bool>(0),
         )?;
@@ -319,6 +320,20 @@ fn insert(db: &Connection, name: &str, item: &Item, now: i64) -> rusqlite::Resul
     }
     Ok(true)
 }
+// Once this room is managed, the history worker alone owns its archive
+// binding, source mode and enable switch. A paused room stays managed.
+fn legacy_archive(db: &Connection, name: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT NOT EXISTS (SELECT 1 FROM history_settings WHERE chat=?1)",
+        [name],
+        |r| r.get(0),
+    )
+}
+pub(super) async fn allow_legacy_archive(s: &App, chat: &str) -> R<bool> {
+    let name = chat.to_owned();
+    s.store.run(move |db| legacy_archive(db, &name)).await
+}
+
 pub(super) async fn save(
     s: &App,
     rule: &Rule,
@@ -328,6 +343,23 @@ pub(super) async fn save(
 ) -> R<Vec<Value>> {
     let name = rule.chat.clone();
     let max = limit(rule);
+    s.store
+        .run(move |db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // Settings may have changed during the read. Check before
+            // allowing a legacy row to displace a verified desktop witness.
+            if !archive.is_empty() && legacy_archive(&tx, &name)? {
+                merge_legacy(&mut native, archive, max);
+            }
+            native.sort_by_key(|i| i.at);
+            let result = save_tx(&tx, &name, &native, &warning, Utc::now().timestamp())?;
+            tx.commit()?;
+            Ok(result)
+        })
+        .await
+}
+
+fn merge_legacy(native: &mut Vec<Item>, archive: Vec<Item>, max: usize) {
     // The imported source already has stable IDs. Prefer it to an ambiguous
     // visible copy only when body and minute map to exactly one named row.
     native.retain(|item| {
@@ -346,15 +378,6 @@ pub(super) async fn save(
     });
     let available = max.saturating_sub(native.len());
     native.extend(archive.into_iter().rev().take(available));
-    native.sort_by_key(|i| i.at);
-    s.store
-        .run(move |db| {
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let result = save_tx(&tx, &name, &native, &warning, Utc::now().timestamp())?;
-            tx.commit()?;
-            Ok(result)
-        })
-        .await
 }
 
 pub(super) fn save_tx(

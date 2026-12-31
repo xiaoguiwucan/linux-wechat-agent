@@ -219,7 +219,7 @@ async function main() {
         const expected = runtimeSettings.get(chat) || {}
         return json({
           chat,
-          version: '0.24.0 · 离线示例',
+          version: '0.25.0 · 离线示例',
           mode: 'auto',
           expected,
           settings: {
@@ -1015,6 +1015,7 @@ async function main() {
     console.log('PASS  追踪按群与编号合并，疑似漏回、慢识别、记忆提醒、微信引用与判定详情')
     assert.deepEqual(errors, [])
     console.log('PASS  慢网下即时导航、分区读取、写后失效、失败重试、同名群隔离、原图归属与提取结果')
+    await require('./history-sync.cjs')(browser)
   } finally {
     barriers.forEach((gate) => gate.release())
     await browser.close()

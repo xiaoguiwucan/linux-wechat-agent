@@ -8,6 +8,7 @@ export default defineConfig({
       output: {
         manualChunks: {
           react: ['react', 'react-dom/client', 'react/jsx-runtime'],
+          icons: ['lucide-react'],
         },
       },
     },

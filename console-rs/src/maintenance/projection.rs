@@ -9,6 +9,10 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+#[path = "history.rs"]
+mod history;
+pub(super) use history::extraction_reservations;
+pub(crate) use history::{binding, overlays};
 
 pub(crate) const WORKSPACE: &str = "ai-memory/workspace_memory.sqlite";
 const IMPORT: &str = "memory/wechat_memory.sqlite";
@@ -82,9 +86,15 @@ pub(super) fn initialize(root: &Path) -> Result<(), String> {
 }
 
 fn refresh(root: &Path, dir: &Path, now: i64) -> Result<(), String> {
-    let groups = directory::memory_groups(root, dir)?;
     let records = archive::open(dir, "workspace.sqlite3")?;
-    project(root, records.as_ref(), groups, now).map_err(|_| "工作台消息投影未完成".into())
+    let settings = history::settings(root, records.as_ref()).map_err(|_| "历史记忆设置读取失败")?;
+    let bindings = settings
+        .iter()
+        .map(|(name, s)| (name.clone(), s.archive.clone()))
+        .collect();
+    let groups = directory::memory_groups(root, dir, &bindings)?;
+    project(root, records.as_ref(), groups, settings, now)
+        .map_err(|_| "工作台消息投影未完成".into())
 }
 
 pub(super) async fn watch() {
@@ -145,6 +155,7 @@ fn project(
     root: &Path,
     records: Option<&Connection>,
     groups: std::collections::BTreeMap<String, Vec<String>>,
+    mut settings: HashMap<String, history::Setting>,
     now: i64,
 ) -> rusqlite::Result<()> {
     let mut db = open(root)?;
@@ -177,6 +188,9 @@ fn project(
             )
             .optional()?;
         let fingerprint = hash(&members.join("\0"));
+        if let Some(setting) = settings.get_mut(&title) {
+            setting.verify(&members);
+        }
         let roster_changed = progress.as_ref().is_none_or(|(_, s, _)| *s != fingerprint);
         let mut previous = progress.as_ref().map_or(0, |p| p.0);
         if records.is_some() && (previous > top || progress.as_ref().is_some_and(|p| !p.2)) {
@@ -247,6 +261,11 @@ fn project(
             };
             let uid = record_uid(&title, seq, at);
             let content_hash = hash(&body);
+            if let Some(source) = records
+                .filter(|_| kind == "text" && settings.get(&title).is_some_and(|s| s.enabled))
+            {
+                history::prefer_live(&tx, source, &id, &title, (seq, at, sender, &body))?;
+            }
             tx.prepare_cached("INSERT INTO messages(message_uid,chat_username,chat_display_name,message_table,source_message_db,
                 local_id,create_time,type_label,source,message_content,content_sha256,ingested_at,sender_display_name)
                 VALUES(?1,?2,?3,'records','workspace',?4,?5,?6,'',?7,?8,?9,?10) ON CONFLICT(message_uid) DO NOTHING")?
@@ -263,6 +282,7 @@ fn project(
         db.execute("UPDATE workspace_progress SET active=0 WHERE chat=?1", [id])?;
     }
     if let Some(source) = records {
+        history::sync(&mut db, source, &settings, &extended, &stamp, now)?;
         project_recovery(&mut db, source, &stamp, now)?;
     }
     let stored = db
@@ -310,7 +330,8 @@ fn project_recovery(
         .prepare(
             "SELECT p.chat,c.display_name,COALESCE(r.seq,0)
         FROM workspace_progress p JOIN chats c ON c.username=p.chat
-        LEFT JOIN workspace_recovery_progress r ON r.chat=p.chat WHERE p.active=1 AND c.is_group=1",
+        LEFT JOIN workspace_recovery_progress r ON r.chat=p.chat WHERE p.active=1 AND c.is_group=1
+        AND NOT EXISTS (SELECT 1 FROM workspace_history h WHERE h.chat=p.chat)",
         )?
         .query_map([], |r| {
             Ok((
@@ -378,11 +399,15 @@ fn project_recovery(
 }
 
 #[cfg(test)]
+#[path = "history_tests.rs"]
+mod history_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
-    fn setup() -> (tempfile::TempDir, PathBuf, Connection) {
+    pub(super) fn setup() -> (tempfile::TempDir, PathBuf, Connection) {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("workspace");
         for path in [

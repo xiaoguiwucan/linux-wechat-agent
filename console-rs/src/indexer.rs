@@ -27,6 +27,16 @@ pub(crate) use search::ranked as recall_dialogue;
 #[cfg(test)]
 mod tests;
 mod worker;
+#[cfg(test)]
+pub(crate) fn history_fixture(root: &Path, chat: &str, index: bool) -> Value {
+    let paths = Files::new(root, 5.);
+    if index {
+        worker::run(&paths, 5000, 0, DIM).unwrap();
+    }
+    let mut result = search::find(&paths, "交接班", chat, 50, 0).unwrap();
+    result["status"] = status(&paths).unwrap();
+    result
+}
 type ResultValue = Result<Value, String>;
 const DIM: usize = 384;
 #[derive(Clone)]
@@ -57,6 +67,15 @@ impl Files {
 
     fn local(&self) -> bool {
         self.source.ends_with("workspace_memory.sqlite")
+    }
+
+    fn overlays(&self) -> rusqlite::Result<HashMap<String, String>> {
+        let root = self
+            .ai
+            .parent()
+            .and_then(Path::parent)
+            .ok_or(rusqlite::Error::InvalidPath(self.ai.clone()))?;
+        crate::maintenance::overlays(root)
     }
 
     fn sources(&self) -> impl Iterator<Item = Self> {
@@ -119,15 +138,21 @@ fn local(at: Option<i64>) -> String {
 }
 fn status(paths: &Files) -> rusqlite::Result<Value> {
     let mut out = json!({"ok":paths.ai.is_file(),"source_memory_db":paths.source,"ai_db":paths.ai});
+    let overlays = paths.overlays()?;
+    let aliases = json!(overlays.keys().collect::<Vec<_>>()).to_string();
     for files in paths.sources() {
         let db = read(&files.source)?;
-        for (k, t) in [("source_messages", "messages"), ("source_chats", "chats")] {
-            out[k] = json!(
-                out[k].as_i64().unwrap_or_default()
-                    + db.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r
-                        .get::<_, i64>(0))?
-            );
-        }
+        let hidden = if files.local() { "[]" } else { &aliases };
+        let messages = crate::archive::visible_messages(&db, hidden)?;
+        let chats = db.query_row(
+            "SELECT count(*) FROM chats WHERE ?1='[]' OR
+            username NOT IN (SELECT value FROM json_each(?1))",
+            [hidden],
+            |r| r.get::<_, i64>(0),
+        )?;
+        out["source_messages"] =
+            json!(out["source_messages"].as_i64().unwrap_or_default() + messages);
+        out["source_chats"] = json!(out["source_chats"].as_i64().unwrap_or_default() + chats);
     }
     if paths.ai.is_file() {
         let db = read(&paths.ai)?;
@@ -140,6 +165,19 @@ fn status(paths: &Files) -> rusqlite::Result<Value> {
                     + db.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r
                         .get::<_, i64>(0))?
             );
+        }
+        if !overlays.is_empty() {
+            let (chunks, messages) = db.query_row(
+                "SELECT count(*), count(m.message_uid)
+                FROM ai_chunks c LEFT JOIN ai_indexed_messages m ON m.message_uid=c.chunk_uid
+                WHERE c.chat_username IN (SELECT value FROM json_each(?1))",
+                [&aliases],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )?;
+            out["indexed_chunks"] =
+                json!(out["indexed_chunks"].as_i64().unwrap_or_default() - chunks);
+            out["indexed_messages"] =
+                json!(out["indexed_messages"].as_i64().unwrap_or_default() - messages);
         }
         let mut latest = 0;
         for key in ["last_source_create_time", "workspace_source_create_time"] {
@@ -168,6 +206,7 @@ fn status(paths: &Files) -> rusqlite::Result<Value> {
     Ok(out)
 }
 fn chats(paths: &Files) -> rusqlite::Result<Value> {
+    let overlays = paths.overlays()?;
     let mut indexed = HashMap::new();
     if paths.ai.is_file() {
         let ai = read(&paths.ai)?;
@@ -195,7 +234,11 @@ fn chats(paths: &Files) -> rusqlite::Result<Value> {
             "message_count":r.get::<_,i64>(3)?,"indexed_count":indexed.get(&chat).copied().unwrap_or(0),
             "latest_time":latest,"latest_time_text":local(latest)}))
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
-        all.extend(chats);
+        all.extend(
+            chats
+                .into_iter()
+                .filter(|c| !overlays.contains_key(text(c, "username"))),
+        );
     }
     all.sort_by_key(|v| std::cmp::Reverse(v["latest_time"].as_i64().unwrap_or_default()));
     Ok(json!({"chats":all}))

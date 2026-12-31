@@ -3,6 +3,8 @@
 
 mod actions;
 mod catalog;
+pub(crate) mod history;
+pub(crate) use history::HistoryRow;
 mod intake;
 pub(crate) use intake::EchoWatch;
 mod pages;

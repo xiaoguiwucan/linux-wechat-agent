@@ -11,9 +11,11 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -88,10 +90,12 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def open_readonly(path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(path))
-    conn.execute("PRAGMA query_only=ON")
-    return conn
+@contextmanager
+def open_readonly(path: Path):
+    with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.execute("PRAGMA trusted_schema=OFF")
+        conn.execute("PRAGMA query_only=ON")
+        yield conn
 
 
 def table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
@@ -251,6 +255,14 @@ def init_memory_db(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_message_media_status
             ON message_media(status);
 
+        CREATE TABLE IF NOT EXISTS history_identity (
+            title TEXT PRIMARY KEY, chat_username TEXT NOT NULL,
+            state TEXT NOT NULL CHECK(state IN ('verified','conflict','missing'))
+        );
+        CREATE TABLE IF NOT EXISTS history_names (
+            chat_username TEXT NOT NULL, member_username TEXT NOT NULL, display_name TEXT NOT NULL,
+            PRIMARY KEY(chat_username,member_username)
+        );
         CREATE TABLE IF NOT EXISTS ingest_runs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             started_at TEXT NOT NULL,
@@ -289,7 +301,8 @@ def iter_message_tables(message_db: Path):
             "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%' ORDER BY name"
         ).fetchall()
     for (table_name,) in rows:
-        yield table_name, table_to_username.get(table_name, "")
+        if re.fullmatch(r"Msg_[a-fA-F0-9]{32}", table_name):
+            yield table_name, table_to_username.get(table_name, "")
 
 
 def ingest_chat(
@@ -299,7 +312,10 @@ def ingest_chat(
     message_db: Path,
     contacts: dict[str, dict[str, str]],
     sessions: dict[str, dict],
+    cutoff: int = 0,
+    logical_db: str | None = None,
 ) -> int:
+    origin = logical_db or str(message_db)
     display_name = contacts.get(chat_username, {}).get("display_name") or chat_username or table_name
     session = sessions.get(chat_username, {})
     is_group = 1 if chat_username.endswith("@chatroom") else 0
@@ -330,12 +346,13 @@ def ingest_chat(
             session.get("last_timestamp"),
             session.get("sort_timestamp"),
             table_name,
-            str(message_db),
+            origin,
             now,
         ),
     )
 
     inserted = 0
+    seen_members = set()
     with open_readonly(message_db) as msg_conn:
         rows = msg_conn.execute(
             f"""
@@ -344,8 +361,9 @@ def ingest_chat(
                    server_seq, origin_source, source, message_content,
                    compress_content, packed_info_data, WCDB_CT_message_content
             FROM [{table_name}]
+            WHERE create_time >= ?
             ORDER BY create_time, local_id
-            """
+            """, (cutoff,)
         )
         for row in rows:
             (
@@ -368,6 +386,19 @@ def ingest_chat(
             ) = row
             decoded_content = decompress_content(message_content, content_ct)
             decoded_compress = decompress_content(compress_content, None)
+            if is_group:
+                raw = decoded_content or decoded_compress or ""
+                if isinstance(raw, str):
+                    prefix = re.match(r"^([a-zA-Z0-9_.@-]{1,192}):(?:\r?\n|<)", raw)
+                    author = prefix.group(1) if prefix else ""
+                    display = contacts.get(author, {}).get("display_name")
+                    if author and author not in seen_members and display and display != author:
+                        seen_members.add(author)
+                        out_conn.execute(
+                            "INSERT INTO history_names VALUES(?,?,?) ON CONFLICT(chat_username, member_username) "
+                            "DO UPDATE SET display_name=excluded.display_name",
+                            (chat_username, author, display),
+                        )
             base_type, app_subtype = split_msg_type(local_type)
             uid = content_hash(chat_username or table_name, table_name, local_id, server_id, create_time)
             body_hash = content_hash(decoded_content, decoded_compress, source, local_type)
@@ -390,6 +421,7 @@ def ingest_chat(
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(message_uid) DO UPDATE SET
                     chat_display_name=excluded.chat_display_name,
+                    source_message_db=excluded.source_message_db,
                     server_id=excluded.server_id,
                     local_type=excluded.local_type,
                     base_type=excluded.base_type,
@@ -415,7 +447,7 @@ def ingest_chat(
                     chat_username or table_name,
                     display_name,
                     table_name,
-                    str(message_db),
+                    origin,
                     local_id,
                     server_id,
                     local_type,
@@ -452,7 +484,8 @@ def resolve_paths(decrypted_dir: Path) -> tuple[list[Path], Path | None, Path | 
     return message_dbs, contact_db if contact_db.exists() else None, session_db if session_db.exists() else None
 
 
-def ingest_memory(decrypted_dir: Path, memory_db: Path, dry_run: bool = False) -> dict:
+def ingest_memory(decrypted_dir: Path, memory_db: Path, dry_run: bool = False, *,
+                  selected_groups: dict[str, tuple[str, int]] | None = None) -> dict:
     root = Path.cwd()
     if not decrypted_dir.is_absolute():
         decrypted_dir = root / decrypted_dir
@@ -466,9 +499,29 @@ def ingest_memory(decrypted_dir: Path, memory_db: Path, dry_run: bool = False) -
     contacts = load_contact_names(contact_db)
     sessions = load_sessions(session_db)
 
+    # A name is safe only when one chatroom has it and no other session
+    # shares it. Pre-bound IDs do not follow a new chat with an old title.
+    selected = {}
+    identities = {}
+    if selected_groups is not None:
+        by_title = {}
+        for uid, info in contacts.items():
+            by_title.setdefault(info["display_name"].strip(), set()).add(uid)
+        for title, (binding, days) in selected_groups.items():
+            matches = by_title.get(title, set())
+            identities[title] = (binding, "conflict" if matches else "missing")
+            if len(matches) != 1:
+                continue
+            uid = next(iter(matches))
+            if uid.endswith("@chatroom") and (not binding or binding == uid) and 1 <= days <= 365:
+                identities[title] = (uid, "verified")
+                selected[uid] = int(time.time()) - 86400 * days
+
     discovered = []
     for message_db in message_dbs:
         for table_name, chat_username in iter_message_tables(message_db):
+            if selected_groups is not None and chat_username not in selected:
+                continue
             with open_readonly(message_db) as conn:
                 count = conn.execute(f"SELECT COUNT(*) FROM [{table_name}]").fetchone()[0]
             discovered.append(
@@ -486,17 +539,56 @@ def ingest_memory(decrypted_dir: Path, memory_db: Path, dry_run: bool = False) -
     memory_db.parent.mkdir(parents=True, exist_ok=True)
     started_at = utc_now_iso()
     started_mono = time.time()
-    with sqlite3.connect(memory_db, timeout=15) as out_conn:
+    with closing(sqlite3.connect(memory_db, timeout=15)) as out_conn, out_conn:
         out_conn.execute("PRAGMA busy_timeout=15000")
         init_memory_db(out_conn)
+        out_conn.execute("BEGIN IMMEDIATE")
+        if selected_groups is not None:
+            available = {m["chat_username"] for m in discovered}
+            for title, (uid, state) in identities.items():
+                prior = out_conn.execute(
+                    "SELECT chat_username FROM history_identity WHERE title=?", (title,)
+                ).fetchone()
+                # Before the UI pins this room, also protect the very first
+                # successful binding. Never switch to a second room by title.
+                pinned = selected_groups[title][0] or (prior[0] if prior else "")
+                if not pinned:
+                    legacy = [
+                        row[0]
+                        for row in out_conn.execute(
+                            "SELECT username FROM chats WHERE trim(display_name)=? AND is_group=1",
+                            (title,),
+                        ).fetchall()
+                    ]
+                    if len(legacy) == 1:
+                        pinned = legacy[0]
+                    elif len(legacy) > 1:
+                        selected.pop(uid, None)
+                        state = "conflict"
+                if state == "verified" and pinned and pinned != uid:
+                    selected.pop(uid, None)
+                    state = "conflict"
+                if state == "verified" and uid not in available:
+                    state = "missing"
+                out_conn.execute(
+                    "INSERT INTO history_identity VALUES(?,?,?) ON CONFLICT(title) DO UPDATE SET "
+                    "chat_username=excluded.chat_username,state=excluded.state",
+                    (title, uid if state == "verified" else pinned, state),
+                )
+            discovered = [m for m in discovered if m["chat_username"] in selected]
+
+        # Keep temporary filenames and account paths out of stored diagnostics.
+        reports = [{**m, "message_db": "message/" + Path(m["message_db"]).name} for m in discovered] \
+            if selected_groups is not None else discovered
         cur = out_conn.execute(
             "INSERT INTO ingest_runs (started_at, source_dir, details_json) VALUES (?, ?, ?)",
-            (started_at, str(decrypted_dir), json.dumps({"tables": discovered}, ensure_ascii=False)),
+            (started_at, "snapshot" if selected_groups is not None else str(decrypted_dir),
+             json.dumps({"tables": reports}, ensure_ascii=False)),
         )
         run_id = cur.lastrowid
 
         total = 0
-        for item in discovered:
+        for item, report in zip(discovered, reports):
             inserted = ingest_chat(
                 out_conn,
                 item["chat_username"],
@@ -504,6 +596,8 @@ def ingest_memory(decrypted_dir: Path, memory_db: Path, dry_run: bool = False) -
                 Path(item["message_db"]),
                 contacts,
                 sessions,
+                selected.get(item["chat_username"], 0),
+                report["message_db"],
             )
             total += inserted
 
@@ -524,7 +618,7 @@ def ingest_memory(decrypted_dir: Path, memory_db: Path, dry_run: bool = False) -
                 chat_count,
                 json.dumps(
                     {
-                        "tables": discovered,
+                        "tables": reports,
                         "upserted_rows": total,
                         "elapsed_seconds": round(time.time() - started_mono, 3),
                         "type_counts": dict(type_rows),
@@ -541,7 +635,9 @@ def ingest_memory(decrypted_dir: Path, memory_db: Path, dry_run: bool = False) -
         "memory_db": str(memory_db),
         "chats": chat_count,
         "messages": message_count,
+        "matched_groups": len({m["chat_username"] for m in discovered}),
         "changed_rows": total,
+        "unverified_groups": len(identities) - len({m["chat_username"] for m in discovered}),
         "pruned_ingest_runs": pruned_runs,
         "type_counts": dict(type_rows),
     }

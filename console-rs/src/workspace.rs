@@ -764,7 +764,10 @@ pub(crate) async fn dispatch(s: &Arc<App>) -> R<Option<tokio::sync::oneshot::Rec
         let mut sample = None;
         let result = scheduler
             .capture(&s.desktop, &rules, &full, |frame| {
-                sample.get_or_insert_with(|| crate::recovery::Sample::read(frame));
+                sample.get_or_insert_with(|| {
+                    crate::desktop::history::observe(frame, &rules);
+                    crate::recovery::Sample::read(frame)
+                });
                 crate::photos::observe(s, frame);
             })
             .await;

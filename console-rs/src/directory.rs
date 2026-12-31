@@ -166,10 +166,39 @@ pub(crate) fn ambiguous_sender(chat: &str, sender: &str) -> bool {
 
 /// Only rooms established by a trusted directory or a verified desktop
 /// roster. Rules, sidebar hints and raw message rows cannot create a room.
-pub(crate) fn memory_groups(root: &Path, dir: &Path) -> R<BTreeMap<String, Vec<String>>> {
-    let archive = index(root)?;
+pub(crate) fn memory_groups(
+    root: &Path,
+    dir: &Path,
+    bindings: &std::collections::HashMap<String, String>,
+) -> R<BTreeMap<String, Vec<String>>> {
+    let mut archive = index(root)?;
+    if !bindings.is_empty() {
+        if let Some(db) = archive::open(root, DB)? {
+            for (title, id) in bindings {
+                if !id.is_empty() && !archive::identity_ok(&db, title, id) {
+                    archive.revoked.insert(title.clone());
+                }
+            }
+        }
+    }
     let saved = read_snapshots(&dir.join("rosters.json"))?;
     let mut groups = BTreeMap::new();
+    // A pinned id can bring an existing workspace group and its unique
+    // archive together. A shared label, duplicates and private chats cannot.
+    for (title, id) in bindings {
+        if id.ends_with("@chatroom")
+            && !crate::maintenance::is_workspace(id)
+            && archive
+                .groups
+                .get(title)
+                .is_some_and(|ids| ids.len() == 1 && &ids[0] == id)
+            && !archive.private.contains(title)
+            && !archive.revoked.contains(title)
+            && !crate::discovery::ambiguous(title)
+        {
+            groups.insert(title.clone(), vec![]);
+        }
+    }
     for title in saved
         .known
         .keys()
@@ -177,7 +206,16 @@ pub(crate) fn memory_groups(root: &Path, dir: &Path) -> R<BTreeMap<String, Vec<S
         .chain(saved.groups.iter().map(|g| &g.chat))
     {
         if archive.private.contains(title)
-            || archive.groups.contains_key(title)
+            || archive.revoked.contains(title)
+            // A trusted desktop room may continue working while the
+            // importer verifies its first id, or in desktop-only mode.
+            // Without a pin it may not alias or read that native group.
+            || archive.groups.get(title).is_some_and(|ids| {
+                ids.len()!=1 || !bindings.get(title).is_some_and(String::is_empty)
+            })
+            || bindings.get(title).is_some_and(|id| {
+                !id.is_empty() && archive.groups.values().any(|ids| ids.contains(id))
+            })
             || crate::discovery::ambiguous(title)
         {
             continue;
@@ -212,7 +250,7 @@ fn unique(root: &Path, chat: &str) -> R<()> {
                     |r| Ok((r.get(0)?,r.get(1)?)),
                 )
                 .map_err(|_| "无法核对同名群")?;
-            if same > 1 || private > 0 {
+            if same > 1 || private > 0 || archive::revoked_titles(&db)?.contains(chat) {
                 return Err(AMBIGUOUS.into());
             }
         }
@@ -298,6 +336,7 @@ struct Index {
     // associate a title-bound live rule or capture with one of them.
     groups: BTreeMap<String, Vec<String>>,
     private: HashSet<String>,
+    revoked: HashSet<String>,
 }
 fn index(root: &Path) -> R<Index> {
     let mut index = Index::default();
@@ -307,6 +346,7 @@ fn index(root: &Path) -> R<Index> {
     if !has_chats(&db)? {
         return Ok(index);
     }
+    index.revoked = archive::revoked_titles(&db)?;
     // The directory does not touch the message table or aggregate history.
     let mut statement = db
         .prepare("SELECT username,coalesce(display_name,''),coalesce(is_group,0) FROM chats")
@@ -419,7 +459,13 @@ fn observed(dir: &Path, chat: &str, live: &Value) -> R<Vec<Value>> {
 
 // Build list and detail through the same lookup. A client cannot request
 // private contacts by supplying a raw username or an unverified title.
-fn directory(root: &Path, dir: &Path, rules: &[Rule], live: &Value, id: Option<&str>) -> R<Value> {
+pub(crate) fn directory(
+    root: &Path,
+    dir: &Path,
+    rules: &[Rule],
+    live: &Value,
+    id: Option<&str>,
+) -> R<Value> {
     let mut warnings = vec![];
     let mut chats = index(root).unwrap_or_else(|_| {
         warnings.push("同步库暂不可用，仅显示工作台和微信已核验的群。");
@@ -475,6 +521,7 @@ fn directory(root: &Path, dir: &Path, rules: &[Rule], live: &Value, id: Option<&
         let conflict = ids.len() > 1
             || ambiguous.contains(name.as_str())
             || chats.private.contains(name)
+            || chats.revoked.contains(name)
             || crate::discovery::ambiguous(name);
         let snapshot = snapshots.get(name.as_str()).filter(|_| !conflict);
         // If multiple archives share a title keep the rule separate and do

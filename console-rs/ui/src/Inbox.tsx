@@ -225,7 +225,13 @@ export function Inbox({ live, overview, open, refresh, busy, notify }: Props) {
         </div>
         <small className="in-source">
           <span className="dot" />
-          微信当前窗口 <a href="#history">消息归档</a>
+          当前窗口 <a href="#history">消息归档</a>
+          <a
+            href={'#history-sync' +
+              (live?.verified && live.group && chat ? '?chat=' + encodeURIComponent(chat) : '')}
+          >
+            历史同步
+          </a>
         </small>
       </section>
       <section className="conversation">

@@ -211,6 +211,17 @@ fn quote_for_me(v: &Value, binding: &str) -> bool {
         .as_str()
         .is_none_or(|target| !binding.is_empty() && target.eq_ignore_ascii_case(binding))
 }
+
+// A native Qt row has no source label. Only the receive-only live bridges
+// may add a second witness or extend the suffix beyond the observed delta.
+fn live_witness(row: &Value) -> bool {
+    matches!(text(row, "message_source"), "atspi" | "notifications")
+}
+
+fn live_row(row: &Value) -> bool {
+    row["message_source"].is_null() || live_witness(row)
+}
+
 impl Proof {
     fn from_hint(hint: &Hint, binding: &str, direct: bool) -> Self {
         Self {
@@ -225,6 +236,9 @@ impl Proof {
         Self::check_row(v, rule).ok()
     }
     fn check_row(v: &Value, rule: &Rule) -> Result<Self, &'static str> {
+        if !live_row(v) {
+            return Err("非实时来源，已跳过接话");
+        }
         let sender = text(v, "sender");
         let body = text(v, "text");
         if sender.is_empty() {
@@ -273,7 +287,8 @@ impl Proof {
         Ok(proof)
     }
     fn verified(&self, v: &Value) -> bool {
-        v["kind"] == "text"
+        live_row(v)
+            && v["kind"] == "text"
             && (self.direct || quote_for_me(v, &self.binding))
             && v["own"] != true
             && v["text"] == self.body
@@ -359,6 +374,25 @@ impl Batch {
                     .map(|p| (back, p))
             })
             .collect();
+        // A previously witnessed @ moves away from the tail when its own
+        // author adds the question. Retain the proof, but keep the normal
+        // merge timer when this is still one confirmed speaker's turn.
+        if !self.interrupted
+            && self.protected.iter().all(|(back, direct)| {
+                let mut suffix = self.evidence.iter().rev();
+                suffix.by_ref().take(*back).all(|p| {
+                    p.as_ref()
+                        .is_some_and(|p| p.sender == direct.sender && p.quote.is_none())
+                }) && suffix.next().and_then(Option::as_ref).is_some_and(|p| {
+                    p.direct
+                        && p.sender == direct.sender
+                        && p.body == direct.body
+                        && p.quote == direct.quote
+                })
+            })
+        {
+            return;
+        }
         self.interrupted = true;
         self.reason = "已核实前文 @ 或引用本人，按原发言人单独处理".into();
         self.wait = Duration::ZERO;
@@ -567,6 +601,9 @@ impl Batch {
         rate: usize,
     ) -> Option<Vec<Turn>> {
         let tail = rows.last()?;
+        if !live_row(tail) {
+            return None;
+        }
         let latest = Proof::from_row(tail, rule);
         let media = tail["kind"] == "image"
             && tail["own"] != true
@@ -590,7 +627,7 @@ impl Batch {
             rows.iter()
                 .rev()
                 .take(24)
-                .take_while(|r| r["message_source"].is_string())
+                .take_while(|r| live_witness(r))
                 .count()
         } else {
             0
@@ -631,17 +668,13 @@ impl Batch {
                 proofs[i] = None;
             }
         }
+        // Missing senders remain boundaries. Looking up even a recent exact
+        // match in the history database could turn an old anonymous @ into
+        // an immediate reply when the chat view is redrawn.
         for (proof, row) in proofs.iter_mut().zip(span) {
-            if !self.guarded() && proof.is_none() && row["message_source"].is_string() {
+            if !self.guarded() && proof.is_none() && live_witness(row) {
                 *proof = Proof::from_row(row, rule)
             }
-        }
-        if rule.policy["independent_source"] != false
-            && !self.guarded()
-            && proofs.iter().any(Option::is_none)
-            && self.options.count > 1
-        {
-            align_archive(rule, span, &mut proofs);
         }
         // A direct mention stays attached to its own speaker if someone else
         // interrupts. Never join across a gap, a person change or another @.
@@ -745,84 +778,6 @@ impl Batch {
         }
         (!turns.is_empty()).then_some(turns)
     }
-}
-
-// Optional corroboration for a same-poll burst. The plaintext archive may lag,
-// or may not exist. Require the exact newest sequence from the unique group,
-// a current timestamp and the same non-empty member ID as the named live row.
-// Unknown authors otherwise remain boundaries. Nothing in this path authorises
-// opening a chat, replaying archived messages or selecting an older tail.
-fn align_archive(rule: &Rule, rows: &[Value], proofs: &mut [Option<Proof>]) {
-    let Ok(group) = crate::scope::group_id(&rule.chat) else {
-        return;
-    };
-    if group.is_empty() {
-        return;
-    }
-    let path = crate::runtime().join("memory/wechat_memory.sqlite");
-    let Ok(db) =
-        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-    else {
-        return;
-    };
-    let _ = db.busy_timeout(Duration::from_millis(60));
-    let _ = align(&db, &group, rows, proofs, rule);
-}
-fn align(
-    db: &rusqlite::Connection,
-    group: &str,
-    rows: &[Value],
-    proofs: &mut [Option<Proof>],
-    rule: &Rule,
-) -> rusqlite::Result<()> {
-    let Some(tail) = proofs.last().and_then(|v| v.clone()) else {
-        return Ok(());
-    };
-    let mut q = db.prepare(
-        "SELECT type_label,coalesce(nullif(message_content,''),compress_content,''),create_time
-        FROM messages WHERE chat_username=?1 ORDER BY create_time DESC,local_id DESC LIMIT ?2",
-    )?;
-    let mut source = q.query(rusqlite::params![group, rows.len()])?;
-    let now = chrono::Utc::now().timestamp();
-    let mut owner = String::new();
-    let mut validated = vec![];
-    for i in (0..rows.len()).rev() {
-        let Some(r) = source.next()? else {
-            break;
-        };
-        let raw = r.get::<_, String>(1)?;
-        let Some((id, body)) = raw.split_once(":\n") else {
-            break;
-        };
-        if r.get::<_, String>(0)? != "text"
-            || !(0..=60).contains(&now.saturating_sub(r.get(2)?))
-            || id.is_empty()
-            || !id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"@_-.".contains(&b))
-            || rows[i]["kind"] != "text"
-            || rows[i]["own"] == true
-            || rows[i]["text"] != body
-            || proofs[i].as_ref().is_some_and(|p| p.sender != tail.sender)
-        {
-            break;
-        }
-        if owner.is_empty() {
-            owner = id.to_string();
-        }
-        if owner != id || std::env::var("WECHAT_ACCOUNT_USERNAME").is_ok_and(|name| name == id) {
-            break;
-        }
-        if proofs[i].is_none() {
-            let mut named = rows[i].clone();
-            named["sender"] = json!(tail.sender);
-            validated.push((i, Proof::from_row(&named, rule)));
-        }
-    }
-    for (i, item) in validated {
-        proofs[i] = item;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -977,28 +932,70 @@ mod tests {
     }
 
     #[test]
-    fn unknown_qt_speaker_requires_recent_ordered_group_evidence() {
-        let c = rusqlite::Connection::open_in_memory().unwrap();
-        c.execute_batch("CREATE TABLE messages(chat_username TEXT,type_label TEXT,message_content TEXT,compress_content TEXT,create_time INTEGER,local_id INTEGER);
-            INSERT INTO messages VALUES('G','text','wxid_a:
-明天',NULL,unixepoch(),1),('G','text','wxid_a:
-几点',NULL,unixepoch(),2),('H','text','wxid_b:
-点名',NULL,unixepoch(),3);").unwrap();
+    fn history_cannot_restore_an_old_mention_or_own_quote_in_a_live_burst() {
         let r = rule();
-        let rows = vec![msg("", "明天"), msg("甲", "几点")];
-        let evidence = || vec![None, Proof::from_row(&rows[1], &r)];
-        let mut proofs = evidence();
-        align(&c, "G", &rows, &mut proofs, &r).unwrap();
-        assert_eq!(proofs[0].as_ref().unwrap().sender, "甲");
-        let mut wrong = evidence();
-        align(&c, "H", &rows, &mut wrong, &r).unwrap();
-        assert!(wrong[0].is_none());
-        for sql in ["UPDATE messages SET message_content='wxid_b:'||char(10)||'明天' WHERE local_id=1",
-            "UPDATE messages SET message_content='wxid_a:'||char(10)||'明天',create_time=unixepoch()-600 WHERE local_id=1"]{
-            c.execute_batch(sql).unwrap();
-            let mut unknown=evidence();
-            align(&c,"G",&rows,&mut unknown,&r).unwrap();
-            assert!(unknown[0].is_none());
+        let now = Instant::now();
+        for source in [
+            "archive", "recovery", "desktop", "native", "export", "unknown", "",
+        ] {
+            for quoted in [true, false] {
+                let mut old = msg(
+                    "甲",
+                    if quoted {
+                        "为什么"
+                    } else {
+                        "@小风 在吗"
+                    },
+                );
+                if quoted {
+                    old["quoted_target"] = json!("小风");
+                    old["quote_text"] = json!("昨天的答复");
+                }
+                old["message_source"] = json!(source);
+                let mut tail = msg("甲", "晚点再聊");
+                tail["message_source"] = json!("atspi");
+                // Neither a wider unread delta nor a contiguous run of
+                // source labels can make a history row an incoming turn.
+                for added in [1, 2] {
+                    let mut batch = Batch::new(&r, now);
+                    let rows = vec![old.clone(), tail.clone()];
+                    feed(&mut batch, &r, &rows, added, now);
+                    let turns = batch.resolve(&rows, &r, now, 1).unwrap();
+                    assert_eq!(turns.len(), 1);
+                    assert_eq!(turns[0].newest["parts"], json!(["晚点再聊"]));
+                    assert!(turns[0].newest["self_mention"].is_null());
+                }
+                let mut only = Batch::new(&r, now);
+                let rows = [old];
+                feed(&mut only, &r, &rows, 1, now);
+                assert!(only.resolve(&rows, &r, now, 1).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn only_live_witnesses_can_bind_an_earlier_anonymous_mention() {
+        let r = rule();
+        let now = Instant::now();
+        let body = "@小风 在吗";
+        for source in [None, Some("atspi"), Some("notifications")] {
+            let rows = vec![msg("", body), msg("甲", "下班啦")];
+            let mut batch = Batch::new(&r, now);
+            feed(&mut batch, &r, &rows, 2, now);
+            let mut live = rows;
+            if let Some(source) = source {
+                live[0]["sender"] = json!("甲");
+                live[0]["message_source"] = json!(source);
+            }
+            let turns = batch.resolve(&live, &r, now, 1).unwrap();
+            assert_eq!(turns.len(), 1);
+            if source.is_some() {
+                assert_eq!(turns[0].newest["parts"], json!([body, "下班啦"]));
+                assert_eq!(turns[0].newest["self_mention"], "小风");
+            } else {
+                assert_eq!(turns[0].newest["parts"], json!(["下班啦"]));
+                assert!(turns[0].newest["self_mention"].is_null());
+            }
         }
     }
 

@@ -15,7 +15,7 @@
   <a href="https://hub.docker.com/r/xiaoguiwucan/linux-wechat-agent">
     <img alt="DockerHub" src="https://img.shields.io/badge/DockerHub-xiaoguiwucan%2Flinux--wechat--agent-2496ED?style=for-the-badge&logo=docker&logoColor=white">
   </a>
-  <img alt="Version" src="https://img.shields.io/badge/Version-v0.24.0-00A86B?style=for-the-badge">
+  <img alt="Version" src="https://img.shields.io/badge/Version-v0.25.0-00A86B?style=for-the-badge">
   <img alt="Platforms" src="https://img.shields.io/badge/Platforms-amd64%20%7C%20arm64-6C5CE7?style=for-the-badge">
 </p>
 
@@ -31,7 +31,7 @@
 
 </div>
 
-WeChatAgent v0.24.0 通过 Rust 和 React 工作台统一管理微信消息、自动接话、群记忆、技能和系统设置。登录微信后，可在“消息中心”查看当前窗口、起草回复和核对投递。在“自动接话”为不同群分别设置关闭、仅生成草稿或自动发送。**新安装默认关闭自动接话。**
+WeChatAgent v0.25.0 通过 Rust 和 React 工作台统一管理微信消息、自动接话、历史同步、群记忆、技能和系统设置。登录微信后，可在“消息中心”查看当前窗口、起草回复、核对投递和按群对账历史消息。在“自动接话”为不同群分别设置关闭、仅生成草稿或自动发送。**新安装默认关闭自动接话与按群历史同步。**
 
 [工作台使用指南](docs/WORKSPACE.md) · [消息处理追踪](docs/WORKSPACE.md#消息处理追踪) · [NAS 部署与回滚](docs/DEPLOY_NAS.md) · [更新日志](CHANGELOG.md)
 
@@ -48,7 +48,8 @@ WeChatAgent v0.24.0 通过 Rust 和 React 工作台统一管理微信消息、�
 | 记录与日志 | 分开查看工作台记录、历史消息、事实和会话，恢复草稿，核对投递状态，筛选并导出本页 JSON |
 | 浏览器微信 | 通过 `wechat-selkies` 在浏览器操作 Linux 微信，HTTPS 端口 `3001`，容器间访问 Pelorus 使用 `3000` |
 | 桌面设置 | 启动时自动登录、按需夜间重启、持续检查登录状态并限制重试次数 |
-| 聊天同步 | 实时收信读取微信窗口和通知。可选的历史同步服务需另行配置账号和数据源，只读解密微信本地数据库并增量导入消息、成员和媒体 |
+| 聊天同步 | 实时收信读取微信窗口、通知和 AT-SPI。可选的历史同步服务需另行配置账号和授权数据源，仅做只读对账与增量导入，永不触发或唤醒实时回复 |
+| [历史同步](docs/V025.md) | 在「消息中心 → 历史同步」按群开启合并核对、仅微信桌面或仅历史库与导入，支持已补收/已去重/待核对筛选、分批进度与单群 JSON / ChatLab 0.0.2 导入；严格只读，不触发实时回复 |
 | 长期记忆 | 消息索引、事实库、人物画像、群摘要、知识图谱、关系视图 |
 | [接话习惯](docs/VISION.md#接话习惯) | 偏好话题、安静加分、已答减分、原生引用与未提交的 @ 回复重试 |
 | 人格与评分 | 按群判断对话对象和话题，分别限制主动接话和被动回复。可设置群人格、熟悉度和打字速度，并模拟追问 |
@@ -65,6 +66,16 @@ WeChatAgent v0.24.0 通过 Rust 和 React 工作台统一管理微信消息、�
 > 每一个发布版本都必须写入 `CHANGELOG.md`。发布脚本会自动检查更新日志，缺少对应版本记录会拒绝发布镜像。
 
 <table>
+  <tr>
+    <td width="20%" align="center">
+      <h3>v0.25.0</h3><strong>按群历史同步与实时对账</strong><br>
+      <sub>2026-12-31</sub><br>
+    </td>
+    <td>
+      在「消息中心 → 历史同步」按群核对桌面、聊天记录窗、历史库和单群 JSON / ChatLab 0.0.2 导入，区分已补收、已去重与待核对。历史记录严格只读，即使含 @本人 或引用本人也永不触发实时回复。<br>
+      <a href="docs/V025.md">查看使用与导入说明</a>
+    </td>
+  </tr>
   <tr>
     <td width="20%" align="center">
       <h3>v0.24.0</h3><strong>按群判断接话时机</strong><br>
@@ -506,7 +517,7 @@ docker compose ps
 1. 打开 [微信桌面](https://localhost:3001/)，用网页凭据登录后由本人扫码。
 2. 打开[工作台](http://localhost:8078/)，在“服务状态”核对连接。进入“消息中心”并确认测试群。点击会话或“在微信查找”会操作真实桌面。
 3. 在“模型管理”里先用无敏感信息的短句测试已配置模型。首次联调时保持自动接话关闭，使用“AI 起草”检查正文。只有确认收件群和内容后才点击“确认发送”。
-4. 微信窗口、历史消息同步与模型是三个独立环节。历史库为空时仍可读取当前窗口、保存快照。验证自动接话前，先停用其他自动发送程序，在工作台选择“仅生成草稿”，详见[分步验证](docs/WORKSPACE.md#分步验证)。
+4. 微信窗口、历史消息同步与模型是三个独立环节。历史库为空时仍可读取当前窗口、保存快照。历史同步、断线补收和文件导入严格只读，不会触发或唤醒实时回复。验证自动接话前，先停用其他自动发送程序，在工作台选择“仅生成草稿”，详见[分步验证](docs/WORKSPACE.md#分步验证)。
 
 新安装默认开启 Selkies 启动自动登录，关闭夜间自动重启和持续掉线守护。已有部署以保存的桌面配置为准。需要持续检查时，在「通知设置」核对提醒方式，再到「系统设置 › 掉线守护」开启。扫码和手机确认仍需本人完成。恢复登录后可在「功能诊断 › 在线与补收」按群核对遗漏的消息和图片。详见[登录与重启设置](docs/DEPLOY_NAS.md#登录与重启设置)和[补收步骤](docs/RECOVERY.md)。
 
@@ -521,7 +532,7 @@ docker compose ps
 | 人格与评分（新安装预选） | 结合“全局接话策略”“人格设置”和群内单独配置判断。正常模式默认门槛为 38 分。明确 @ 本人优先，仍受排除名单与暂停等条件限制 |
 | 简单规则 | 按开头触发词或“无需触发词”执行。冷却时间只对这种策略生效。旧规则缺少 `strategy` 时仍按 `simple` 执行 |
 
-**监听范围取决于微信桌面。** 单群和多群都可以从其他可核验的聊天切到目标群。微信停留在支持的导航页面时，工作台可自动返回聊天页。保持微信主窗口可见且有焦点，避免留下草稿、搜索内容或弹窗。打开群可能清除未读标记，名单复查与草稿模式也可能切群。会话始终不可见、连续刷屏或预览不完整时可能漏接，历史消息不会补发。详见[多群监听](docs/WORKSPACE.md#多群监听)和[自动接话的触发条件](docs/WORKSPACE.md#自动接话的触发条件)。
+**监听范围取决于微信桌面。** 单群和多群都可以从其他可核验的聊天切到目标群。微信停留在支持的导航页面时，工作台可自动返回聊天页。保持微信主窗口可见且有焦点，避免留下草稿、搜索内容或弹窗。打开群可能清除未读标记，名单复查与草稿模式也可能切群。会话始终不可见、连续刷屏或预览不完整时可能漏接；历史消息、断线补收、聊天记录窗和文件导入严格只读，即使含 @本人 或引用本人也不会触发或唤醒实时回复，也不会补发。详见[多群监听](docs/WORKSPACE.md#多群监听)、[自动接话的触发条件](docs/WORKSPACE.md#自动接话的触发条件)和[按群历史同步](docs/V025.md)。
 
 选择“人格与评分”后，先填写“我在本群的昵称”，再按需开启“连续对话”。希望少插话又能跟上追问时，可在“回复频率与发送延时”点“填入建议限额”，在“接话模拟”试一组连续问答，核对结果后保存。**明确 @ 本人时跳过评分和两类限频**，暂停、排除名单和群身份核对仍生效。详见[群人格、时间衰减和限频](docs/WORKSPACE.md#人格与评分)。
 
@@ -574,8 +585,8 @@ docker compose restart wechat-workspace
 在仓库根目录可分别构建两个镜像。现有 `scripts/publish-dockerhub.sh` 仅处理历史同步镜像。工作台、记忆索引和桌面控制程序使用同一个 Rust 镜像。
 
 ```bash
-docker build -t linux-wechat-agent:0.24.0 .
-docker build -f console-rs/Dockerfile -t linux-wechat-workspace:0.24.0 .
+docker build -t linux-wechat-agent:0.25.0 .
+docker build -f console-rs/Dockerfile -t linux-wechat-workspace:0.25.0 .
 ```
 
 使用自有镜像仓库时，请分别填写 `WECHAT_AGENT_IMAGE` 和 `WECHAT_WORKSPACE_IMAGE`，并检查两个服务的拉取策略。
@@ -596,6 +607,7 @@ docker build -f console-rs/Dockerfile -t linux-wechat-workspace:0.24.0 .
 ## 更多文档
 
 - [工作台与收发验证](docs/WORKSPACE.md)
+- [按群历史同步与导入](docs/V025.md)
 - [掉线守护与历史补收](docs/RECOVERY.md)
 - [分群视觉和长期记忆](docs/VISION.md)
 - [NAS 部署指南](docs/DEPLOY_NAS.md)

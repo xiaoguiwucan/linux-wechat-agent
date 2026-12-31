@@ -167,6 +167,48 @@ fn has(db: &Connection, table: &str) -> Result<bool, String> {
     .map_err(|_| DB_ERROR.into())
 }
 
+// The importer's chat table deliberately preserves older records. A newer
+// snapshot can revoke a title even when no replacement rows were imported.
+// Legacy archives and unselected titles have no identity row.
+pub(crate) fn identity_ok(db: &Connection, title: &str, username: &str) -> bool {
+    match has(db, "history_identity") {
+        Ok(false) => true,
+        Err(_) => false,
+        Ok(true) => db
+            .query_row(
+                "SELECT count(*)=0 OR (count(*)=1 AND min(state)='verified'
+             AND min(chat_username)=?2 AND ?2<>'') FROM history_identity WHERE title=?1",
+                params![title, username],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false),
+    }
+}
+
+// Read only the small list of managed titles. A missing source with no
+// archived rows need not disable an unrelated, desktop-only group.
+pub(crate) fn revoked_titles(db: &Connection) -> Result<std::collections::HashSet<String>, String> {
+    let mut invalid = std::collections::HashSet::new();
+    if !has(db, "history_identity")? {
+        return Ok(invalid);
+    }
+    let mut stmt = db
+        .prepare(
+            "SELECT title FROM history_identity WHERE state NOT IN ('verified','missing')
+        UNION
+        SELECT i.title FROM chats c JOIN history_identity i ON i.title=trim(c.display_name)
+        WHERE i.state<>'verified' OR i.chat_username<>c.username OR i.chat_username=''",
+        )
+        .map_err(|_| DB_ERROR)?;
+    for name in stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|_| DB_ERROR)?
+    {
+        invalid.insert(name.map_err(|_| DB_ERROR)?);
+    }
+    Ok(invalid)
+}
+
 fn iso(epoch: i64) -> String {
     DateTime::from_timestamp(epoch, 0)
         .map(|dt| {
@@ -187,8 +229,18 @@ fn sync(root: &Path, now: i64) -> (&'static str, String) {
         .as_str()
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
         .map(|d| d.timestamp());
-    let state = if status["state"] == "waiting_for_account" {
+    let state = if status["state"] == "waiting_for_access" {
+        "waiting_for_access"
+    } else if status["state"] == "ambiguous_account" {
+        "ambiguous_account"
+    } else if status["state"] == "snapshot_changed" {
+        "snapshot_changed"
+    } else if status["state"] == "missing_source" {
+        "missing_source"
+    } else if status["state"] == "waiting_for_account" {
         "waiting_for_account"
+    } else if status["state"] == "identity_pending" {
+        "identity_pending"
     } else if status["ok"] == false {
         "error"
     } else if status["ok"] == true {
@@ -205,7 +257,23 @@ fn sync(root: &Path, now: i64) -> (&'static str, String) {
     (state, finished.map(iso).unwrap_or_default())
 }
 
+pub(crate) fn visible_messages(db: &Connection, hidden: &str) -> rusqlite::Result<i64> {
+    // Preserve SQLite's fast total count and use the chat index only for
+    // those rooms that now have a canonical workspace projection.
+    if hidden == "[]" {
+        return db.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0));
+    }
+    db.query_row(
+        "SELECT (SELECT COUNT(*) FROM messages) - COUNT(*) FROM messages
+        WHERE chat_username IN (SELECT value FROM json_each(?1))",
+        [hidden],
+        |r| r.get(0),
+    )
+}
+
 fn summary(root: &Path, now: i64) -> Response {
+    let linked = crate::maintenance::overlays(root).map_err(|_| DB_ERROR)?;
+    let linked = json!(linked.keys().collect::<Vec<_>>()).to_string();
     let first = (now + OFFSET as i64).div_euclid(DAY) * DAY - OFFSET as i64 - 6 * DAY;
     let mut buckets = [0_i64; 7];
     let (mut chats, mut groups, mut messages, mut members, mut facts) =
@@ -214,14 +282,20 @@ fn summary(root: &Path, now: i64) -> Response {
     let mut workspace_messages = 0_i64;
     let mut workspace_groups = 0_i64;
     for path in [MEMORY, crate::maintenance::WORKSPACE] {
+        let hidden = if path == MEMORY {
+            linked.as_str()
+        } else {
+            "[]"
+        };
         let Some(db) = open(root, path)? else {
             continue;
         };
         if has(&db, "chats")? {
             let (c, g): (i64, i64) = db
                 .query_row(
-                    "SELECT COUNT(*), COUNT(*) FILTER (WHERE is_group=1) FROM chats",
-                    [],
+                    "SELECT COUNT(*), COUNT(*) FILTER (WHERE is_group=1) FROM chats
+                        WHERE ?1='[]' OR username NOT IN (SELECT value FROM json_each(?1))",
+                    [hidden],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .map_err(|_| DB_ERROR)?;
@@ -237,9 +311,7 @@ fn summary(root: &Path, now: i64) -> Response {
             }
         }
         if has(&db, "messages")? {
-            let n = db
-                .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get::<_, i64>(0))
-                .map_err(|_| DB_ERROR)?;
+            let n = visible_messages(&db, hidden).map_err(|_| DB_ERROR)?;
             messages += n;
             if path == crate::maintenance::WORKSPACE {
                 workspace_messages = db
@@ -253,11 +325,12 @@ fn summary(root: &Path, now: i64) -> Response {
             let mut stmt = db
                 .prepare(
                     "SELECT CAST((create_time - ?1) / 86400 AS INTEGER), COUNT(*)
-                 FROM messages WHERE create_time >= ?1 AND create_time < ?2 GROUP BY 1",
+                 FROM messages WHERE create_time >= ?1 AND create_time < ?2
+                    AND (?3='[]' OR chat_username NOT IN (SELECT value FROM json_each(?3))) GROUP BY 1",
                 )
                 .map_err(|_| DB_ERROR)?;
             let mut rows = stmt
-                .query(params![first, first + 7 * DAY])
+                .query(params![first, first + 7 * DAY, hidden])
                 .map_err(|_| DB_ERROR)?;
             while let Some(row) = rows.next().map_err(|_| DB_ERROR)? {
                 let day = row.get::<_, usize>(0).map_err(|_| DB_ERROR)?;
@@ -344,6 +417,9 @@ fn chat_id(db: Option<&Connection>, query: &str) -> Result<String, String> {
             let mut rows = stmt.query([query]).map_err(|_| DB_ERROR)?;
             if let Some(row) = rows.next().map_err(|_| DB_ERROR)? {
                 let id: String = row.get(0).map_err(|_| DB_ERROR)?;
+                if id != query && !identity_ok(db, query, &id) {
+                    return Err("所选群的最新归档身份不一致，已暂停按群名读取".into());
+                }
                 if id != query && rows.next().map_err(|_| DB_ERROR)?.is_some() {
                     return Err("会话名称重复，请从列表选择会话".into());
                 }
@@ -382,13 +458,20 @@ fn message_parts(kind: &str, raw: &str) -> (String, String) {
 
 fn search(root: &Path, p: &Page, kind: &str, chat: &str) -> Response {
     let local = crate::maintenance::WORKSPACE;
+    let links = crate::maintenance::overlays(root).map_err(|_| DB_ERROR)?;
     if !chat.is_empty() {
         let primary = chat_id(open(root, MEMORY)?.as_ref(), chat)?;
         let projected = chat_id(open(root, local)?.as_ref(), chat)?;
-        if primary != chat && projected != chat {
+        if primary != chat && projected != chat && links.get(&primary) != Some(&projected) {
             return Err("会话名称重复，请从列表选择会话".into());
         }
-        let id = if primary != chat { primary } else { projected };
+        let id = if let Some(id) = links.get(&primary) {
+            id.clone()
+        } else if primary != chat {
+            primary
+        } else {
+            projected
+        };
         return search_in(root, p, kind, &id, crate::maintenance::source_name(&id));
     }
     if kind == "facts" || existing(root, local).map_err(|_| DB_ERROR)?.is_none() {
@@ -405,7 +488,12 @@ fn search(root: &Path, p: &Page, kind: &str, chat: &str) -> Response {
     let mut rows = vec![];
     let mut available = false;
     for source in [MEMORY, local] {
-        let mut section = search_in(root, &query, kind, chat, source)?;
+        let mut section = if source == MEMORY && !links.is_empty() {
+            let hidden = json!(links.keys().collect::<Vec<_>>()).to_string();
+            search_filtered(root, &query, kind, chat, source, &hidden)?
+        } else {
+            search_in(root, &query, kind, chat, source)?
+        };
         available |= section["available"] == true;
         if let Some(items) = section["items"].as_array_mut() {
             rows.append(items);
@@ -416,6 +504,17 @@ fn search(root: &Path, p: &Page, kind: &str, chat: &str) -> Response {
 }
 
 fn search_in(root: &Path, p: &Page, kind: &str, chat: &str, file: &str) -> Response {
+    search_filtered(root, p, kind, chat, file, "[]")
+}
+
+fn search_filtered(
+    root: &Path,
+    p: &Page,
+    kind: &str,
+    chat: &str,
+    file: &str,
+    hidden: &str,
+) -> Response {
     let (db_name, table, sql) = match kind {
         "" | "messages" => (file, "messages", MESSAGES),
         "chats" => (file, "chats", CHATS),
@@ -444,50 +543,67 @@ fn search_in(root: &Path, p: &Page, kind: &str, chat: &str, file: &str) -> Respo
         (false, "chats") => "AND username=?1",
         _ => "AND chat_username=?1",
     };
-    let mut sql = sql.replace("/*scope*/", filter);
+    let key = if table == "chats" {
+        "username"
+    } else {
+        "chat_username"
+    };
+    let mut sql = sql.replace(
+        "/*scope*/",
+        &format!("{filter} AND (?5='[]' OR {key} NOT IN (SELECT value FROM json_each(?5)))"),
+    );
     if table == "messages" && file == crate::maintenance::WORKSPACE {
-        sql = sql.replace("FROM messages", ",sender_display_name FROM messages");
+        sql = sql.replace(
+            "FROM messages",
+            ",sender_display_name,message_table FROM messages",
+        );
     }
     let mut stmt = db.prepare(&sql).map_err(|_| DB_ERROR)?;
     let rows = stmt
-        .query_map(params![scope, pattern, p.limit + 1, p.offset], |r| {
-            let id: String = r.get(0)?;
-            let chat_id: String = r.get(1)?;
-            let chat: String = r.get(2)?;
-            let timestamp: i64 = r.get(3)?;
-            let mut item = json!({"id":id,"chat_id":chat_id,"chat":chat,
+        .query_map(
+            params![scope, pattern, p.limit + 1, p.offset, hidden],
+            |r| {
+                let id: String = r.get(0)?;
+                let chat_id: String = r.get(1)?;
+                let chat: String = r.get(2)?;
+                let timestamp: i64 = r.get(3)?;
+                let mut item = json!({"id":id,"chat_id":chat_id,"chat":chat,
             "time":if timestamp>0 {iso(timestamp)} else {String::new()}, "sender":""});
-            match table {
-                "chats" => {
-                    item["text"] = json!(chat);
-                    item["group"] = json!(r.get::<_, bool>(4)?);
-                    item["message_count"] = json!(r.get::<_, i64>(5)?);
+                match table {
+                    "chats" => {
+                        item["text"] = json!(chat);
+                        item["group"] = json!(r.get::<_, bool>(4)?);
+                        item["message_count"] = json!(r.get::<_, i64>(5)?);
+                    }
+                    "ai_facts" => {
+                        let (subject, predicate, object): (String, String, String) =
+                            (r.get(4)?, r.get(5)?, r.get(6)?);
+                        item["text"] = json!(format!("{subject} {predicate} {object}"));
+                        item["sender"] = json!(subject);
+                        item["category"] = json!(r.get::<_, String>(7)?);
+                        item["status"] = json!(r.get::<_, String>(8)?);
+                        item["confidence"] = json!(r.get::<_, f64>(9)?);
+                    }
+                    _ => {
+                        let label: String = r.get(4)?;
+                        let raw = r.get::<_, String>(5)?;
+                        let (sender, text) = if file == crate::maintenance::WORKSPACE {
+                            item["source"] = json!(match r.get::<_, String>(7)?.as_str() {
+                                "history_items" | "recovery_items" => "history",
+                                _ => "workspace",
+                            });
+                            (r.get::<_, String>(6)?, raw.chars().take(2000).collect())
+                        } else {
+                            message_parts(&label, &raw)
+                        };
+                        item["kind"] = json!(label);
+                        item["sender"] = json!(sender);
+                        item["text"] = json!(text);
+                    }
                 }
-                "ai_facts" => {
-                    let (subject, predicate, object): (String, String, String) =
-                        (r.get(4)?, r.get(5)?, r.get(6)?);
-                    item["text"] = json!(format!("{subject} {predicate} {object}"));
-                    item["sender"] = json!(subject);
-                    item["category"] = json!(r.get::<_, String>(7)?);
-                    item["status"] = json!(r.get::<_, String>(8)?);
-                    item["confidence"] = json!(r.get::<_, f64>(9)?);
-                }
-                _ => {
-                    let label: String = r.get(4)?;
-                    let raw = r.get::<_, String>(5)?;
-                    let (sender, text) = if file == crate::maintenance::WORKSPACE {
-                        item["source"] = json!("workspace");
-                        (r.get::<_, String>(6)?, raw.chars().take(2000).collect())
-                    } else {
-                        message_parts(&label, &raw)
-                    };
-                    item["kind"] = json!(label);
-                    item["sender"] = json!(sender);
-                    item["text"] = json!(text);
-                }
-            }
-            Ok(item)
-        })
+                Ok(item)
+            },
+        )
         .map_err(|_| DB_ERROR)?;
     let mut items = rows
         .collect::<rusqlite::Result<Vec<Value>>>()

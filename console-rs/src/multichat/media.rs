@@ -504,6 +504,7 @@ pub(super) fn observe(
         members: None,
         image_tail: true,
         live: true,
+        needs_clock: false,
         images: Images::default(),
     });
     let wait = image_question_wait(rule, &pending.hint.body).unwrap_or_else(|| interval(rule));

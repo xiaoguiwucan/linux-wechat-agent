@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 mod recall;
+#[cfg(test)]
+pub(crate) use recall::fixture_context;
 pub(crate) use recall::recall;
 type Row = Map<String, Value>;
 static READY: AtomicBool = AtomicBool::new(false);
@@ -91,7 +93,7 @@ fn table_cols(c: &Connection, t: &str) -> Vec<String> {
     }
 }
 
-fn ensure_schema(c: &Connection) -> Result<(), String> {
+pub(crate) fn ensure_schema(c: &Connection) -> Result<(), String> {
     c.execute_batch(SCHEMA).map_err(db)?;
     let mut extra = vec![
         (
@@ -340,13 +342,28 @@ fn load_messages(c: &Connection, chat: &str, limit: usize) -> Result<Vec<Msg>, S
     v.reverse();
     Ok(v)
 }
+#[cfg(test)]
+pub(crate) fn window_ids(c: &Connection, window: &crate::maintenance::Window) -> Vec<String> {
+    load_window(c, window, 500)
+        .unwrap()
+        .into_iter()
+        .map(|m| m.uid)
+        .collect()
+}
 fn load_window(
     c: &Connection,
     window: &crate::maintenance::Window,
     limit: usize,
 ) -> Result<Vec<Msg>, String> {
     let s = source(c).ok_or("明文消息表尚未就绪")?;
-    let sql=format!("{} WHERE chat_username=?1 AND rowid>?2 AND rowid<=?3 AND type_label='text'
+    // Mirror the scheduler's selection even if old rows arrived between
+    // two live messages in the same extraction window.
+    let live = if crate::maintenance::is_workspace(&window.chat) {
+        "AND message_table<>'history_items'"
+    } else {
+        ""
+    };
+    let sql=format!("{} WHERE chat_username=?1 AND rowid>?2 AND rowid<=?3 {live} AND type_label='text'
         AND trim(COALESCE(NULLIF(message_content,''),compress_content,''))<>'' ORDER BY rowid LIMIT ?4",message_select(&s));
     let mut stmt = c.prepare(&sql).map_err(db)?;
     let messages = stmt

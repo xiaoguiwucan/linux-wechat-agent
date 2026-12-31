@@ -76,6 +76,13 @@ fn snapshot(
     deadline: Instant,
     state: &mut ReadState,
 ) -> ResultList {
+    // The source snapshot can change while a turn is being classified or
+    // during retry backoff. Never reuse a previously valid id by title.
+    if !q.title.is_empty()
+        && !crate::scope::identity_at(root, &q.title).is_ok_and(|(id, _)| id == q.chat)
+    {
+        return Ok((String::new(), vec![]));
+    }
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let open = |path: std::path::PathBuf| -> rusqlite::Result<Connection> {
         let db = Connection::open_with_flags(path, flags)?;

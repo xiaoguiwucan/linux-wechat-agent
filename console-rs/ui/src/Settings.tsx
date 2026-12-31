@@ -17,6 +17,7 @@ import {
   Trash2,
 } from 'lucide-react'
 import { api, pageData, desktopLink, timeLabel } from './api'
+import { archiveNotices } from './historySource'
 import './settings.css'
 
 type Policy = {
@@ -784,7 +785,8 @@ function Preferences() {
 
 function health(service: Service, sync?: string): [Tone, string] {
   if (service.container?.available && !service.container.ok) return ['warning', '容器未就绪']
-  if (service.id === 'wechat-memory-sync' && sync === 'waiting_for_account') return ['warning', '等待数据源']
+  if (service.id === 'wechat-memory-sync' && sync && archiveNotices[sync])
+    return ['warning', archiveNotices[sync][0]]
   if (service.health?.stale) return ['warning', '状态过期']
   if (service.health?.ok !== true) return ['warning', '需要检查']
   return ['good', '运行正常']
@@ -793,7 +795,7 @@ function health(service: Service, sync?: string): [Tone, string] {
 function ServiceRow({ service, sync }: { service: Service; sync?: string }) {
   const [tone, label] = health(service, sync)
   const { container, health: probe } = service
-  const wait = service.id === 'wechat-memory-sync' && sync === 'waiting_for_account'
+  const wait = service.id === 'wechat-memory-sync' && sync && archiveNotices[sync]
   const containerText = !container?.available
     ? '状态未知'
     : container.ok
@@ -822,7 +824,7 @@ function ServiceRow({ service, sync }: { service: Service; sync?: string }) {
         <span>{measurement}</span>
         <span>重启 {container?.restart_count ?? '—'} 次</span>
         {container?.image && <code>{container.image}</code>}
-        {wait && <p>历史同步正在等待账号数据源。桌面已登录时，仍可查看当前微信窗口中的消息。</p>}
+        {wait && <p>{wait[1]}已核验的桌面记录仍可在分群同步中补收。</p>}
         {!wait && tone === 'warning' && <p>请在飞牛检查此容器的状态和最近日志，然后重新检测。</p>}
       </div>
     </details>
@@ -831,7 +833,6 @@ function ServiceRow({ service, sync }: { service: Service; sync?: string }) {
 
 const syncLabels: Record<string, string> = {
   ok: '同步正常',
-  waiting_for_account: '等待数据源',
   error: '同步异常',
   stale: '同步延迟',
   unknown: '暂无同步状态',
@@ -1045,20 +1046,20 @@ function Diagnostics() {
               <Database size={20} />
             </span>
             <div>
-              <h3>历史归档</h3>
+              <h3>微信历史库</h3>
               <small>
                 {archive?.sync_time ? '上次同步 ' + timeLabel(archive.sync_time) : '历史消息与记忆索引'}
               </small>
             </div>
             <Badge tone={readingArchive || sync === 'unknown' ? 'quiet' : sync === 'ok' ? 'good' : 'warning'}>
-              {readingArchive ? '检测中' : syncLabels[sync] || '状态未知'}
+              {readingArchive ? '检测中' : archiveNotices[sync]?.[0] || syncLabels[sync] || '状态未知'}
             </Badge>
           </div>
           <p>
             {readingArchive
               ? '正在检查历史同步…'
-              : sync === 'waiting_for_account'
-                ? '请核对同步账号与归档数据源。此状态不影响读取微信桌面上的可见消息。'
+              : archiveNotices[sync]
+                ? archiveNotices[sync][1] + '分群同步仍可使用已核验的桌面记录。'
                 : archive?.ready
                   ? '归档中有 ' +
                     (archive.chats ?? 0).toLocaleString('zh-CN') +
@@ -1067,6 +1068,9 @@ function Diagnostics() {
                     ' 条消息。'
                   : '归档暂不可用，请在下方检查聊天同步与记忆库。'}
           </p>
+          <a className="ws-more" href="#history-sync">
+            查看分群同步和补收进度 <ArrowUpRight size={14} />
+          </a>
         </section>
       </div>
       <details className="ws-disclosure">

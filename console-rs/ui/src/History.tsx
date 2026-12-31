@@ -59,7 +59,7 @@ const tabs = {
     label: '历史消息',
     icon: Archive,
     search: '搜索历史消息',
-    empty: '历史库有同步数据后，可在这里检索消息。',
+    empty: '此处检索微信历史库。桌面和文件导入的记录可在分群补收中核对。',
   },
   facts: {
     label: '记忆事实',
@@ -337,17 +337,28 @@ function HistoryList({ page }: { page: Section }) {
               <X size={14} />
             </button>
           )}
+          {tab === 'messages' && (
+            <a
+              className="link"
+              href={'#history-sync' +
+                (scope?.id.endsWith('@chatroom') ? '?chat=' + encodeURIComponent(scope.name) : '')}
+            >
+              查看分群补收 <ArrowUpRight size={14} />
+            </a>
+          )}
           <span className="hist-hint" role="status">
             {copy.hint ||
               (busy
                 ? '读取中…'
                 : tab === 'records'
                   ? '最近 200 条匹配记录'
-                  : tab === 'deliveries'
-                    ? '最近 50 次投递'
-                    : value?.tail_limited
-                      ? '仅查询最近 4 MB 日志'
-                      : '')}
+                  : tab === 'messages'
+                    ? '来源 · 微信历史库'
+                    : tab === 'deliveries'
+                      ? '最近 50 次投递'
+                      : value?.tail_limited
+                        ? '仅查询最近 4 MB 日志'
+                        : '')}
           </span>
         </div>
         {tab === 'deliveries' && items.some((item) => item.state === 'uncertain') && (

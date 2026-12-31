@@ -2,6 +2,7 @@
 //! request. The scheduler requires a live, unique group and a matching tail.
 //! A short-lived per-room ring holds body hashes, never a second chat log.
 mod archive;
+pub(crate) use archive::archive_status;
 mod stream;
 #[cfg(test)]
 mod tests;
@@ -93,7 +94,8 @@ impl Room {
             .retain(|item| now.saturating_duration_since(item.received) <= FRESH);
     }
     fn insert(&mut self, hint: Hint, source: &'static str, at: i64, now: Instant) {
-        if matches!(hint.sender.as_str(), "我" | "自己" | "Me" | "You")
+        if !matches!(source, "notifications" | "atspi")
+            || matches!(hint.sender.as_str(), "我" | "自己" | "Me" | "You")
             || hint.sender.eq_ignore_ascii_case(&self.login)
         {
             return;
@@ -103,9 +105,9 @@ impl Room {
         let mut conflict = false;
         for row in self.rows.iter_mut().filter(|e| e.digest == digest) {
             if row.sender == hint.sender {
-                // The same text can be observed on all three transports. Don't
+                // The same text can be observed on both live transports. Don't
                 // restart the expiry or re-arm a previously consumed event.
-                if !row.matched && (source == "archive" || row.source == "atspi") {
+                if !row.matched && row.source == "atspi" {
                     row.source = source;
                 }
                 return;
@@ -345,7 +347,7 @@ impl Feed {
         let atspi = online && room.is_some_and(|r| r.atspi);
         json!({
             "enabled": room.is_some(),
-            "connected": archive || atspi || (online && self.notifications),
+            "connected": atspi || (online && self.notifications),
             "notifications": online && self.notifications,
             "atspi": atspi,
             "archive": archive,
@@ -439,7 +441,6 @@ pub(crate) fn start(app: Arc<App>) {
     let (tx, rx) = tokio::sync::watch::channel(Vec::<String>::new());
     tokio::spawn(stream::run(rx));
     tokio::spawn(async move {
-        let mut cursor = archive::Cursor::default();
         loop {
             let mut rules = app.store.rules().await.unwrap_or_default();
             rules.retain(|r| !crate::discovery::ambiguous(&r.chat));
@@ -447,12 +448,6 @@ pub(crate) fn start(app: Arc<App>) {
             if *tx.borrow() != titles {
                 tx.send_replace(titles.clone());
             }
-            cursor = tokio::task::spawn_blocking(move || {
-                cursor.read(titles, Utc::now().timestamp());
-                cursor
-            })
-            .await
-            .unwrap_or_default();
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     });

@@ -64,7 +64,7 @@ impl Endpoint {
             .room(&d, title)?
             .ok_or_else(|| "独立群窗已关闭".into())
     }
-    async fn read_main(&self, w: Window) -> R<Frame> {
+    pub(super) async fn read_main(&self, w: Window) -> R<Frame> {
         let path = format!("/window/{}/tree", w.id);
         Frame::parse(w, &self.request(&path, None).await?)
     }
@@ -233,6 +233,11 @@ impl Desktop {
     /// Read detached history without focusing, switching, or typing.
     pub(crate) async fn room_snapshot(&self, title: &str) -> R<Value> {
         let _r = self.lock.read().await;
+        self.peek_room(title).await
+    }
+    // GETs only. History can sample an existing room without holding the
+    // desktop lock across network requests or queuing ahead of a live write.
+    pub(super) async fn peek_room(&self, title: &str) -> R<Value> {
         let ep = self.endpoint()?;
         let d = ep.request("/desktop", None).await?;
         let main = ep.read_main(Window::parse(&d)?).await?;

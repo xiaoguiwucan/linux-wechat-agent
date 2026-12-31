@@ -9,6 +9,7 @@ mod directory;
 mod discovery;
 mod feed;
 mod guard;
+mod history_sync;
 #[cfg(test)]
 mod http_tests;
 mod indexer;
@@ -95,11 +96,12 @@ async fn view(
         "diagnostics" => vision::diagnostics(&s, text(&params, "chat")).await,
         "policy" => policy::settings(&s, text(&params, "chat")).await,
         "overview" => {
-            let (a, d, r, models) = tokio::join!(
+            let (a, d, r, models, history) = tokio::join!(
                 s.archive.overview(),
                 s.store.summary(),
                 s.store.rules(),
-                s.models.list()
+                s.models.list(),
+                history_sync::overview(&s.store)
             );
             let rules = r.unwrap_or_default();
             let r = rules
@@ -115,7 +117,7 @@ async fn view(
             let m = s.monitor.lock().await.info();
             let model = models.unwrap_or_else(|e| json!({"error":e,"profiles":[]}));
             Ok(
-                json!({"version":VERSION,"archive":a.unwrap_or_else(|e|json!({"error":e})),"deliveries":d.unwrap_or_else(|e|json!({"error":e})),
+                json!({"version":VERSION,"history_sync":history.unwrap_or(Value::Null),"archive":a.unwrap_or_else(|e|json!({"error":e})),"deliveries":d.unwrap_or_else(|e|json!({"error":e})),
  "rule":selected,"active_rules":rules.iter().filter(|r|r.mode!="off").count(),"monitor":m,"models":model}),
             )
         }
@@ -305,6 +307,15 @@ async fn manage_api(State(s): State<Shared>, req: Request) -> Response {
     route!(native_admin, personas, memories, vault, photos, skills, lab);
     error(StatusCode::NOT_FOUND, "接口不存在")
 }
+async fn history_view(
+    State(s): State<Shared>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    result(history_sync::view(&s, &json!(q)).await)
+}
+async fn history_update(State(s): State<Shared>, Json(body): Json<Value>) -> Response {
+    result(history_sync::update(&s, body).await)
+}
 fn app(s: Shared, public: PathBuf) -> Router {
     Router::new()
         .route("/v1/{page}", get(view).post(update))
@@ -312,6 +323,12 @@ fn app(s: Shared, public: PathBuf) -> Router {
         .route("/media/{*path}", get(manage_api))
         .fallback_service(ServeDir::new(public))
         .layer(DefaultBodyLimit::max(256 * 1024))
+        .route(
+            "/v1/history-sync",
+            get(history_view)
+                .post(history_update)
+                .layer(DefaultBodyLimit::max(512 * 1024)),
+        )
         .layer(middleware::from_fn(protect))
         .with_state(s)
 }
@@ -373,6 +390,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         tokio::spawn(directory::watch(state.clone()));
         tokio::spawn(discovery::watch(state.clone()));
         feed::start(state.clone());
+        tokio::spawn(history_sync::watch(state.clone()));
         tokio::spawn(workspace::watcher(state.clone()));
     }
     axum::serve(listener, app(state, public.into())).await?;

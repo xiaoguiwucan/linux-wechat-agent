@@ -174,6 +174,208 @@ fn resolve(watcher: &mut Scheduler, rule: &Rule, view: &Value) -> Vec<Turn> {
 }
 
 #[test]
+fn recent_minutes_honor_midnight_and_explicit_day_labels() {
+    for raw in [
+        "昨天 23:59",
+        "昨天 晚上11:59",
+        "23:59",
+        "00:00",
+        "今天 凌晨12:00",
+    ] {
+        assert!(recent_minute(raw, 0), "{raw}");
+    }
+    for raw in [
+        "",
+        "前天 23:59",
+        "昨天 00:00",
+        "昨天 23:58",
+        "今天 23:59",
+        "00:01",
+    ] {
+        assert!(!recent_minute(raw, 0), "{raw}");
+    }
+    assert!(!recent_minute("昨天 23:59", 1));
+    assert!(!recent_minute("昨天 09:20", 560));
+    assert!(recent_minute("今天 09:19", 560));
+    assert!(!recent_minute("09:18", 560));
+}
+
+fn set_clock_text(view: &mut Value, clock: &str) {
+    view["sessions"][0]["time"] = json!(clock);
+    for row in view["messages"].as_array_mut().unwrap() {
+        row["time"] = json!(clock);
+    }
+}
+
+#[test]
+fn redrawing_an_old_or_undated_mention_cannot_wake_a_room_even_after_a_popup() {
+    for popup in [false, true] {
+        for clock in ["昨天 08:15", ""] {
+            let r = rule("演练时间缺失");
+            let rules = std::slice::from_ref(&r);
+            let mut w = Scheduler::default();
+            let first = child_view(&r, &["起点"]);
+            let mut replay = child_view(&r, &["起点", Q]);
+            set_clock_text(&mut replay["detached"][0], clock);
+            let mut initial = Scheduler::default();
+            initial.observe(&replay, rules);
+            assert!(initial.queue().is_empty());
+            w.observe(&first, rules);
+            if popup {
+                let mut blocked = first.clone();
+                blocked["detached"][0]["popup"] = json!(true);
+                w.observe(&blocked, rules);
+            }
+            for _ in 0..3 {
+                w.observe(&replay, rules);
+                assert!(w.queue().is_empty(), "{popup} {clock}");
+                assert!(w.choose(rules, &BTreeMap::new()).is_none());
+            }
+            let fresh = child_view(&r, &["起点", Q, "@演示助手 还有多久"]);
+            w.observe(&fresh, rules);
+            let turns = resolve(&mut w, &r, &fresh["detached"][0]);
+            assert_eq!(turns.len(), 1);
+            assert_eq!(turns[0].newest["parts"], json!(["@演示助手 还有多久"]));
+            assert_eq!(turns[0].newest["self_mention"], r.self_name);
+        }
+    }
+}
+
+#[test]
+fn incomplete_clock_waits_for_the_same_live_preview_or_an_exact_event_once() {
+    for case in ["先通知", "迟通知", "迟时间", "通知不符", "过期时间"] {
+        let mut r = rule(&format!("演练补时{case}"));
+        r.policy["independent_source"] = json!(true);
+        let rules = std::slice::from_ref(&r);
+        let start = Instant::now();
+        let mut w = Scheduler::default();
+        w.observe(&child_view(&r, &["起点"]), rules);
+        w.clock = Some(start);
+        let fresh = child_view(&r, &["起点", Q]);
+        let mut waiting = fresh.clone();
+        set_clock_text(&mut waiting["detached"][0], "");
+        if case == "先通知" {
+            crate::feed::test_notification(&r, &format!("测试甲: {Q}"), Instant::now());
+        }
+        w.observe(&waiting, rules);
+        if case != "先通知" {
+            assert!(w.queue().is_empty());
+        }
+        w.clock = Some(start + Duration::from_millis(if case == "过期时间" { 3500 } else { 300 }));
+        match case {
+            "迟时间" | "过期时间" => waiting = fresh,
+            "迟通知" => {
+                crate::feed::test_notification(&r, &format!("测试甲: {Q}"), Instant::now())
+            }
+            "通知不符" => {
+                crate::feed::test_notification(&r, &format!("测试乙: {Q}"), Instant::now())
+            }
+            _ => {}
+        }
+        w.observe(&waiting, rules);
+        if matches!(case, "通知不符" | "过期时间") {
+            assert!(w.queue().is_empty(), "{case}");
+            continue;
+        }
+        assert_eq!(w.queue().len(), 1, "{case}");
+        let turns = resolve(&mut w, &r, &waiting["detached"][0]);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].newest["parts"], json!([Q]));
+        assert_eq!(turns[0].newest["self_mention"], r.self_name);
+        w.observe(&waiting, rules);
+        assert!(w.queue().is_empty());
+    }
+}
+
+#[test]
+fn a_stale_mention_cannot_block_a_live_quote_in_another_detached_room() {
+    let rules = [rule("演练过期甲群"), rule("演练新引用乙群")];
+    let mut w = Scheduler::default();
+    w.observe(&during_send(&rules, &["起点"], &["起点"]), &rules);
+    let mut frame = during_send(&rules, &["起点", Q], &["起点", "怎么判断的"]);
+    set_clock_text(&mut frame["detached"][0], "昨天 08:15");
+    let quote = &mut frame["detached"][1]["messages"][1];
+    quote["quoted_target"] = json!(rules[1].self_name);
+    quote["quote_text"] = json!("上一句答复");
+    w.observe(&frame, &rules);
+    assert_eq!(w.queue().len(), 1);
+    assert!(w.chats[&rules[0].chat].pending.is_none());
+    let turns = resolve(&mut w, &rules[1], &frame["detached"][1]);
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].newest["direct_quote"], true);
+    assert_eq!(turns[0].newest["parts"], json!(["怎么判断的"]));
+    w.observe(&frame, &rules);
+    assert!(w.queue().is_empty());
+}
+
+#[test]
+fn background_badges_and_reordering_do_not_authorize_an_undated_mention() {
+    for case in [
+        "旧未读",
+        "无时间未读",
+        "升到首行",
+        "切换后过期",
+        "时间倒退",
+        "通知补到",
+    ] {
+        let mut r = rule(&format!("侧栏演练{case}"));
+        r.policy["independent_source"] = json!(true);
+        let rules = std::slice::from_ref(&r);
+        let mut w = Scheduler::default();
+        let mut sidebar = frame("其他群", "甲", &["正文"]);
+        sidebar["sessions"].as_array_mut().unwrap().push(json!(
+            {"name": r.chat, "preview":"测试乙: 前文", "unread":0}
+        ));
+        w.observe(&sidebar, rules);
+        let recent = sidebar["sessions"][0]["time"].clone();
+        let row = &mut sidebar["sessions"][1];
+        row["time"] = match case {
+            "旧未读" => json!("昨天 09:00"),
+            "时间倒退" => recent,
+            _ => json!(""),
+        };
+        let badge = if case == "通知补到" {
+            ""
+        } else {
+            "[1条] "
+        };
+        row["preview"] = json!(format!("{badge}测试乙: {Q}"));
+        row["unread"] = json!(usize::from(!badge.is_empty()));
+        if matches!(case, "升到首行" | "切换后过期") {
+            sidebar["sessions"].as_array_mut().unwrap().swap(0, 1);
+        }
+        w.observe(&sidebar, rules);
+        let mut selected = frame(&r.chat, "测试乙", &["前文", Q]);
+        set_clock_text(
+            &mut selected,
+            if matches!(case, "切换后过期" | "时间倒退") {
+                "昨天 09:00"
+            } else {
+                ""
+            },
+        );
+        match case {
+            "通知补到" => {
+                assert!(w.queue().is_empty());
+                crate::feed::test_notification(&r, &format!("测试乙: {Q}"), Instant::now());
+                w.observe(&sidebar, rules);
+                let turns = resolve(&mut w, &r, &selected);
+                assert_eq!(turns.len(), 1);
+                assert_eq!(turns[0].newest["self_mention"], r.self_name);
+            }
+            "升到首行" | "切换后过期" | "时间倒退" => {
+                assert_eq!(
+                    w.chats[&r.chat].pending.as_ref().unwrap().needs_clock,
+                    case != "时间倒退"
+                );
+                assert!(w.confirm(&selected, &r.chat).is_none());
+            }
+            _ => assert!(w.queue().is_empty(), "{case}"),
+        }
+    }
+}
+
+#[test]
 fn attestation_delta_requires_a_live_unchanged_room_and_never_scans_the_first_page() {
     let r = rule("实时增量核验群");
     let other = rule("另一独立窗口");
@@ -938,6 +1140,7 @@ fn send_samples_multi_photo_delta_is_scoped_and_consumed_once() {
 fn transient_tree_loss_recovers_only_a_new_proven_mention_once_with_or_without_a_photo() {
     for (case, delay, picture) in [
         ("仅文字", 18, false),
+        ("通知补时", 18, false),
         ("独立图文", 18, true),
         ("短时图文", 10, true),
     ] {
@@ -955,11 +1158,14 @@ fn transient_tree_loss_recovers_only_a_new_proven_mention_once_with_or_without_a
         );
         crate::feed::test_notification(&r, &format!("测试甲: {Q}"), start + Duration::from_secs(3));
         w.clock = Some(start + Duration::from_secs(delay));
-        let view = if picture {
+        let mut view = if picture {
             child_view(&r, &["旧内容", Q, "[图片]"])
         } else {
             child_view(&r, &["旧内容", Q])
         };
+        if case == "通知补时" {
+            set_clock_text(&mut view["detached"][0], "");
+        }
         w.observe(&view, rules);
         assert_eq!(w.queue().len(), 1, "{case}");
         assert_eq!(crate::feed::status(&r.chat)["matched"], 1);

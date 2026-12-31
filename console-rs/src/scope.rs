@@ -15,18 +15,43 @@ fn ro(file: &str) -> R<Option<Connection>> {
     Ok(Some(db))
 }
 pub fn group_id(title: &str) -> R<String> {
-    if title.is_empty() {
-        return Ok(String::new());
-    }
-    let id = imported_id(title)?;
-    if !id.is_empty() || crate::discovery::ambiguous(title) {
-        return Ok(id);
-    }
-    crate::maintenance::active_id(&crate::runtime(), title)
+    identity(title).map(|(id, _)| id)
 }
 
-fn imported_id(title: &str) -> R<String> {
-    let Some(db) = ro("memory/wechat_memory.sqlite")? else {
+// A successfully paired room keeps the workspace id that owns its live
+// messages and captured media. The immutable archive id remains an alias
+// for prior settings, exclusions, owner identity and persona selection.
+fn identity(title: &str) -> R<(String, String)> {
+    identity_at(&crate::runtime(), title)
+}
+
+pub(crate) fn identity_at(root: &std::path::Path, title: &str) -> R<(String, String)> {
+    if title.is_empty() {
+        return Ok(Default::default());
+    }
+    let binding = crate::maintenance::binding(root, title).map_err(|_| "无法核对工作台群绑定")?;
+    let id = imported_id(
+        root,
+        title,
+        binding.as_ref().map_or("", |(s, _)| s.as_str()),
+    )?;
+    if let Some((bound, active)) = binding {
+        if !active
+            || (!bound.is_empty() && !id.is_empty() && id != bound)
+            || crate::discovery::ambiguous(title)
+        {
+            return Err("群组身份与历史同步绑定不一致，已暂停合并".into());
+        }
+        return Ok((crate::maintenance::workspace_id(title), bound));
+    }
+    if !id.is_empty() || crate::discovery::ambiguous(title) {
+        return Ok((id, String::new()));
+    }
+    crate::maintenance::active_id(root, title).map(|id| (id, String::new()))
+}
+
+fn imported_id(root: &std::path::Path, title: &str, bound: &str) -> R<String> {
+    let Some(db) = crate::archive::open(root, "memory/wechat_memory.sqlite")? else {
         return Ok(String::new());
     };
     if !db
@@ -49,11 +74,18 @@ fn imported_id(title: &str) -> R<String> {
         .map_err(|_| "群目录暂不可用")?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| "群信息不完整")?;
-    match rows.as_slice() {
-        [] => Ok(String::new()),
-        [(name, 1)] if !name.is_empty() => Ok(name.clone()),
-        _ => Err("存在同名会话或目标不是微信群".into()),
+    let id = match rows.as_slice() {
+        [] => "",
+        [(name, 1)] if !name.is_empty() => name.as_str(),
+        _ => return Err("存在同名会话或目标不是微信群".into()),
+    };
+    let expected = if id.is_empty() { bound } else { id };
+    if (expected.is_empty() && crate::archive::revoked_titles(&db)?.contains(title))
+        || (!expected.is_empty() && !crate::archive::identity_ok(&db, title, expected))
+    {
+        return Err("最新归档的群身份未通过核对，已暂停合并".into());
     }
+    Ok(id.to_string())
 }
 fn labels(v: &Value) -> impl Iterator<Item = &str> {
     v.as_array()
@@ -68,11 +100,12 @@ pub fn merged(title: &str, policy: &Value, config: &Value) -> R<Value> {
     if title.chars().any(char::is_control) || title.chars().count() > 128 {
         return Err("群名不正确".into());
     }
-    let id = group_id(title)?;
+    let (id, alias) = identity(title)?;
     let groups = &config["chat_reply_settings"];
     let specific = groups
         .get(&id)
         .filter(|_| !id.is_empty())
+        .or_else(|| groups.get(&alias).filter(|_| !alias.is_empty()))
         .unwrap_or(&groups[title]);
     let use_global = specific["use_global"] != false;
     let a = &config["agent"];
@@ -107,22 +140,34 @@ pub fn merged(title: &str, policy: &Value, config: &Value) -> R<Value> {
                 .map(|(k, _)| k.as_str()),
         );
     }
-    let unresolved = (id.is_empty() || crate::maintenance::is_workspace(&id))
+    let unresolved = alias.is_empty()
+        && (id.is_empty() || crate::maintenance::is_workspace(&id))
         && [groups, &f["excluded_members_by_chat"]]
             .iter()
             .filter_map(|a| a.as_object())
             .flat_map(|o| o.keys())
             .any(|k| k.ends_with("@chatroom") && !crate::maintenance::is_workspace(k));
-    let allowed =
-        !unresolved && (allow.is_empty() || allow.contains(&title) || allow.contains(&id.as_str()));
+    let allowed = !unresolved
+        && (allow.is_empty()
+            || allow.contains(&title)
+            || allow.contains(&id.as_str())
+            || (!alias.is_empty() && allow.contains(&alias.as_str())));
     let styles = &config["style_personas"];
     let legacy = &config["style_clone"];
-    let fallback = legacy["chat_username"] == id
+    let fallback = (legacy["chat_username"] == id
+        || (!alias.is_empty() && legacy["chat_username"] == alias))
         && legacy["enabled"] == true
         && legacy["rewrite_enabled"] != false;
-    let old_selected = styles["selected_by_chat"][&id].as_str().filter(|v| {
-        !v.is_empty() && styles["enabled"] == true && styles["rewrite_enabled"] != false
-    });
+    let old_selected = styles["selected_by_chat"][&id]
+        .as_str()
+        .or_else(|| {
+            styles["selected_by_chat"][&alias]
+                .as_str()
+                .filter(|_| !alias.is_empty())
+        })
+        .filter(|v| {
+            !v.is_empty() && styles["enabled"] == true && styles["rewrite_enabled"] != false
+        });
     let selected = policy["persona_id"]
         .as_str()
         .or(old_selected)
@@ -211,6 +256,7 @@ pub fn merged(title: &str, policy: &Value, config: &Value) -> R<Value> {
             a["safety_policy"],
             f["excluded_members_by_chat"][title],
             f["excluded_members_by_chat"][&id],
+            f["excluded_members_by_chat"][&alias],
             styles["strength"],
             styles["max_reply_chars"]
         ])
@@ -235,11 +281,12 @@ pub fn enrich(
     binding: &str,
     body: &str,
 ) -> R<()> {
-    let id = group_id(title)?;
+    let (id, alias) = identity(title)?;
     let norm = |v: &str| v.trim().to_lowercase();
     let deny = &c["reply_sender"]["excluded_members_by_chat"];
     let excluded = labels(&deny[title])
         .chain(labels(&deny[&id]))
+        .chain(labels(&deny[&alias]).filter(|_| !alias.is_empty()))
         .map(norm)
         .collect::<Vec<_>>();
     let from = norm(sender);
@@ -254,7 +301,7 @@ pub fn enrich(
     let account = std::env::var("WECHAT_ACCOUNT_USERNAME").unwrap_or_default();
     let account = account.trim();
     if !id.is_empty() {
-        if crate::maintenance::is_workspace(&id) {
+        if crate::maintenance::is_workspace(&id) && alias.is_empty() {
             // Workspace names are display labels, not legacy account IDs.
             // Resolve exclusions only against an unambiguous roster member.
             if !excluded.is_empty() {
@@ -274,7 +321,7 @@ pub fn enrich(
             {
                 let mut stmt=db.prepare("SELECT member_username,group_nickname,nickname,remark,alias FROM chat_member_identity_map WHERE chat_username=?1").map_err(|_|"无法核对群成员信息")?;
                 let rows = stmt
-                    .query_map([&id], |r| {
+                    .query_map([if alias.is_empty() { &id } else { &alias }], |r| {
                         Ok((0..5)
                             .filter_map(|i| r.get::<_, String>(i).ok())
                             .filter(|v| !v.trim().is_empty())
@@ -290,7 +337,9 @@ pub fn enrich(
                     };
                     if names.iter().any(|v| norm(v) == from) {
                         matched += 1;
-                        recall_sender = names[0].clone();
+                        if alias.is_empty() {
+                            recall_sender = names[0].clone();
+                        }
                         blocked |= is_owner || names.iter().any(|v| excluded.contains(&norm(v)));
                     }
                     if is_owner {
@@ -305,8 +354,12 @@ pub fn enrich(
             }
         }
         if cfg["style_enabled"] == true {
-            cfg["style_prompt"] =
-                json!(crate::personas::style_prompt(&id, text(cfg, "persona_id")));
+            let key = text(cfg, "persona_id");
+            let mut style = crate::personas::style_prompt(&id, key);
+            if style.is_empty() && !alias.is_empty() {
+                style = crate::personas::style_prompt(&alias, key);
+            }
+            cfg["style_prompt"] = json!(style);
         }
     }
     let ambiguous = matched > 1 || crate::directory::ambiguous_sender(title, sender);

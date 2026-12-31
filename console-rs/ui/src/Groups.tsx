@@ -398,6 +398,12 @@ function GroupDetail({
           </div>
         </div>
         <div className="gd-actions">
+          {!g.ambiguous && (
+            <a className="btn" href={'#history-sync?chat=' + encodeURIComponent(g.name)}>
+              历史同步
+              <ArrowUpRight size={14} />
+            </a>
+          )}
           {g.configured && !g.ambiguous && (
             <a className="btn" href={'#automation?chat=' + encodeURIComponent(g.name) + '&view=settings'}>
               接话设置

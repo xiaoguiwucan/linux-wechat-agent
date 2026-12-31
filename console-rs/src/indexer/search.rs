@@ -30,9 +30,41 @@ pub(super) fn find(
     limit: usize,
     days: i64,
 ) -> rusqlite::Result<Value> {
+    let merged = files.overlays()?;
+    let chat = merged.get(chat).map_or(chat, String::as_str);
     let mut conn = read(&files.ai)?;
     let tx = conn.transaction()?;
-    ranked(&tx, q, chat, limit, days, "")
+    let hidden = json!(merged.keys().collect::<Vec<_>>()).to_string();
+    let mut result = rank_filtered(&tx, q, chat, limit, days, "", &hidden)?;
+    // A history switch or a late real-time match can precede asynchronous
+    // vector cleanup. Never serve an unverified, withdrawn history passage.
+    if let Some(items) = result["results"].as_array_mut() {
+        let historical = |v: &Value| {
+            text(v, "chunk_uid").starts_with("hs_") || text(v, "chunk_uid").starts_with("rc_")
+        };
+        if items.iter().any(historical) {
+            let workspace = read(&files.workspace().source)?;
+            let mut live = workspace.prepare(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE message_uid=?1
+                AND chat_username=?2 AND sender_display_name=?3 AND message_content=?4)",
+            )?;
+            items.retain(|v| {
+                !historical(v)
+                    || live
+                        .query_row(
+                            params![
+                                text(v, "chunk_uid"),
+                                text(v, "chat_username"),
+                                text(v, "sender_hint"),
+                                text(&v["source"], "content")
+                            ],
+                            |r| r.get::<_, bool>(0),
+                        )
+                        .unwrap_or(false)
+            });
+        }
+    }
+    Ok(result)
 }
 
 pub(crate) fn ranked(
@@ -42,6 +74,17 @@ pub(crate) fn ranked(
     limit: usize,
     days: i64,
     sender: &str,
+) -> rusqlite::Result<Value> {
+    rank_filtered(ai, q, chat, limit, days, sender, "[]")
+}
+fn rank_filtered(
+    ai: &Connection,
+    q: &str,
+    chat: &str,
+    limit: usize,
+    days: i64,
+    sender: &str,
+    hidden: &str,
 ) -> rusqlite::Result<Value> {
     let q = q.trim();
     if q.is_empty() {
@@ -66,7 +109,10 @@ pub(crate) fn ranked(
     };
     // Select the author before limiting candidates. A busy group's more
     // active speakers must never displace the person being answered.
-    let filter = format!("{filter} AND (?5='' OR (c.sender_hint=?5 AND c.type_label='text'))");
+    let filter = format!(
+        "{filter} AND (?5='' OR (c.sender_hint=?5 AND c.type_label='text'))
+        AND (?6='[]' OR c.chat_username NOT IN (SELECT value FROM json_each(?6)))"
+    );
     let by_fts = if has_fts {
         format!("SELECT c.chunk_uid,1.0 FROM ai_chunks_fts f JOIN ai_chunks c ON c.chunk_uid=f.chunk_uid
                     WHERE ai_chunks_fts MATCH ?3 AND {filter} ORDER BY c.end_time DESC LIMIT 1200")
@@ -84,7 +130,7 @@ pub(crate) fn ranked(
         FROM candidates k JOIN ai_chunks c ON c.chunk_uid=k.id JOIN ai_vectors v ON v.chunk_uid=c.chunk_uid
         WHERE {filter} AND v.dim BETWEEN 64 AND 4096 AND length(v.vector)=4*v.dim");
     let mut stmt = ai.prepare(&sql)?;
-    let mut rows = stmt.query(params![chat, since, fts, q, sender])?;
+    let mut rows = stmt.query(params![chat, since, fts, q, sender, hidden])?;
     let mut vectors = HashMap::new();
     let mut ranked = vec![];
     while let Some(row) = rows.next()? {
@@ -212,6 +258,8 @@ pub(super) fn context(
     recent_limit: i64,
     memory_limit: usize,
 ) -> rusqlite::Result<Value> {
+    let merged = files.overlays()?;
+    let chat = merged.get(chat).map_or(chat, String::as_str);
     let recent = recent(files, chat, recent_limit)?;
     let memories = if q.trim().is_empty() || !files.ai.is_file() {
         vec![]

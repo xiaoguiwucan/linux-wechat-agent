@@ -35,6 +35,9 @@ struct Pending {
     members: Option<u64>,
     image_tail: bool,
     live: bool,
+    // A promoted sidebar preview without a clock may justify inspection,
+    // but cannot start a reply until the selected session supplies a time.
+    needs_clock: bool,
     images: media::Images,
 }
 
@@ -51,6 +54,7 @@ struct Chat {
     status: &'static str,
     previous: Option<Hint>,
     displayed: Option<Hint>,
+    awaiting_clock: Option<(Instant, Hint)>,
     unread: u64,
     pending: Option<Pending>,
     image: Option<(String, String)>,
@@ -151,7 +155,27 @@ fn recovery_period(rule: &Rule) -> Duration {
 }
 
 pub(crate) fn recent_clock(clock: &str) -> bool {
-    let clock = clock.strip_prefix("今天").unwrap_or(clock).trim_start();
+    let now = chrono::Local::now();
+    // In a minimal runtime without zoneinfo, chrono::Local falls back to UTC.
+    let offset = if now.offset().local_minus_utc() == 0
+        && std::env::var("TZ").is_ok_and(|tz| tz == "Asia/Shanghai")
+    {
+        8
+    } else {
+        0
+    };
+    recent_minute(clock, (now.hour() + offset) % 24 * 60 + now.minute())
+}
+
+fn recent_minute(clock: &str, minute: u32) -> bool {
+    let clock = clock.trim_start();
+    let yesterday = clock.starts_with("昨天");
+    let today = clock.starts_with("今天");
+    let clock = clock
+        .strip_prefix("今天")
+        .or_else(|| clock.strip_prefix("昨天"))
+        .unwrap_or(clock)
+        .trim_start();
     let period = ["凌晨", "上午", "中午", "下午", "晚上"]
         .into_iter()
         .find(|s| clock.starts_with(s))
@@ -165,17 +189,17 @@ pub(crate) fn recent_clock(clock: &str) -> bool {
         ("下午" | "晚上", h @ 1..=11) | ("中午", h @ 1..=2) => h + 12,
         (_, h) => h,
     };
-    let now = chrono::Local::now();
-    // In a minimal runtime without zoneinfo, chrono::Local falls back to UTC.
-    let offset = if now.offset().local_minus_utc() == 0
-        && std::env::var("TZ").is_ok_and(|tz| tz == "Asia/Shanghai")
-    {
-        8
-    } else {
-        0
-    };
-    let minute = (now.hour() + offset) * 60 + now.minute();
-    (minute + 1440 - hour * 60 - time.minute()) % 1440 <= 1
+    let displayed = hour * 60 + time.minute();
+    // The unqualified 23:59 can linger across the midnight redraw.
+    // Explicit day labels never roll forward by a whole day.
+    if yesterday || displayed > minute {
+        return !today && minute == 0 && displayed == 1439;
+    }
+    minute - displayed <= 1
+}
+
+fn absent_or_recent(clock: &str) -> bool {
+    clock.is_empty() || recent_clock(clock)
 }
 
 // A newly visible row must have displaced a previously seen row, not just
@@ -223,8 +247,8 @@ fn resume_direct(
         || row["own"] == true
         || !row["quoted_target"].is_null()
         || sender.is_empty()
-        || !recent_clock(text(last, "time"))
-        || (!clock.is_empty() && !recent_clock(clock))
+        || !absent_or_recent(text(last, "time"))
+        || !absent_or_recent(clock)
         || before.1.iter().any(|v| v == body)
         || rows.iter().filter(|v| v["text"] == body).count() != 1
         || (!text(row, "sender").is_empty() && row["sender"] != sender)
@@ -774,6 +798,15 @@ impl Scheduler {
             let previous = hint
                 .as_ref()
                 .and_then(|(item, _, _)| slot.previous.replace(item.clone()));
+            if slot
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.needs_clock && hint.as_ref().is_none_or(|(h, ..)| h != &p.hint))
+            {
+                // Never merge a tentative, undated sidebar row into the
+                // next real arrival, including an immediate photo.
+                slot.pending = None;
+            }
             let old_unread = slot.unread;
             slot.unread = row["unread"].as_u64().unwrap_or_default();
             let image = image_hint(text(row, "preview"))
@@ -866,7 +899,7 @@ impl Scheduler {
             slot.ahead
                 .retain(|(_, at)| instant.saturating_duration_since(*at) < Duration::from_secs(2));
             let resumed = if foreground
-                && recent_clock(clock)
+                && absent_or_recent(clock)
                 && slot.pending.is_none()
                 && (stale || (slot.image.is_some() && added == 2))
             {
@@ -887,7 +920,7 @@ impl Scheduler {
                 || (recovering
                     && !known
                     && foreground
-                    && recent_clock(clock)
+                    && absent_or_recent(clock)
                     && hint.as_ref().is_some_and(|(h, _, _)| {
                         !crate::conversation::bound_mention(&h.body, &rule.self_name)
                             && matches_tail(frame, h)
@@ -978,6 +1011,7 @@ impl Scheduler {
             // turn; its exact text must subsequently appear as a new row.
             if foreground
                 && Options::enabled(rule)
+                && recent_clock(clock)
                 && !new_tail
                 && !late
                 && previous.as_ref().is_some_and(|p| p != &hint)
@@ -992,12 +1026,37 @@ impl Scheduler {
                 continue;
             }
             let independent = restored || crate::feed::take_matching(rule, &hint);
+            let timed = recent_clock(clock) || (clock.is_empty() && independent);
+            if let Some(p) = slot
+                .pending
+                .as_mut()
+                .filter(|p| p.needs_clock && p.hint == hint)
+            {
+                if timed {
+                    p.needs_clock = false;
+                } else if !clock.is_empty() {
+                    slot.pending = None;
+                }
+            }
+            let waiting = slot.awaiting_clock.as_ref().is_some_and(|(at, h)| {
+                *h == hint && instant.saturating_duration_since(*at) <= Duration::from_secs(3)
+            });
+            if !waiting || !clock.is_empty() || independent {
+                slot.awaiting_clock = None;
+            }
+            let inspect = !foreground
+                && !timed
+                && clock.is_empty()
+                && known
+                && previous.is_some()
+                && slot.pending.is_none()
+                && moved_up(sessions, &self.sidebar, row);
             let incoming = if foreground {
                 // Scrolling back down the same conversation can also create
                 // a transcript overlap. Its unchanged tail is not a new event.
                 let fresh = slot.displayed.as_ref() != Some(&hint) || repeated;
                 let matched = matches_tail(frame, &hint);
-                if matched {
+                if matched && (timed || !clock.is_empty()) {
                     slot.displayed = Some(hint.clone());
                 }
                 // Navigation can remove the badge before the next poll. A
@@ -1009,6 +1068,7 @@ impl Scheduler {
                 (switched
                     || new_tail
                     || independent
+                    || waiting
                     || (late && (self.late_rows > 0 || slot.pending.is_none())))
                     && fresh
                     && matched
@@ -1016,16 +1076,30 @@ impl Scheduler {
                 // Muted chats may have no numeric badge. Require a changed
                 // named preview plus current clock or a verified row move.
                 // First appearances also need both a move and a fresh clock.
-                previous.as_ref() != Some(&hint)
+                (previous.as_ref() != Some(&hint) || waiting)
                     && (promoted
                         || independent
+                        || waiting
                         || (unread && (previous.is_some() || slot.unread > old_unread))
                         || (known
                             && previous.is_some()
                             && slot.displayed.as_ref() != Some(&hint)
-                            && (recent_clock(clock)
-                                || (clock.is_empty() && moved_up(sessions, &self.sidebar, row)))))
+                            && (timed || clock.is_empty())))
             };
+            if incoming && !timed && !inspect {
+                // A suffix overlap also happens on startup, scrolling or
+                // after a popup. The unread count is not a timestamp. Qt
+                // may deliver a live notification or the clock a poll later.
+                if clock.is_empty() && !waiting {
+                    slot.awaiting_clock = Some((instant, hint.clone()));
+                }
+                if slot.pending.as_ref().is_some_and(|p| p.hint != hint) {
+                    slot.pending = None;
+                }
+                slot.ahead.clear();
+                slot.status = "缺少近期消息时间或实时通知，仅核对历史";
+                continue;
+            }
             if incoming {
                 let rows = if foreground {
                     frame["messages"]
@@ -1037,7 +1111,7 @@ impl Scheduler {
                 };
                 let added = if foreground {
                     added.max(self.late_rows).max(1)
-                } else if known {
+                } else if known && !inspect {
                     slot.unread.saturating_sub(old_unread).clamp(1, 12) as usize
                 } else {
                     // The remainder of an off-screen unread count may predate startup.
@@ -1052,6 +1126,7 @@ impl Scheduler {
                     members: None,
                     image_tail: false,
                     live: foreground,
+                    needs_clock: inspect,
                     images: media::Images::default(),
                 });
                 pending.image_tail = false;
@@ -1219,6 +1294,20 @@ impl Scheduler {
         slot.active = true;
         let mut pending = slot.pending.take()?;
         pending.batch.check_authors(frame);
+        let selected_clock = frame["sessions"]
+            .as_array()
+            .and_then(|sessions| {
+                sessions
+                    .iter()
+                    .find(|r| r["name"] == target && r["duplicate"] != true)
+            })
+            .map_or("", |r| text(r, "time"));
+        if (pending.needs_clock && selected_clock.is_empty())
+            || ((pending.needs_clock || switched) && !absent_or_recent(selected_clock))
+        {
+            slot.status = "群窗未确认近期消息时间，仅核对历史";
+            return None;
+        }
         if pending.batch.guarded()
             || (!pending.image_tail && matches_tail(frame, &pending.hint))
             || (pending.image_tail && media::matches_image(frame, &pending.hint))

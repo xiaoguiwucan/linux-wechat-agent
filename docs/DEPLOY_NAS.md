@@ -1,8 +1,8 @@
-# WeChatAgent v0.24.0 的 NAS 部署与升级
+# WeChatAgent v0.25.0 的 NAS 部署与升级
 
 本地视觉模型为选装服务。使用前请参阅[模型部署与分群功能诊断](VISION.md)，在所需群分别启用采集与分析。
 
-本版使用 [wechat-selkies 1.0.6-minimal](https://github.com/nickrunning/wechat-selkies/releases/tag/v1.0.6)。微信桌面支持 AMD64 和 ARM64，保留 `WECHAT_SELKIES_PLATFORM=` 即可让 Docker 按主机架构选择镜像。Compose 从源码构建两份应用镜像。Rust 镜像 `linux-wechat-workspace:0.24.0` 提供工作台、React 页面、桌面辅助程序和明文记忆索引。独立的历史同步适配器使用 `linux-wechat-agent:0.24.0`。
+本版使用 [wechat-selkies 1.0.6-minimal](https://github.com/nickrunning/wechat-selkies/releases/tag/v1.0.6)。微信桌面支持 AMD64 和 ARM64，保留 `WECHAT_SELKIES_PLATFORM=` 即可让 Docker 按主机架构选择镜像。Compose 从源码构建两份应用镜像。Rust 镜像 `linux-wechat-workspace:0.25.0` 提供工作台、React 页面、桌面辅助程序和明文记忆索引。独立的历史同步适配器使用 `linux-wechat-agent:0.25.0`。
 
 **管理入口统一为 Rust 工作台。** 宿主机 8078 默认映射到 `wechat-workspace:8079`。人格、技能、接话规则、记忆与配置均由 Rust 处理。升级时停用原 `wechat-agent-console`，保留 `runtime/agent-console/config.json`。请将网关指向工作台，更新收藏的[功能入口](WORKSPACE.md#选对入口)。
 
@@ -88,7 +88,7 @@ DISPLAY_SIZEH=1270
 
 ## 多人接话升级检查
 
-更新工作台镜像后也要同步挂载到 `/opt/wechat-controller/wechat-console` 的桌面助手。旧助手无法选择原生引用菜单。确认自动接话中每群的独立来源状态，通知和 AT-SPI 可以各自降级使用，明文归档只有已配置并成功同步才有数据。只读桌面桥使用桌面镜像已有的 Python D-Bus、GI 和 AT-SPI 组件。无需额外暴露端口。保留旧版工作台数据库、群名单、配置和桌面助手以便回滚。
+更新工作台镜像后也要同步挂载到 `/opt/wechat-controller/wechat-console` 的桌面助手。旧助手无法选择原生引用菜单。确认自动接话中每群的独立来源状态：实时辅助唤醒仅使用桌面通知和 AT-SPI，两者可以各自降级使用；明文历史归档仅用于只读对账与补收核验，需要已配置并成功同步的授权来源，永不触发或唤醒实时回复。只读桌面桥使用桌面镜像已有的 Python D-Bus、GI 和 AT-SPI 组件。无需额外暴露端口。保留旧版工作台数据库、群名单、配置和桌面助手以便回滚。
 
 ## 登录与重启设置
 
@@ -124,6 +124,8 @@ DISPLAY_SIZEH=1270
 
 ## 升级与回滚
 
+**v0.25.0 迁移**　`wechat-memory-sync` 现在直接运行 `memory/sync_worker.py`；若使用自定义 Compose，请移除旧的 `wait-for-account.py` 启动入口和对应挂载。可选的授权明文 SQLite 来源置于 `runtime/memory/source/`。升级后按群历史同步默认关闭，需在「消息中心 → 历史同步」逐群开启并选择同步来源；历史消息、断线补收和文件导入均为严格只读，永不触发或唤醒实时回复。详见[使用与导入说明](V025.md)。
+
 **v0.24.0 迁移**　已开启跟话题的群沿用原有模式，默认开启动态门槛、兴趣学习和候选句记录。请核对每群的[接话与记录设置](V024.md)。按下方步骤备份并更新应用与桌面助手。核对已有群的[接话习惯](VISION.md#接话习惯)，尤其是自然参与、优先引用和未提交重试。历史补收默认最多核验 3 页，若仅需当前页，设为 1。「功能诊断 › 多群调度」默认开启独立群窗口监听和消息处理追踪。请逐群确认，尤其是保持自动发送的群。追踪只在内存中保留，重启后清空。保留原有守护配置、状态文件和工作台数据库。启用中的群默认会在重连后检查历史，升级前记录各群工作模式，恢复自动发送前逐群核对「功能诊断 › 在线与补收」。参见[升级与验收](RECOVERY.md#升级与验收)。
 
 从 0.0.12 桌面升级时，Selkies 启动程序可能迁移 `/config/.config/openbox/rc.xml`。请参考[上游迁移说明](https://github.com/nickrunning/wechat-selkies/blob/v1.0.6/README.md)。
@@ -134,9 +136,9 @@ DISPLAY_SIZEH=1270
 
    ```dotenv
    WECHAT_SELKIES_IMAGE=ghcr.io/nickrunning/wechat-selkies:1.0.6-minimal
-   WECHAT_AGENT_IMAGE=linux-wechat-agent:0.24.0
+   WECHAT_AGENT_IMAGE=linux-wechat-agent:0.25.0
    WECHAT_AGENT_PULL_POLICY=build
-   WECHAT_WORKSPACE_IMAGE=linux-wechat-workspace:0.24.0
+   WECHAT_WORKSPACE_IMAGE=linux-wechat-workspace:0.25.0
    WECHAT_WORKSPACE_PULL_POLICY=build
    SELKIES_PELORUS=true
    ENABLE_WECHAT_AUTO_LOGIN=true
@@ -146,7 +148,7 @@ DISPLAY_SIZEH=1270
 4. 自定义 Compose 需同步 `wechat-workspace`、`wechat-ai-memory`、`wechat-controller-install`、对应运行目录挂载和环境变量。移除旧 Python 控制台及网关对它的依赖。Compose 内网的管理上游为 `http://wechat-workspace:8079`。保留桌面入口、证书及 WebSocket 代理。
 5. 使用仓库的微信桌面入口和目录挂载。一次性安装服务先把 Rust 二进制文件放入 `runtime/controller/`，退出状态 0 表示成功。桌面只读挂载此目录。工作台的 `WECHAT_DESKTOP_UID` 应与桌面用户 UID 一致。
 6. 确认 `PASSWORD` 非空，原 UID/GID 可读取证书并写入配置目录。源码部署执行 `docker compose config --quiet` 和 `docker compose up -d --build`。需要单独更新工作台时，先执行 `docker compose run --rm --no-deps wechat-controller-install` 更新同版本桌面工具。更换桌面入口会重建微信容器，请安排维护时间。
-7. 按需重新登录，核对 `/v1/health` 含 `runtime=rust` 和版本 `0.24.0`。从“服务状态”“模型管理”“消息归档”和“系统设置”检查桌面、模型、数据和登录策略。原单群规则可继续读取，缺少 `strategy` 的规则按简单规则处理。确认已启用的群数、名单、模式和昵称，先测试草稿再恢复自动发送。
+7. 按需重新登录，核对 `/v1/health` 含 `runtime=rust` 和版本 `0.25.0`。从“服务状态”“模型管理”“消息归档”和“系统设置”检查桌面、模型、数据和登录策略。原单群规则可继续读取，缺少 `strategy` 的规则按简单规则处理。确认已启用的群数、名单、模式和昵称，先测试草稿再恢复自动发送。
 8. 回滚前点击“全部停止”，停掉新版并单独保存新增记录。用停机快照恢复原配置与运行数据，换回原版 Compose、代码、镜像及网关配置。先前版本不能完整读取多群规则。复核投递记录，避免再次发送结果不明的消息。
 
 ## 排障

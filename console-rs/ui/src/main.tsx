@@ -40,6 +40,7 @@ import Landscape from './Landscape'
 import { Models } from './Models'
 import { Settings } from './Settings'
 import { History as Registry } from './History'
+import { HistorySync } from './HistorySync'
 import { Automation } from './Automation'
 import { Tools } from './Tools'
 import { Groups } from './Groups'
@@ -62,6 +63,7 @@ const items = [
   { id: 'inbox', name: '消息中心', icon: MessagesSquare, area: '工作空间' },
   { id: 'groups', name: '群组与成员', icon: Users, area: '工作空间' },
   { id: 'history', name: '消息归档', icon: History, area: '工作空间' },
+  { id: 'history-sync', name: '历史同步', icon: RefreshCw, area: '工作空间' },
   { id: 'automation', name: '自动接话', icon: Workflow, area: '智能助手' },
   { id: 'talk', name: '全局接话策略', icon: SlidersHorizontal, area: '智能助手' },
   { id: 'persona', name: '人格设置', icon: UserRound, area: '智能助手' },
@@ -84,7 +86,7 @@ const primary = [
   { label: '管理', ids: ['memory', 'tools', 'settings'] },
 ]
 const groups = [
-  ['inbox', 'history'],
+  ['inbox', 'history', 'history-sync'],
   ['automation', 'talk', 'persona', 'models', 'test'],
   ['memory', 'database', 'photos'],
   ['tools', 'skills'],
@@ -93,6 +95,7 @@ const groups = [
 const parents = Object.fromEntries(groups.flatMap(([first, ...others]) => others.map((id) => [id, first])))
 const keywords: Record<string, string> = {
   groups: '群聊 名单 群员 通讯录 成员 昵称',
+  'history-sync': '聊天记录 数据源 历史库 同步进度 补收 漏收 去重 导入 快照 待核对',
   automation: '回复 频率 规则 策略 接话设置',
   test: '试聊 调试',
   models: '大模型 API DeepSeek 密钥',
@@ -216,11 +219,15 @@ function Home({ live, data, onOpen, err }: HomeProps) {
     ],
     [
       '历史同步',
-      ({ ok: '正常', waiting_for_account: '等待数据源', stale: '同步延迟', error: '同步异常' } as any)[
-        data?.archive?.sync_state
-      ] || '暂无数据',
-      data?.archive?.sync_state === 'ok',
-      'services',
+      !data?.history_sync
+        ? '暂无数据'
+        : data.history_sync.review
+          ? data.history_sync.review + ' 条待核对'
+          : data.history_sync.enabled
+            ? data.history_sync.enabled + ' 群开启 · 补收 ' + data.history_sync.recovered
+            : '未开启',
+      !!data?.history_sync?.last_at && !!data.history_sync.enabled && !data.history_sync.review,
+      'history-sync',
       History,
     ],
   ] as const
@@ -690,6 +697,7 @@ function App() {
           {id === 'models' && <Models onChange={refresh} />}
           {(id === 'settings' || id === 'services') && <Settings key={id} page={id} />}
           {(id === 'history' || id === 'logs') && <Registry key={id} page={id} />}
+          {id === 'history-sync' && <HistorySync notify={notify} />}
           {id === 'automation' && (
             <Automation live={live} overview={data} onChange={refresh} notify={notify} />
           )}

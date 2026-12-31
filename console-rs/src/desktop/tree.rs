@@ -9,6 +9,8 @@ use serde_json::{json, Value};
 
 #[path = "actions/controls.rs"]
 mod action_controls;
+#[path = "history/native.rs"]
+mod native_history;
 #[path = "photo_evidence.rs"]
 mod photo_evidence;
 #[path = "quote_controls.rs"]
@@ -700,7 +702,7 @@ pub(crate) struct Hint {
     pub body: String,
 }
 
-fn preview_fields(raw: &str) -> Option<(&str, &str, bool, bool)> {
+pub(super) fn preview_fields(raw: &str) -> Option<(&str, &str, bool, bool)> {
     let paired = MENTION_BADGES.find(raw);
     let badge = paired.or_else(|| PREVIEW_BADGE.find(raw));
     let line = badge.map_or(raw, |m| &raw[m.end()..]);

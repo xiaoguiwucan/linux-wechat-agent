@@ -543,7 +543,7 @@ async fn process(s: &Arc<App>, t: &mut Ticket) -> R<bool> {
         Ok(Some(window)) => Some(window),
         Ok(None) => {
             if request {
-                error = "桌面繁忙，本轮仅核对已有导入记录".into();
+                error = "桌面繁忙，本轮未能核对微信窗口".into();
             }
             None
         }
@@ -639,17 +639,21 @@ async fn process(s: &Arc<App>, t: &mut Ticket) -> R<bool> {
     if !error.is_empty() {
         crate::trace::emit(&rule.chat, "", "receive", "skip", &error, 0);
     }
-    let r = rule.clone();
-    let at = t.at;
-    let archive = tokio::task::spawn_blocking(move || evidence::archive(&r, after, at))
-        .await
-        .map_err(|_| "只读历史核对中断")?;
-    let archive = match archive {
-        Ok(rows) => rows,
-        Err(e) => {
-            error = e;
-            Vec::new()
+    let archive = if persist::allow_legacy_archive(s, &rule.chat).await? {
+        let r = rule.clone();
+        let at = t.at;
+        match tokio::task::spawn_blocking(move || evidence::archive(&r, after, at))
+            .await
+            .map_err(|_| "只读历史核对中断")?
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                error = e;
+                Vec::new()
+            }
         }
+    } else {
+        Vec::new()
     };
     if s.store
         .for_chat(&rule.chat)

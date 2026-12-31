@@ -401,6 +401,9 @@ pub(super) fn archive(r: &Rule, after: i64, through: i64) -> R<Vec<Item>> {
         GROUP BY trim(display_name) HAVING count(*)=1 AND is_group=1 AND username LIKE '%@chatroom'",
         [&r.chat],|row|row.get(0)).optional().map_err(err)?;
     let Some(room) = room else { return Ok(vec![]) };
+    if !crate::archive::identity_ok(&db, &r.chat, &room) {
+        return Err("原群身份已变化，已暂停旧归档补收".into());
+    }
     let mut stmt=db.prepare("SELECT message_uid,create_time,coalesce(nullif(message_content,''),compress_content,'')
         FROM messages WHERE chat_username=?1 AND type_label='text' AND create_time BETWEEN ?2 AND ?3
         AND length(coalesce(nullif(message_content,''),compress_content,''))<=4300

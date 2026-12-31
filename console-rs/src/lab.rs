@@ -211,10 +211,12 @@ fn chats_from(c: &Connection, search: &str) -> Result<Vec<Value>, String> {
 fn chats_list() -> Result<Vec<Value>, String> {
     chats_at(&crate::runtime(), "")
 }
-fn chats_at(root: &std::path::Path, search: &str) -> Result<Vec<Value>, String> {
+pub(crate) fn chats_at(root: &std::path::Path, search: &str) -> Result<Vec<Value>, String> {
     let mut all = vec![];
+    let merged = crate::maintenance::overlays(root).map_err(db)?;
     if let Some(c) = mem_db(crate::maintenance::source_path(root, "")) {
         all = chats_from(&c, search)?;
+        all.retain(|row| !merged.contains_key(&st(row, "username")));
     }
     if let Some(c) = mem_db(crate::maintenance::workspace_path(root)) {
         let mut saved = c
@@ -225,16 +227,28 @@ fn chats_at(root: &std::path::Path, search: &str) -> Result<Vec<Value>, String> 
             .map_err(db)?
             .collect::<rusqlite::Result<std::collections::HashSet<_>>>()
             .map_err(db)?;
-        for mut item in chats_from(&c, search)? {
+        let term = merged.get(search).map_or(search, String::as_str);
+        for mut item in chats_from(&c, term)? {
             let id = st(&item, "username");
             let name = st(&item, "display_name");
             if crate::maintenance::workspace_id(&name) != id {
                 continue;
             }
-            let retired = !active.contains(&id) || all.iter().any(|a| a["display_name"] == name);
+            let retired = !active.contains(&id);
+            if !retired {
+                // A name collision without an authorized link does not
+                // make a verified desktop room historical or inactive.
+                for legacy in all.iter_mut().filter(|a| a["display_name"] == name) {
+                    legacy["display_name"] = json!(format!("{name}（未合并归档）"));
+                    legacy["archived_only"] = json!(true);
+                }
+            }
             item["source"] = json!("workspace");
-            item["source_note"] =
-                json!("工作台仅收录已核验群中收到且带发言者的消息，普通记录保留 30 天。");
+            item["source_note"] = if merged.values().any(|linked| linked == &id) {
+                json!("按已核验的群身份展示实时记录，历史记录按本群同步和记忆设置收录。")
+            } else {
+                json!("工作台仅收录已核验群中收到且带发言者的消息，普通记录保留 30 天。")
+            };
             item["archived_only"] = json!(retired);
             if retired {
                 item["display_name"] = json!(format!("{name}（工作台记录）"));

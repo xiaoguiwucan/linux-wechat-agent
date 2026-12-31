@@ -324,6 +324,7 @@ impl Scheduler {
             members: self.members,
             image_tail: false,
             live: true,
+            needs_clock: false,
             images: media::Images::default(),
         });
         if pending.members != self.members {

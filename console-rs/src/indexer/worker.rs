@@ -179,6 +179,69 @@ fn set_meta(db: &Connection, key: &str, val: impl ToString) -> rusqlite::Result<
         .execute(params![key,val.to_string()])?;
     Ok(())
 }
+
+fn remove_chunks(db: &Connection, uids: &[String], fts: bool) -> rusqlite::Result<()> {
+    if uids.is_empty() {
+        return Ok(());
+    }
+    let values = json!(uids).to_string();
+    db.execute(
+        "DELETE FROM ai_indexed_messages WHERE message_uid IN (SELECT value FROM json_each(?1))",
+        [&values],
+    )?;
+    db.execute(
+        "DELETE FROM ai_vectors WHERE chunk_uid IN (SELECT value FROM json_each(?1))",
+        [&values],
+    )?;
+    db.execute(
+        "DELETE FROM ai_chunks WHERE chunk_uid IN (SELECT value FROM json_each(?1))",
+        [&values],
+    )?;
+    if fts {
+        db.execute(
+            "DELETE FROM ai_chunks_fts WHERE chunk_uid IN (SELECT value FROM json_each(?1))",
+            [&values],
+        )?;
+    }
+    Ok(())
+}
+
+// The search service runs separately and opens its sources read-only.
+// Consume only new tombstones, including rows that had already been indexed.
+fn retractions(
+    source: &Connection,
+    ai: &mut Connection,
+    fts: bool,
+    cursor: &mut i64,
+) -> rusqlite::Result<()> {
+    if !source.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspace_retracted')",
+        [],|r|r.get::<_,bool>(0))? {return Ok(());}
+    let old = meta(ai, "workspace_retraction")?
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or_default();
+    let mut changes=source.prepare("SELECT r.revision,r.uid,r.restart_at,m.rowid FROM workspace_retracted r
+        LEFT JOIN messages m ON m.message_uid=r.uid WHERE r.revision>?1 ORDER BY r.revision LIMIT 1000")?;
+    let mut rows = changes.query([old])?;
+    let mut uids = vec![];
+    let mut through = old;
+    while let Some(r) = rows.next()? {
+        through = r.get(0)?;
+        uids.push(r.get::<_, String>(1)?);
+        for column in [2, 3] {
+            if let Some(from) = r.get::<_, Option<i64>>(column)? {
+                *cursor = (*cursor).min(from.saturating_sub(1).max(0));
+            }
+        }
+    }
+    if through > old {
+        let tx = ai.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        remove_chunks(&tx, &uids, fts)?;
+        set_meta(&tx, "workspace_retraction", through)?;
+        set_meta(&tx, "workspace_source_rowid", *cursor)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
 fn index(files: &Files, batch: i64, overlap: i64, dim: usize) -> rusqlite::Result<Value> {
     let started = Instant::now();
     let stamp = now();
@@ -206,6 +269,12 @@ fn index(files: &Files, batch: i64, overlap: i64, dim: usize) -> rusqlite::Resul
     let mut cursor = number(cursor_key)?;
     let mut review = number(review_key)?;
     let mut latest = number(time_key)?;
+    let overlays = if files.local() {
+        retractions(&source, &mut ai, fts, &mut cursor)?;
+        HashMap::new()
+    } else {
+        files.overlays()?
+    };
     let top: i64 = source.query_row("SELECT COALESCE(MAX(rowid),0) FROM messages", [], |r| {
         r.get(0)
     })?;
@@ -254,7 +323,7 @@ fn index(files: &Files, batch: i64, overlap: i64, dim: usize) -> rusqlite::Resul
             for ch in &chunks {
                 scanned += 1;
                 latest = latest.max(ch.time.unwrap_or_default());
-                if put(&tx, ch, dim, fts, &stamp)? {
+                if !overlays.contains_key(&ch.chat) && put(&tx, ch, dim, fts, &stamp)? {
                     indexed += 1;
                     *types
                         .entry(ch.kind.clone().unwrap_or_else(|| "unknown".into()))
@@ -311,17 +380,7 @@ fn index(files: &Files, batch: i64, overlap: i64, dim: usize) -> rusqlite::Resul
             )?
             .query_map(params![cutoff,extended], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for uid in expired {
-            tx.execute(
-                "DELETE FROM ai_indexed_messages WHERE message_uid=?1",
-                [&uid],
-            )?;
-            tx.execute("DELETE FROM ai_vectors WHERE chunk_uid=?1", [&uid])?;
-            tx.execute("DELETE FROM ai_chunks WHERE chunk_uid=?1", [&uid])?;
-            if fts {
-                tx.execute("DELETE FROM ai_chunks_fts WHERE chunk_uid=?1", [&uid])?;
-            }
-        }
+        remove_chunks(&tx, &expired, fts)?;
     }
     let chunks: i64 = tx.query_row("SELECT COUNT(*) FROM ai_chunks", [], |r| r.get(0))?;
     let total: i64 = tx.query_row("SELECT COUNT(*) FROM ai_indexed_messages", [], |r| r.get(0))?;

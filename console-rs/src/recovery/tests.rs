@@ -136,6 +136,78 @@ fn app(dir: &std::path::Path) -> Arc<App> {
     })
 }
 
+#[tokio::test]
+async fn managed_history_never_reimports_a_legacy_archive_as_desktop_evidence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = app(tmp.path());
+    let (rule, frame, ticket) = fixture();
+    let (mut items, _) = evidence::visible(&frame, &ticket, &rule, 0).unwrap();
+    let desktop = items.pop().unwrap();
+    let mut legacy = desktop.clone();
+    legacy.uid = "old".into();
+    legacy.source = "archive";
+    legacy.evidence = "archive_member";
+    legacy.index = None;
+    assert!(persist::allow_legacy_archive(&s, &rule.chat).await.unwrap());
+    persist::save(&s, &rule, vec![], vec![legacy.clone()], String::new())
+        .await
+        .unwrap();
+    let db = rusqlite::Connection::open(tmp.path().join("workspace.sqlite3")).unwrap();
+    let count = |source: &str| {
+        db.query_row(
+            "SELECT count(*) FROM recovery_items WHERE source=?1",
+            [source],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(count("archive"), 1);
+    // The user can activate history after the archive read, before save.
+    db.execute(
+        "INSERT INTO history_settings(chat,enabled,mode) VALUES(?1,1,'desktop')",
+        [&rule.chat],
+    )
+    .unwrap();
+    assert!(!persist::allow_legacy_archive(&s, &rule.chat).await.unwrap());
+    assert!(persist::allow_legacy_archive(&s, "演练二群").await.unwrap());
+    legacy.uid = "stale".into();
+    persist::save(
+        &s,
+        &rule,
+        vec![desktop],
+        vec![legacy.clone()],
+        String::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(count("archive"), 1);
+    assert_eq!(count("pelorus"), 1);
+    for (enabled, mode) in [(1, "auto"), (1, "archive"), (0, "desktop"), (0, "auto")] {
+        db.execute(
+            "UPDATE history_settings SET enabled=?1, mode=?2",
+            rusqlite::params![enabled, mode],
+        )
+        .unwrap();
+        assert!(!persist::allow_legacy_archive(&s, &rule.chat).await.unwrap());
+        legacy.uid = format!("stale-{enabled}-{mode}");
+        legacy.body = "@小风 旧消息".into();
+        legacy.mention = true;
+        persist::save(&s, &rule, vec![], vec![legacy.clone()], String::new())
+            .await
+            .unwrap();
+        assert_eq!(count("archive"), 1);
+    }
+    for table in ["records", "decisions", "history_items"] {
+        assert_eq!(
+            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+    assert_eq!(s.store.summary().await.unwrap()["items"], json!([]));
+}
+
 #[test]
 fn recovery_uses_the_named_tail_but_never_lends_its_author_to_an_earlier_image() {
     let (rule, frame, t) = fixture();

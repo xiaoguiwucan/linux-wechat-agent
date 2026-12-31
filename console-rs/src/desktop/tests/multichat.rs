@@ -9,13 +9,6 @@ const SECOND: &str = "小叶: 早";
 
 #[tokio::test]
 async fn native_photo_preview_only_inspects_the_opted_in_room_once_and_never_starts_a_text_turn() {
-    let mut now = chrono::Local::now();
-    if now.offset().local_minus_utc() == 0
-        && std::env::var("TZ").is_ok_and(|tz| tz == "Asia/Shanghai")
-    {
-        now += chrono::Duration::hours(8);
-    }
-    let clock = now.format("%H:%M").to_string();
     for enabled in [false, true] {
         let (desktop, shared) = local().await;
         let mut scheduler = Scheduler::default();
@@ -27,12 +20,8 @@ async fn native_photo_preview_only_inspects_the_opted_in_room_once_and_never_sta
             .await
             .unwrap()
             .is_none());
-        let mut source = screen(A, FIRST, "[1条] 小叶: [图片] ", &["好的"]);
-        let mut target = screen(B, FIRST, "小叶: [图片] ", &["早", "图片"]);
-        for frame in [&mut source, &mut target] {
-            let row = &mut frame["tree"]["children"][3]["children"][1]["name"];
-            *row = json!(row.as_str().unwrap().replace("09:18", &clock));
-        }
+        let source = screen(A, FIRST, "[1条] 小叶: [图片] ", &["好的"]);
+        let target = screen(B, FIRST, "小叶: [图片] ", &["早", "图片"]);
         display(&shared, source, Some(target));
         let seen = std::cell::Cell::new(false);
         for _ in 0..3 {
@@ -226,9 +215,10 @@ pub(super) fn screen(active: &str, first: &str, second: &str, bodies: &[&str]) -
     nodes[0]["name"] = json!(format!("{active}(8)"));
     nodes[0]["children"][0]["name"] = json!(active);
     nodes[1]["name"] = json!(active);
+    let clock = current_minute();
     for (i, (name, preview)) in [(A, first), (B, second)].into_iter().enumerate() {
         let row = &mut nodes[3]["children"][i];
-        row["name"] = json!(format!("{name}\n{preview}\n09:18"));
+        row["name"] = json!(format!("{name}\n{preview}\n{clock}"));
         row["states"]["selected"] = json!(active == name);
     }
     nodes[4]["children"] = json!(bodies
@@ -1202,7 +1192,7 @@ async fn a_short_tab_change_and_manual_badge_clear_keep_the_verified_merge_windo
 async fn a_fresh_row_moved_above_the_old_sidebar_is_inspected_but_not_yesterdays_unread() {
     let (driver, shared) = local().await;
     let rules = &rules()[1..];
-    let recent = chrono::Local::now().format("%H:%M").to_string();
+    let recent = current_minute();
     for time in ["昨天 09:18", recent.as_str()] {
         let mut scheduler = Scheduler::default();
         let mut old = screen(A, FIRST, SECOND, &["好的"]);
@@ -1235,7 +1225,7 @@ async fn a_fresh_row_moved_above_the_old_sidebar_is_inspected_but_not_yesterdays
 async fn a_muted_group_needs_a_changed_named_preview_and_recent_clock_or_promotion() {
     let (driver, shared) = local().await;
     let rules = &rules()[1..];
-    let recent = chrono::Local::now().format("%H:%M").to_string();
+    let recent = current_minute();
     for (time, promoted, preview, expected) in [
         ("昨天 09:18", false, "小叶: 你好", false),
         ("", false, "小叶: 你好", false),
