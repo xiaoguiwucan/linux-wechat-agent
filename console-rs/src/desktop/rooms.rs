@@ -71,7 +71,19 @@ impl Endpoint {
     pub(super) async fn project(&self, w: &Window, payload: &Value) -> R<Frame> {
         if let Some(title) = w.room.as_ref() {
             let main = self.read_main(self.window().await?).await?;
-            Frame::project(w.clone(), payload, Some(main.session(title)?))
+            let native = if let Some(query) = w.placement(payload) {
+                #[cfg(not(test))]
+                let result = crate::native_admin::popup(&query).await?;
+                #[cfg(test)]
+                let result = self.request("/test-placement", Some(query)).await?;
+                if result["ok"] != true {
+                    return Err("微信前台群窗位置或缩放未核实，未执行点击".into());
+                }
+                Some(result["native"].clone())
+            } else {
+                None
+            };
+            Frame::project_on(w.clone(), payload, Some(main.session(title)?), native)
         } else {
             Frame::parse(w.clone(), payload)
         }

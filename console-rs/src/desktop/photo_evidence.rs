@@ -47,13 +47,12 @@ impl Frame {
             return None;
         }
         let at = self
-            .window
+            .pointer
             .point(root, &json!({"bounds":[x,y,1,1]}), Some(list))?;
-        Some((
-            at,
-            json!({"kind":"quote","name":"引用","pid":self.window.pid.filter(|p|*p>0)?,
-            "rect":[root.x,root.y,root.w,root.h],"anchor":[x,y]}),
-        ))
+        let mut query = json!({"kind":"quote","name":"引用","pid":self.window.pid.filter(|p|*p>0)?,
+            "rect":[root.x,root.y,root.w,root.h],"anchor":[x,y]});
+        self.bind_popup(&mut query, root);
+        Some((at, query))
     }
 
     pub(in crate::desktop) fn photo_card(&self) -> Option<(&str, [i64; 2])> {

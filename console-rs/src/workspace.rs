@@ -401,8 +401,12 @@ async fn deliver_checked(
             }
         }
     }
+    let reason = result
+        .as_ref()
+        .err()
+        .and_then(|e| crate::desktop::quote_failure(e));
     if s.store
-        .finish_bound(id.into(), status, body.into(), quote)
+        .finish_bound(id.into(), status, body.into(), quote, reason)
         .await
         .is_err()
     {
@@ -1011,6 +1015,21 @@ async fn process(s: &Arc<App>, mut batch: jobs::Batch) -> R<()> {
                     );
                     return;
                 }
+                if let Some(reason) = outcome
+                    .as_ref()
+                    .err()
+                    .and_then(|e| crate::desktop::quote_failure(e))
+                {
+                    crate::trace::emit(
+                        &rule.chat,
+                        sender,
+                        "delivery",
+                        "error",
+                        reason,
+                        started.elapsed().as_millis() as u64,
+                    );
+                    return;
+                }
                 let code = if outcome.as_ref().is_err_and(|e| e.contains("重复操作")) {
                     "duplicate_blocked"
                 } else {
@@ -1476,17 +1495,23 @@ async fn reply_one(
                 };
             }
         }
+        let reason = outcome
+            .as_ref()
+            .err()
+            .and_then(|e| crate::desktop::quote_failure(e));
+        let update = |detail: &mut Value| {
+            if detail["request_id"] == request_id {
+                detail["delivery"] = json!(state);
+                if let Some(reason) = reason {
+                    detail["delivery_reason"] = json!(reason);
+                }
+            }
+        };
         let mut m = s.monitor.lock().await;
-        if let Some(detail) = m
-            .decisions
-            .get_mut(&chat)
-            .filter(|d| d["request_id"] == request_id)
-        {
-            detail["delivery"] = json!(state);
+        if let Some(detail) = m.decisions.get_mut(&chat) {
+            update(detail);
         }
-        if m.last_decision["request_id"] == request_id {
-            m.last_decision["delivery"] = json!(state);
-        }
+        update(&mut m.last_decision);
     }
     outcome.map(|_| (state == "confirmed").then(|| answer.to_owned()))
 }

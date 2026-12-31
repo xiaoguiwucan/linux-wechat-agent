@@ -63,6 +63,8 @@ pub(super) struct Window {
     pid: Option<u64>,
     rect: Rect,
     scale: f64,
+    x11: bool,
+    workarea: Option<Rect>,
     pub(super) focused: bool,
     pub(super) popup: bool,
 }
@@ -81,6 +83,22 @@ fn mapped(w: &Value) -> bool {
 }
 
 impl Window {
+    // Keep the output in the window pin. A menu clipped by the panel can
+    // only be identified from the matching output, never the chat size.
+    fn workarea(desktop: &Value, w: &Value) -> Option<Rect> {
+        let id = w["output"].as_u64()?;
+        if w["protocol"] != "x11" {
+            return None;
+        }
+        let mut matches = desktop["outputs"]
+            .as_array()?
+            .iter()
+            .filter(|o| o["id"] == id);
+        let output = matches.next()?;
+        let screen = Rect::parse(&output["rect"])?;
+        let area = Rect::parse(&output["workarea"])?;
+        (matches.next().is_none() && area.intersect(screen) == Some(area)).then_some(area)
+    }
     pub(super) fn process_id(&self) -> Option<u64> {
         self.pid
     }
@@ -153,6 +171,8 @@ impl Window {
             pid: w["pid"].as_u64(),
             rect: Rect::parse(&w["rect"]).ok_or("窗口坐标无效")?,
             scale,
+            x11: w["protocol"] == "x11",
+            workarea: Self::workarea(desktop, w),
             focused: mapped(w) && w["focused"] == true,
             popup,
         })
@@ -205,6 +225,8 @@ impl Window {
             pid: Some(pid),
             rect,
             scale,
+            x11: w["protocol"] == "x11",
+            workarea: Self::workarea(desktop, w),
             focused: w["focused"] == true,
             popup,
         }))
@@ -225,6 +247,50 @@ impl Window {
             return Err("微信窗口、进程、位置或缩放发生变化，已中止操作".into());
         }
         Ok(())
+    }
+
+    // Pelorus can retain the old scaled client size across a resolution
+    // change. AT-SPI may also legitimately report logical Qt dimensions.
+    // Ask a third source only for a foreground X11 client with disagreement.
+    pub(in crate::desktop) fn placement(&self, payload: &Value) -> Option<Value> {
+        let root = Rect::parse(&payload["tree"]["bounds"])?;
+        if !self.x11
+            || !self.focused
+            || self.popup
+            || self.room.is_none()
+            || payload["id"] != self.id
+            || Rect::parse(&payload["rect"]) != Some(self.rect)
+            || (self.rect.w == root.w && self.rect.h == root.h)
+        {
+            return None;
+        }
+        Some(json!({"kind":"placement","pid":self.pid,"title":self.room}))
+    }
+
+    // Keep the original window untouched for pinning, display and echo
+    // checks. Only the pointer projection may use independent coordinates.
+    fn pointer_for(&self, root: Rect, observed: &Value) -> Result<Self, String> {
+        let fail = "微信前台群窗位置或缩放未核实，未执行点击";
+        let rect = Rect::parse(&observed["rect"]).ok_or(fail)?;
+        if !self.x11
+            || !self.focused
+            || self.popup
+            || self.room.is_none()
+            || !self
+                .pid
+                .is_some_and(|pid| pid > 0 && observed["pid"] == pid)
+            || observed["title"].as_str() != self.room.as_deref()
+            || !observed["xid"]
+                .as_u64()
+                .is_some_and(|i| i > 0 && i <= u32::MAX as u64)
+            || (rect != self.rect && rect != root)
+            || (rect != self.rect && (rect.x != self.rect.x || rect.y != self.rect.y))
+        {
+            return Err(fail.into());
+        }
+        let mut mapped = self.clone();
+        mapped.rect = rect;
+        Ok(mapped)
     }
 
     fn logical_scale(&self, root: Rect) -> Option<(f64, f64)> {
@@ -932,6 +998,8 @@ fn messages(
 
 pub(super) struct Frame {
     pub window: Window,
+    pointer: Window,
+    native: Option<Value>,
     pub(super) blocked_tree: Option<&'static str>,
     logged_in: bool,
     signed_out: bool,
@@ -965,15 +1033,29 @@ impl Frame {
         Self::project(window, payload, None)
     }
     pub(super) fn project(
+        window: Window,
+        payload: &Value,
+        row: Option<&Session>,
+    ) -> Result<Self, String> {
+        Self::project_on(window, payload, row, None)
+    }
+
+    pub(super) fn project_on(
         mut window: Window,
         payload: &Value,
         row: Option<&Session>,
+        native: Option<Value>,
     ) -> Result<Self, String> {
         let tree = &payload["tree"];
         if payload["id"] != window.id || Rect::parse(&payload["rect"]) != Some(window.rect) {
             return Err("微信控件树不属于当前窗口或窗口已经移动".into());
         }
         let root = Rect::parse(&tree["bounds"]).ok_or("微信控件树缺少有效边界")?;
+        let pointer = if let Some(proof) = &native {
+            window.pointer_for(root, proof)?
+        } else {
+            window.clone()
+        };
         let mut parts = Controls::default();
         parts.visit(tree);
         // Pelorus can pair the main window's ID and rect with an AT-SPI
@@ -1079,7 +1161,7 @@ impl Frame {
             Value::Null if send_enabled == Some(false) => Some(String::new()),
             _ => None,
         });
-        let editor_point = editor.and_then(|node| window.point(root, node, None));
+        let editor_point = editor.and_then(|node| pointer.point(root, node, None));
         let editor_focused = editor.is_some_and(|n| n["states"]["focused"] == true);
         let vacant = parts.editors.is_empty()
             && parts.send.is_empty()
@@ -1123,9 +1205,11 @@ impl Frame {
                 _ => None,
             },
             quote_remove: match parts.remove_quote.as_slice() {
-                [n] if n["states"]["enabled"] == true => window.point(root, n, None),
+                [n] if n["states"]["enabled"] == true => pointer.point(root, n, None),
                 _ => None,
             },
+            pointer,
+            native,
             window,
             logged_in,
             searching: parts.searching,

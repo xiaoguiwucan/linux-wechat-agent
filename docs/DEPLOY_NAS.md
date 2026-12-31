@@ -68,6 +68,24 @@ ssh -N -L 3001:127.0.0.1:3001 -L 8078:127.0.0.1:8078 user@nas
 
 已有可信预构建镜像时，把 `WECHAT_AGENT_IMAGE` 与 `WECHAT_WORKSPACE_IMAGE` 指向对应标签，将两项 `*_PULL_POLICY` 设置为 `missing`。如已离线导入应用和桌面镜像，设置这两项为 `never` 并运行 `docker compose up -d --no-build --pull never`。源码开发可用 `docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build`，该组合使用独立的开发镜像标签。
 
+## 固定微信桌面大小
+
+使用独立群窗时，可以在 `.env` 加入下面一组设置。示例采用适合并排摆放群窗的 3440×1270、96 DPI。其他尺寸请同时修改两处宽和两处高。保留默认的注释状态时，项目沿用上游桌面行为。
+
+```dotenv
+SELKIES_ENABLE_RESIZE=false
+SELKIES_MANUAL_RESOLUTION=true
+SELKIES_MANUAL_WIDTH=3440
+SELKIES_MANUAL_HEIGHT=1270
+SELKIES_SCALING_DPI=96
+DISPLAY_SIZEW=3440
+DISPLAY_SIZEH=1270
+```
+
+`DISPLAY_SIZEW` 和 `DISPLAY_SIZEH` 是启动尺寸。手动宽高、禁用动态调整和单一 DPI 值共同限制网页连接后的桌面变化。浏览器仍可在本地缩放画面。用户手动拖动、最小化或关闭微信窗口仍会改变实际布局。
+
+在空闲时执行 `docker compose up -d --no-deps wechat-selkies` 让新环境变量生效。重建桌面容器会中断微信连接，可能需要手机确认。连接桌面、调整浏览器大小并重新登录页面后，检查 `docker exec -e DISPLAY=:20 wechat-selkies xdpyinfo` 的尺寸、`/config/.xsettingsd` 中的 `Xft/DPI`（96 对应 98304）和工作台中的独立群窗状态。上述检查适用于使用 X11 的 1.0.6 桌面镜像。
+
 ## 多人接话升级检查
 
 更新工作台镜像后也要同步挂载到 `/opt/wechat-controller/wechat-console` 的桌面助手。旧助手无法选择原生引用菜单。确认自动接话中每群的独立来源状态，通知和 AT-SPI 可以各自降级使用，明文归档只有已配置并成功同步才有数据。只读桌面桥使用桌面镜像已有的 Python D-Bus、GI 和 AT-SPI 组件。无需额外暴露端口。保留旧版工作台数据库、群名单、配置和桌面助手以便回滚。

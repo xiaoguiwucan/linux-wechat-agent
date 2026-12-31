@@ -53,6 +53,8 @@ impl Window {
             pid: Some(pid),
             rect,
             scale,
+            x11: w["protocol"] == "x11",
+            workarea: None,
             focused: false,
             popup: true,
         }))

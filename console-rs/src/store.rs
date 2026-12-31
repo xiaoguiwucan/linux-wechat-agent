@@ -578,7 +578,7 @@ impl Store {
     }
     #[cfg(test)]
     pub async fn finish(&self, id: String, state: &'static str, body: String) -> R<()> {
-        self.finish_bound(id, state, body, None).await
+        self.finish_bound(id, state, body, None, None).await
     }
     pub(crate) async fn finish_bound(
         &self,
@@ -586,8 +586,9 @@ impl Store {
         state: &'static str,
         body: String,
         quoted: Option<crate::desktop::Quote>,
+        reason: Option<&'static str>,
     ) -> R<()> {
-        self.settle(id, state, body, quoted, false).await
+        self.settle(id, state, body, quoted, false, reason).await
     }
     // This path has no desktop write capability. Only one state transition
     // can insert a sent record, even when two polls see the same receipt.
@@ -597,7 +598,7 @@ impl Store {
         body: String,
         quoted: Option<crate::desktop::Quote>,
     ) -> R<()> {
-        self.settle(id, "confirmed", body, quoted, true).await
+        self.settle(id, "confirmed", body, quoted, true, None).await
     }
     async fn settle(
         &self,
@@ -606,6 +607,7 @@ impl Store {
         body: String,
         quoted: Option<crate::desktop::Quote>,
         late: bool,
+        reason: Option<&'static str>,
     ) -> R<()> {
         self.run(move |c| {
             let tx = c.transaction()?;
@@ -617,6 +619,13 @@ impl Store {
             )?;
             if changed != 1 {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            // A verified menu failure occurred before any keystroke. Never
+            // persist desktop output or conflate it with an uncertain echo.
+            if let ("failed",Some(reason))=(state,reason) {
+                tx.execute("UPDATE decisions SET detail=json_set(detail,'$.delivery','failed','$.delivery_reason',?2)
+                    WHERE seq IN (SELECT decision_seq FROM decision_links WHERE request_id=?1)",
+                    params![id,reason])?;
             }
             if state == "confirmed" {
                 if late {
@@ -1307,7 +1316,7 @@ mod manual_quote_tests {
                 sender: sender.into(),
                 text: body.into(),
             };
-            s.finish_bound(id, "confirmed", "答复".into(), Some(q))
+            s.finish_bound(id, "confirmed", "答复".into(), Some(q), None)
                 .await
                 .unwrap();
             let items = s.recent(chat, "".into(), 5).await.unwrap();

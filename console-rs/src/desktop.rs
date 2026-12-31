@@ -9,7 +9,7 @@ mod pages;
 mod quote;
 mod receipt;
 mod rooms;
-pub(crate) use quote::Quote;
+pub(crate) use quote::{quote_failure, Quote};
 mod roster;
 pub(crate) use actions::popup_cli;
 #[cfg(test)]

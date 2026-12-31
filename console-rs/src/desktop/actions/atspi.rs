@@ -3,6 +3,7 @@
 //! Dynamically load the installed desktop library so the server image has no
 //! extra system dependency. Only fixed introspection symbols are resolved.
 pub(super) mod catalog;
+pub(super) mod placement;
 use super::{member_name, single_name, Candidate, Frame, Kind, Query};
 use serde_json::{json, Value};
 use std::{
@@ -516,6 +517,11 @@ pub(super) fn quote_lookup(raw: &str) -> R<Value> {
         }
         result
     } else {
+        if let Some(native) = q.get("native") {
+            if native["pid"] != pid || placement::active()? != *native {
+                return Err("geometry");
+            }
+        }
         let reader = Reader::new()?;
         let article = q["article"] == true;
         let menu = reader.quote_point(pid, bounds, article)?;
@@ -526,7 +532,16 @@ pub(super) fn quote_lookup(raw: &str) -> R<Value> {
         let mut result = json!({"kind":"quote","ok":true,"count":1,"x":cx,"y":cy,
         "pid":pid,"rect":bounds.bounds(),"anchor":[ax,ay],"popup":menu.popup.bounds(),
         "item":menu.item.bounds()});
+        if let Some(area) = q.get("workarea") {
+            result["workarea"] = area.clone();
+        }
         result[if article { "favorite" } else { "copy" }] = json!(menu.secondary.bounds());
+        if let Some(native) = q.get("native") {
+            if placement::active()? != *native {
+                return Err("geometry");
+            }
+            result["native"] = native.clone();
+        }
         result
     };
     Frame::verified_quote_popup(&q, &out).ok_or("stale")?;

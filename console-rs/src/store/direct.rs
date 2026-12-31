@@ -273,6 +273,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_native_menu_keeps_the_specific_reason_without_enabling_resend() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::init(dir.path().into()).unwrap();
+        register(&s).await;
+        s.reserve_lane(ID.into(), ROOM.into(), "这就看", "auto", "direct")
+            .await
+            .unwrap();
+        let reason = crate::desktop::quote_failure("微信未弹出引用菜单，未输入或发送消息").unwrap();
+        s.finish_bound(ID.into(), "failed", "这就看".into(), None, Some(reason))
+            .await
+            .unwrap();
+        let reopened = Store::init(dir.path().into()).unwrap();
+        let d = reopened.decisions(ROOM.into()).await.unwrap();
+        assert_eq!(d["items"][0]["delivery"], "failed");
+        assert_eq!(d["items"][0]["delivery_reason"], reason);
+        assert!(!reopened.can_retry_direct(ID, ROOM).await.unwrap());
+        assert_eq!(reopened.summary().await.unwrap()["sent"], 0);
+        assert!(crate::desktop::quote_failure("不应记录的聊天原文").is_none());
+    }
+
+    #[tokio::test]
     async fn manual_native_quote_while_waiting_consumes_the_trigger() {
         let dir = tempfile::tempdir().unwrap();
         let s = Store::init(dir.path().into()).unwrap();
@@ -289,6 +310,7 @@ mod tests {
                 sender: WHO.into(),
                 text: ASK.into(),
             }),
+            None,
         )
         .await
         .unwrap();

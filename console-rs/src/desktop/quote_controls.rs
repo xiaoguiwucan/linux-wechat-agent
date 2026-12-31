@@ -140,20 +140,40 @@ impl Frame {
             return Err(STALE.into());
         }
         let probe = json!({"bounds":[x,y,1,1]});
-        let at = self.window.point(root, &probe, Some(list)).ok_or(STALE)?;
+        let at = self.pointer.point(root, &probe, Some(list)).ok_or(STALE)?;
         let mut query = json!({"kind":"quote","name":"引用","pid":self.window.pid,
                         "rect":[root.x,root.y,root.w,root.h],"anchor":[x,y]});
         if row.share.as_ref().is_some_and(|s| s.article()) {
             query["article"] = json!(true);
         }
+        self.bind_popup(&mut query, root);
         Ok((at, query))
+    }
+    fn popup_area(&self, root: Rect) -> Option<Value> {
+        let area = self.pointer.workarea?;
+        (self.pointer.focused && self.pointer.rect == root && root.intersect(area) == Some(root))
+            .then(|| json!([area.x, area.y, area.w, area.h]))
+    }
+    pub(super) fn bind_popup(&self, query: &mut Value, root: Rect) {
+        if let Some(v) = &self.native {
+            query["native"] = v.clone();
+        }
+        if let Some(area) = self.popup_area(root) {
+            query["workarea"] = area;
+        }
     }
     pub(in crate::desktop) fn menu_point(&self, query: &Value, out: &Value) -> R<[i64; 2]> {
         if out["ok"] != true || out["count"] != 1 {
-            return Err("微信未提供唯一的引用菜单".into());
+            let reason =
+                crate::desktop::quote::quote_error(out["code"].as_str().unwrap_or("ambiguous"));
+            return Err(reason.into());
+        }
+        if query.get("native") != self.native.as_ref() || query.get("native") != out.get("native") {
+            return Err(STALE.into());
         }
         let root = Rect::parse(&query["rect"]).ok_or(STALE)?;
-        if query["kind"] != "quote"
+        if query.get("workarea") != self.popup_area(root).as_ref()
+            || query["kind"] != "quote"
             || query["name"] != "引用"
             || !self
                 .window
@@ -166,16 +186,17 @@ impl Frame {
         // Existing in-window results still use the normal clipped conversion.
         // A bare coordinate can never authorize a click outside this frame.
         if out.get("popup").is_none() {
-            if query["article"] == true {
+            if query["article"] == true || self.native.is_some() || query.get("workarea").is_some()
+            {
                 return Err(STALE.into());
             }
-            return self.window.point(root, &p, None).ok_or(STALE.into());
+            return self.pointer.point(root, &p, None).ok_or(STALE.into());
         }
         let [x, y] = Self::verified_quote_popup(query, out).ok_or(STALE)?;
-        if let Some(at) = self.window.point(root, &p, None) {
+        if let Some(at) = self.pointer.point(root, &p, None) {
             return Ok(at);
         }
-        let (sx, sy) = self.window.logical_scale(root).ok_or(STALE)?;
+        let (sx, sy) = self.pointer.logical_scale(root).ok_or(STALE)?;
         // A Qt popup is an independent surface in the same logical screen
         // coordinates. Preserve the root's origin and scale, without clamping
         // to the underlying chat window or choosing a nearby pixel.
@@ -186,8 +207,8 @@ impl Frame {
             (high > low && (0..65536).contains(&pos)).then_some(pos)
         };
         Ok([
-            convert(x, root.x, self.window.rect.x, sx).ok_or(STALE)?,
-            convert(y, root.y, self.window.rect.y, sy).ok_or(STALE)?,
+            convert(x, root.x, self.pointer.rect.x, sx).ok_or(STALE)?,
+            convert(y, root.y, self.pointer.rect.y, sy).ok_or(STALE)?,
         ])
     }
 
@@ -205,6 +226,7 @@ impl Frame {
             || out["pid"] != query["pid"]
             || out["rect"] != query["rect"]
             || out["anchor"] != query["anchor"]
+            || out.get("workarea") != query.get("workarea")
         {
             return None;
         }
@@ -225,9 +247,22 @@ impl Frame {
             }
             Rect::parse(&out["copy"])?
         };
-        // Typical native menu is 162 x 360 logical pixels. At a screen
-        // edge Qt may flip it up or left. Require a corner at the original
-        // right click, not merely an intersection with the parent frame.
+        // Qt may flip a menu or slide it upward against the bottom panel.
+        // Only accept the slide in a verified 1:1 output, with the anchor
+        // on the same vertical edge and up to 3px of native drop shadow.
+        let clamped = query
+            .get("workarea")
+            .and_then(Rect::parse)
+            .is_some_and(|area| {
+                let bottom = area.y + area.h;
+                root.intersect(area) == Some(root)
+                    && menu.x >= area.x
+                    && menu.x + menu.w <= area.x + area.w
+                    && menu.y >= area.y
+                    && (menu.y..menu.y + menu.h).contains(&y)
+                    && y + menu.h > bottom
+                    && (bottom - menu.y - menu.h).abs() <= 3
+            });
         let edge =
             |v: i64, start: i64, size: i64| (v - start).abs().min((v - start - size).abs()) <= 16;
         let row = |r: Rect| {
@@ -241,7 +276,7 @@ impl Frame {
             || !(80..=384).contains(&menu.w)
             || !(56..=720).contains(&menu.h)
             || !edge(x, menu.x, menu.w)
-            || !edge(y, menu.y, menu.h)
+            || !(edge(y, menu.y, menu.h) || clamped)
             || !row(quote)
             || !row(secondary)
             || quote.intersect(secondary).is_some()

@@ -5,6 +5,25 @@ use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Mutex, time::Instant};
 use tokio::time::{sleep, Duration};
 
+const QUOTE_ERRORS: &[(&str, &str)] = &[
+    ("popup", "微信未弹出引用菜单，未输入或发送消息"),
+    ("not_found", "微信菜单缺少可核验的引用项，未发送"),
+    ("geometry", "微信引用期间前台窗口或缩放发生变化，未发送"),
+    ("stale", "微信引用菜单位置已变化，未发送"),
+    ("accessibility", "微信引用菜单暂时不可读，未发送"),
+    ("placement", "微信前台群窗位置或缩放未核实，未执行点击"),
+    ("ambiguous", "微信未提供唯一的引用菜单"),
+];
+pub(super) fn quote_error(code: &str) -> &'static str {
+    QUOTE_ERRORS
+        .iter()
+        .find(|x| x.0 == code)
+        .map_or("微信未提供唯一的引用菜单", |x| x.1)
+}
+pub(crate) fn quote_failure(error: &str) -> Option<&'static str> {
+    QUOTE_ERRORS.iter().find(|x| x.1 == error).map(|x| x.1)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Quote {
@@ -127,6 +146,38 @@ impl Desktop {
 }
 
 impl Endpoint {
+    // Only poll the already-open menu. Replaying the click, selecting an
+    // ambiguous menu or retrying a write after Return would be unsafe.
+    pub(super) async fn wait_quote_menu(
+        &self,
+        pin: &Window,
+        start: &Frame,
+        query: &Value,
+    ) -> Result<[i64; 2], String> {
+        for (attempt, ms) in [90, 115, 210].into_iter().enumerate() {
+            sleep(Duration::from_millis(ms)).await;
+            if attempt > 0 {
+                self.pinned_window(Some(pin)).await?.require_same(pin)?;
+            }
+            #[cfg(not(test))]
+            let out = crate::native_admin::popup(query).await?;
+            #[cfg(test)]
+            let out = self.request("/test-popup", Some(query.clone())).await?;
+            if attempt < 2
+                && out["ok"] == false
+                && out.get("count").is_none()
+                && matches!(
+                    out["code"].as_str(),
+                    Some("popup" | "not_found" | "accessibility")
+                )
+            {
+                continue;
+            }
+            return start.menu_point(query, &out);
+        }
+        Err(quote_error("popup").into())
+    }
+
     pub(super) async fn prepare_quote(
         &self,
         pin: &Window,
@@ -195,13 +246,8 @@ impl Endpoint {
         };
         self.tool(pin, "click", json!({"at":at,"button":"right"}))
             .await?;
-        sleep(Duration::from_millis(90)).await;
         let action = async {
-            #[cfg(not(test))]
-            let out = crate::native_admin::popup(&query).await?;
-            #[cfg(test)]
-            let out = self.request("/test-popup", Some(query.clone())).await?;
-            let point = start.menu_point(&query, &out)?;
+            let point = self.wait_quote_menu(pin, &start, &query).await?;
             self.tool(pin, "click", json!({"at":point})).await
         }
         .await;

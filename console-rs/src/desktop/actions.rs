@@ -124,6 +124,12 @@ impl Query<'_> {
 pub(crate) fn popup_cli(raw: &str) -> Value {
     #[cfg(target_os = "linux")]
     {
+        if raw.len() <= 4096
+            && serde_json::from_str::<Value>(raw).is_ok_and(|q| q["kind"] == "placement")
+        {
+            return atspi::placement::lookup(raw)
+                .unwrap_or_else(|code| json!({"ok":false,"code":code}));
+        }
         if raw.len() <= 1024
             && serde_json::from_str::<Value>(raw).is_ok_and(|q| q["kind"] == "catalog")
         {

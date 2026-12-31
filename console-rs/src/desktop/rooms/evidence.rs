@@ -47,15 +47,7 @@ impl Desktop {
             .ok_or("无法核对图片引用位置")?;
         ep.tool(pin, "click", json!({"at":at,"button":"right"}))
             .await?;
-        sleep(Duration::from_millis(90)).await;
-        let menu = async {
-            #[cfg(not(test))]
-            let out = crate::native_admin::popup(&query).await?;
-            #[cfg(test)]
-            let out = ep.request("/test-popup", Some(query.clone())).await?;
-            start.menu_point(&query, &out)
-        }
-        .await;
+        let menu = ep.wait_quote_menu(pin, &start, &query).await;
         let point = match menu {
             Ok(p) => p,
             Err(e) => {

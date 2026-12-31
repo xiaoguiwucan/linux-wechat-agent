@@ -13,6 +13,7 @@ mod echo;
 mod followup_timing;
 mod multichat;
 mod photo_evidence;
+mod placement;
 mod roster;
 mod shares;
 
@@ -689,6 +690,9 @@ struct Fake {
     tree: Value,
     after_return: std::collections::VecDeque<Option<Value>>,
     menu: Option<String>,
+    popup_code: String,
+    popup_pending: usize,
+    menu_reads: usize,
     selected_quote: Option<String>,
     native_excerpt: Option<String>,
     crop_quote: bool,
@@ -844,7 +848,15 @@ async fn local() -> (Desktop, Shared) {
             "/base/api/pelorus/test-popup",
             post(|State(s): State<Shared>, Json(q): Json<Value>| async move {
                 assert_eq!(q["kind"], "quote");
-                assert!(s.lock().unwrap().menu.is_some());
+                {
+                    let mut st = s.lock().unwrap();
+                    assert!(st.menu.is_some());
+                    st.menu_reads += 1;
+                    if st.popup_pending > 0 {
+                        st.popup_pending -= 1;
+                        return Json(json!({"ok":false,"code":st.popup_code}));
+                    }
+                }
                 if q["article"] == true {
                     assert_eq!(q["anchor"], json!([366, 378]));
                     return Json(shares::article_menu(&q));
