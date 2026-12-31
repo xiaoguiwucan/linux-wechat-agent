@@ -777,6 +777,12 @@ pub(crate) async fn dispatch(s: &Arc<App>) -> R<Option<tokio::sync::oneshot::Rec
                     inbox::archive(s, r, source, indices, epoch);
                 }
             }
+            for entry in scheduler.take_archived() {
+                let store = s.store.clone();
+                tokio::spawn(async move {
+                    let _ = crate::history_sync::archive_live(&store, entry).await;
+                });
+            }
         }
         let mut m = s.monitor.lock().await;
         if m.recovery.disconnected(sample.as_ref()) {

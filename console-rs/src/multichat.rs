@@ -94,6 +94,7 @@ pub(crate) struct Scheduler {
     // Separate overlap, late-preview and window-id cursors. The parent
     // owns each Chat exactly once for cross-window round-robin scheduling.
     windows: BTreeMap<String, Box<Scheduler>>,
+    archived: Vec<crate::history_sync::LiveArchive>,
 }
 
 fn lines(frame: &Value) -> Vec<String> {
@@ -288,6 +289,9 @@ impl Scheduler {
     }
     pub(crate) fn take_photos(&mut self, rule: &Rule) -> Option<(Value, Vec<usize>)> {
         self.chats.get_mut(&rule.chat)?.photos.pop_front()
+    }
+    pub(crate) fn take_archived(&mut self) -> Vec<crate::history_sync::LiveArchive> {
+        std::mem::take(&mut self.archived)
     }
     pub(crate) fn queue(&self) -> Vec<Value> {
         let now = self.now();
@@ -583,6 +587,16 @@ impl Scheduler {
                     crate::burst::skip_reason(rows, rule),
                     elapsed,
                 );
+                if let Some(entry) = crate::history_sync::extract_live_archive(
+                    rule,
+                    rows,
+                    &pending.hint.sender,
+                    chrono::Utc::now().timestamp(),
+                ) {
+                    if self.archived.len() < 32 {
+                        self.archived.push(entry);
+                    }
+                }
                 return Ok(None);
             };
             media::annotate(rule, &selected, &mut turn, &pending.images);

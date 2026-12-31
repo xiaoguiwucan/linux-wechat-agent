@@ -1022,3 +1022,104 @@ async fn archive_parses_rich_type49_xml_and_keeps_plain_link_fallback() {
     assert_eq!(page.items[3].kind, "link_or_file");
     assert_eq!(page.items[3].body, "[文件或链接]");
 }
+
+#[tokio::test]
+async fn live_archive_captures_skipped_quotes_shares_and_multiline_without_touching_live_tables() {
+    let (_dir, s, mut c) = setup();
+    let rule = Rule {
+        chat: TEST.to_owned(),
+        self_name: "小助".into(),
+        ..Default::default()
+    };
+
+    // 1) Quote of another member.
+    let q_rows = vec![json!({
+        "kind": "text",
+        "sender": "小甲",
+        "text": "我也觉得可以",
+        "quoted_target": "小乙",
+        "quote_text": "周五下午交接班",
+        "own": false
+    })];
+    let q_entry = extract_live_archive(&rule, &q_rows, "", TS).unwrap();
+    assert_eq!(q_entry.kind, "text");
+    assert_eq!(q_entry.sender, "小甲");
+    assert_eq!(q_entry.body, "（引用 小乙: 周五下午交接班） 我也觉得可以");
+
+    // 2) Share / folded card.
+    let s_rows = vec![json!({
+        "kind": "text",
+        "sender": "小乙",
+        "text": "更新日志",
+        "share_kind": "folded",
+        "share_body": "修复若干稳定性问题",
+        "own": false
+    })];
+    let s_entry = extract_live_archive(&rule, &s_rows, "", TS).unwrap();
+    assert_eq!(s_entry.kind, "text");
+    assert_eq!(s_entry.body, "[转发] 更新日志；修复若干稳定性问题");
+
+    // 3) Multi-line text preserved cleanly.
+    let m_rows = vec![json!({
+        "kind": "text",
+        "sender": "",
+        "text": "第一行\r\n第二行内容",
+        "own": false
+    })];
+    let m_entry = extract_live_archive(&rule, &m_rows, "小丙", TS).unwrap();
+    assert_eq!(m_entry.sender, "小丙");
+    assert_eq!(m_entry.body, "第一行\n第二行内容");
+
+    // 4) Own messages and bare placeholders are skipped.
+    assert!(extract_live_archive(
+        &rule,
+        &[json!({"kind":"text","sender":"小助","text":"自己发的"})],
+        "",
+        TS
+    )
+    .is_none());
+    assert!(extract_live_archive(
+        &rule,
+        &[json!({"kind":"image","sender":"小甲","text":"[图片]"})],
+        "",
+        TS
+    )
+    .is_none());
+    assert!(extract_live_archive(
+        &rule,
+        &[json!({"kind":"text","sender":"小甲","text":"[文件]"})],
+        "",
+        TS
+    )
+    .is_none());
+
+    // 5) Respects history_settings enabled=0 and mode='archive'.
+    assert!(!archive_live(&s.store, q_entry.clone()).await.unwrap());
+    api::save(
+        &mut c,
+        TEST,
+        &Settings {
+            mode: "archive".into(),
+            ..cfg()
+        },
+    )
+    .unwrap();
+    assert!(!archive_live(&s.store, q_entry.clone()).await.unwrap());
+
+    // 6) Enabled auto/desktop persists idempotently into history_items only.
+    api::save(&mut c, TEST, &cfg()).unwrap();
+    assert!(archive_live(&s.store, q_entry.clone()).await.unwrap());
+    assert!(!archive_live(&s.store, q_entry).await.unwrap());
+    assert!(archive_live(&s.store, s_entry).await.unwrap());
+    assert!(archive_live(&s.store, m_entry).await.unwrap());
+    assert_eq!(counts(&c), (3, 0, 0));
+    let reason: String = c
+        .query_row(
+            "SELECT reason FROM history_items WHERE chat=?1 LIMIT 1",
+            [TEST],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(reason, "实时跳过消息已归档入记忆，不触发回复");
+    zero_live(&c);
+}

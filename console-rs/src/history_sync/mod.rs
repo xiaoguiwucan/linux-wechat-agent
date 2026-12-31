@@ -155,6 +155,165 @@ fn safe_reason<'a>(v: &'a str, fallback: &'a str) -> &'a str {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LiveArchive {
+    pub chat: String,
+    pub own_name: String,
+    pub sender: String,
+    pub body: String,
+    pub kind: String,
+    pub at: i64,
+}
+
+fn bare_media_placeholder(s: &str) -> bool {
+    matches!(
+        s.trim(),
+        "" | "[图片]"
+            | "[Image]"
+            | "[语音]"
+            | "[视频]"
+            | "[表情]"
+            | "[动画表情]"
+            | "[文件]"
+            | "[链接]"
+            | "[文件或链接]"
+            | "[分享]"
+            | "[转发]"
+    )
+}
+
+/// Extract a readable, read-only archive entry from a real-time message that
+/// was intentionally skipped by the reply gate (e.g. quoting another member,
+/// share/article/folded card, or multi-line text). Never authorizes a reply.
+pub(crate) fn extract_live_archive(
+    rule: &Rule,
+    rows: &[Value],
+    fallback_sender: &str,
+    at: i64,
+) -> Option<LiveArchive> {
+    let tail = rows.last()?;
+    if tail["own"] == true {
+        return None;
+    }
+    let sender = {
+        let primary = text(tail, "sender").trim();
+        let candidate = if !primary.is_empty() {
+            primary
+        } else {
+            fallback_sender.trim()
+        };
+        if candidate.is_empty()
+            || own(candidate, &rule.self_name)
+            || matches!(candidate, "系统消息" | "系统通知")
+            || !label(candidate, 128)
+            || crate::scope::ambiguous_for_merge(&rule.chat, candidate)
+        {
+            return None;
+        }
+        candidate.to_owned()
+    };
+
+    let raw_kind = text(tail, "kind");
+    let raw_text = ingest::normalize(text(tail, "text"));
+    let quoted_target = text(tail, "quoted_target").trim();
+    let quote_text = text(tail, "quote_text")
+        .replace("\r\n", "\n")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let share_kind = text(tail, "share_kind").trim();
+    let share_body = ingest::normalize(text(tail, "share_body"));
+
+    let body = if !quoted_target.is_empty() {
+        let qt: String = quote_text.chars().take(80).collect();
+        let prefix = if qt.is_empty() {
+            format!("（引用 {quoted_target}）")
+        } else {
+            format!("（引用 {quoted_target}: {qt}）")
+        };
+        if raw_text.is_empty() {
+            prefix
+        } else {
+            format!("{prefix} {raw_text}")
+        }
+    } else if !share_kind.is_empty() {
+        let tag = if share_kind == "folded" {
+            "[转发]"
+        } else {
+            "[分享]"
+        };
+        let combined = match (raw_text.is_empty(), share_body.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => raw_text,
+            (true, false) => share_body,
+            (false, false) if share_body.contains(&raw_text) => share_body,
+            (false, false) if raw_text.contains(&share_body) => raw_text,
+            (false, false) => format!("{raw_text}；{share_body}"),
+        };
+        if bare_media_placeholder(&combined) {
+            return None;
+        }
+        format!("{tag} {combined}")
+    } else if raw_kind == "text"
+        || raw_kind == "link_or_file"
+        || raw_text.starts_with("[链接]")
+        || raw_text.starts_with("[文件]")
+    {
+        if bare_media_placeholder(&raw_text) {
+            return None;
+        }
+        raw_text
+    } else {
+        return None;
+    };
+
+    let body: String = body.chars().take(8192).collect();
+    if body.trim().is_empty() || body.contains('\0') {
+        return None;
+    }
+    Some(LiveArchive {
+        chat: rule.chat.clone(),
+        own_name: rule.self_name.clone(),
+        sender,
+        body,
+        kind: "text".into(),
+        at,
+    })
+}
+
+/// Persist a skipped real-time message into `history_items` strictly for memory
+/// indexing and recall. Never writes to `records`, `decisions`, or `deliveries`.
+pub(crate) async fn archive_live(store: &Store, entry: LiveArchive) -> R<bool> {
+    store
+        .run(move |db| {
+            let cfg = settings(db, &entry.chat)?;
+            if !cfg.enabled || !cfg.desktop() {
+                return Ok(false);
+            }
+            let key = hash(&format!(
+                "live-archive:{}:{}:{}:{}:{}",
+                entry.chat,
+                entry.at / 5,
+                entry.sender,
+                entry.kind,
+                entry.body
+            ));
+            let item = Item {
+                key,
+                source: "desktop",
+                at: entry.at,
+                sender: entry.sender,
+                body: entry.body,
+                kind: entry.kind,
+                precision: 1,
+                verified: true,
+                reason: "实时跳过消息已归档入记忆，不触发回复".into(),
+            };
+            ingest::insert(db, &entry.chat, &entry.own_name, &item, entry.at)
+        })
+        .await
+}
+
 // Use the same name/collision checks as the directory without making
 // history settings or scrolling the UI require a live desktop request.
 async fn catalog(app: &App) -> R<BTreeMap<String, Rule>> {

@@ -180,7 +180,10 @@ pub(super) fn insert(
     } else if other.is_some() {
         ("matched", "同一条消息已由其他来源补收")
     } else if valid {
-        ("recovered", "已补入历史，不触发回复")
+        (
+            "recovered",
+            safe_reason(&row.reason, "已补入历史，不触发回复"),
+        )
     } else {
         (
             "review",
