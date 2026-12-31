@@ -169,15 +169,57 @@ fn names_at(root: &Path, db: &Connection, id: &str) -> HashMap<String, String> {
     names.retain(|_, n| counts[&n.to_lowercase()] == 1);
     names
 }
-fn classify(tag: &str, raw: &str) -> (&'static str, String) {
+fn has_column(db: &Connection, table: &str, col: &str) -> bool {
+    db.prepare(&format!("PRAGMA table_info({table})"))
+        .and_then(|mut st| {
+            st.query_map([], |r| r.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .is_ok_and(|cols| cols.iter().any(|c| c == col))
+}
+
+fn is_bare_placeholder(text: &str) -> bool {
+    matches!(
+        text.trim(),
+        "" | "[文件或链接]"
+            | "[链接/文件]"
+            | "[消息]"
+            | "[其他]"
+            | "[其他类型消息]"
+            | "[link_or_file]"
+            | "[link]"
+            | "[file]"
+            | "[app]"
+    )
+}
+
+fn classify(tag: &str, raw: &str, source_xml: &str) -> (&'static str, String, String) {
+    let raw_trimmed = raw.trim();
+    let xml_like = raw_trimmed.contains("<appmsg")
+        || raw_trimmed.contains("<refermsg")
+        || source_xml.contains("<appmsg")
+        || source_xml.contains("<refermsg");
+    if matches!(tag, "link_or_file" | "link" | "file" | "app") || (tag == "text" && xml_like) {
+        let parse_kind = if xml_like { "link_or_file" } else { tag };
+        let (parsed_sender, parsed_text) =
+            crate::indexer::parse_message(raw_trimmed, parse_kind, source_xml);
+        let parsed_text = parsed_text.trim().to_string();
+        if !is_bare_placeholder(&parsed_text) {
+            return ("text", parsed_sender, parsed_text);
+        }
+        return if tag == "text" && !raw_trimmed.is_empty() && !xml_like {
+            ("text", String::new(), raw_trimmed.to_string())
+        } else {
+            ("link_or_file", parsed_sender, "[文件或链接]".into())
+        };
+    }
     match tag {
-        "text" => ("text", raw.trim().to_string()),
-        "image" => ("image", "[图片]".into()),
-        "sticker" | "emoji" => ("sticker", "[表情]".into()),
-        "video" => ("video", "[视频]".into()),
-        "voice" | "audio" => ("voice", "[语音]".into()),
-        "link_or_file" | "link" | "file" | "app" => ("link_or_file", "[文件或链接]".into()),
-        _ => ("unknown", "[其他类型消息]".into()),
+        "text" => ("text", String::new(), raw_trimmed.to_string()),
+        "image" => ("image", String::new(), "[图片]".into()),
+        "sticker" | "emoji" => ("sticker", String::new(), "[表情]".into()),
+        "video" => ("video", String::new(), "[视频]".into()),
+        "voice" | "audio" => ("voice", String::new(), "[语音]".into()),
+        _ => ("unknown", String::new(), "[其他类型消息]".into()),
     }
 }
 
@@ -189,6 +231,11 @@ pub(super) fn page(root: &Path, j: &Job) -> R<Option<Page>> {
     let Some(id) = title_id(&db, &j.chat, &j.binding)? else {
         return Ok(None);
     };
+    let source_col = if has_column(&db, "messages", "source") {
+        "substr(coalesce(source,''),1,131072)"
+    } else {
+        "''"
+    };
     let read = || -> Sql<Page> {
         let cutoff = j.cutoff();
         let high = j.start + 60;
@@ -199,13 +246,15 @@ pub(super) fn page(root: &Path, j: &Job) -> R<Option<Page>> {
             || j.start - j.sweep_at >= 6 * 3600
             || marker(&db, &id, j.cursor)?.as_deref() != Some(j.anchor.as_str());
         let after = if reset { 0 } else { j.cursor };
-        let mut q = db.prepare(
+        let sql = format!(
             "SELECT rowid,message_uid,create_time,type_label,
-            substr(coalesce(nullif(message_content,''),compress_content,''),1,8500),
-            cast(coalesce(server_id,0) as text)
+            substr(coalesce(nullif(message_content,''),compress_content,''),1,131072),
+            cast(coalesce(server_id,0) as text),
+            {source_col}
             FROM messages WHERE chat_username=?1 AND rowid>?2 AND create_time BETWEEN ?3 AND ?4
-            ORDER BY rowid LIMIT ?5",
-        )?;
+            ORDER BY rowid LIMIT ?5"
+        );
+        let mut q = db.prepare(&sql)?;
         let mut rows = q.query(params![id, after, cutoff, high, j.cfg.batch_size + 1])?;
         let mut items = vec![];
         let mut through = after;
@@ -222,11 +271,23 @@ pub(super) fn page(root: &Path, j: &Job) -> R<Option<Page>> {
             let server: String = row.get(5)?;
             let at: i64 = row.get(2)?;
             let raw: String = row.get(4)?;
-            let (member, message) = crate::lab::split_group_sender(&raw);
-            let (kind, mut body) = classify(
-                &row.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                message,
-            );
+            let source_xml: String = row.get(6)?;
+            let tag = row.get::<_, Option<String>>(3)?.unwrap_or_default();
+            let (split_member, message) = crate::lab::split_group_sender(&raw);
+            let (kind, parsed_member, mut body) = classify(&tag, &raw, &source_xml);
+            let member = if !parsed_member.is_empty() {
+                parsed_member.as_str()
+            } else {
+                split_member
+            };
+            // Keep split_group_sender's stripped message body for ordinary plain text.
+            if tag == "text"
+                && kind == "text"
+                && !raw.contains("<appmsg")
+                && !raw.contains("<refermsg")
+            {
+                body = message.trim().to_string();
+            }
             let map = names.get_or_insert_with(|| names_at(root, &db, &id));
             let sender = if !login.is_empty() && member == login {
                 "我".to_string()

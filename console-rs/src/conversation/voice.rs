@@ -223,12 +223,16 @@ fn personality(cfg: &Value, sender: &str, seed: &[u8; 16]) -> String {
     preferences.join("。")
 }
 
-fn context(value: &Value) -> String {
+fn context_limit(value: &Value, max: usize) -> String {
     match value {
         Value::Null => String::new(),
-        Value::String(s) => clip(s, 1300),
-        _ => clip(&value.to_string(), 1300),
+        Value::String(s) => clip(s, max),
+        _ => clip(&value.to_string(), max),
     }
+}
+
+fn context(value: &Value) -> String {
+    context_limit(value, 1300)
 }
 
 fn response_scope(body: &str) -> &'static str {
@@ -318,7 +322,7 @@ pub(super) fn writer_input(cfg: &Value, input: &Value, d: &Value, seed: &[u8; 16
         addressee 为 assistant 时对方已在叫你，群昵称可能与人格名不同，不反问是不是找错人。简单问候就简单回应，不翻出无关旧话题。\
         上文按时间由远到近排列。same 仅指当前发言者，assistant 是此前发给同一人的回复。只回应当前发言者，不重复引用原文或补发其他人的答案。\
         weak 仅供理解代词，explicit 只用于对方明确回顾的话题。长期记忆仅在问题相关且有直接依据时引用。\
-        memory 里的日期为当时记录的北京时间，计划不等于已发生，群摘要不代表个人。群友追问先前的图片，若能对上同一发言者的图片记录，直接用“刚才那张”或“之前那张”自然回答，只说记录能证实的内容。不把旧图说成新来图，不提摘要、缓存、识别流程或没收到新图。多张图片可能混淆时先问清是哪张。新消息的更正优先，依据不足就说明没把握，不复述隐私或内部标记。\
+        memory 里的日期为当时记录的北京时间，计划不等于已发生，群摘要不代表个人。【本人...】属于当前发言者本人的记录；【群公共...】、【同群记录 ... 发言人】、【同群成员... 发言人】及附带上下文化属于本群其他成员的公开历史发言。回答群内话题、先前讨论或他人观点时可自然引用，但必须说清是谁在什么时间说的，绝不把其他群友的偏好、计划或经历当成当前发言者本人。群友追问先前的图片，若能对上同一发言者的图片记录，直接用“刚才那张”或“之前那张”自然回答，只说记录能证实的内容。不把旧图说成新来图，不提摘要、缓存、识别流程或没收到新图。多张图片可能混淆时先问清是哪张。新消息的更正优先，依据不足就说明没把握，不复述隐私或内部标记。\
         \n助手人格\n{}\n本群要求\n{}\n说话风格\n{}\n本次语气\n{}。\
         \ntask 是本次对话已明确的目标和条件，只作参考。回答时合并这些条件，采用最新更正。对方追加一项时直接说怎么改，不把上一轮重讲一遍。\n微信消息用自然的纯文本。不要 Markdown 表格、代码围栏、加粗标记或小标题。{}{}\
         \n安全约束\n{}\n当前能力边界\n本轮群聊回复没有联网查询结果，没有打开链接。若对方问功能，可说明启用对应技能后能通过点名加明确指令，例如「联网搜索 关键词」或「看图」来触发。不知道实际开关时不要声称已启用。能帮忙分析对方贴出来的内容。若对方想开发新功能，直接解释接入方式，区分将来的设计和当前能力。",
@@ -388,7 +392,7 @@ pub(super) fn writer_input(cfg: &Value, input: &Value, d: &Value, seed: &[u8; 16
     {
         String::new()
     } else {
-        context(&cfg["memory_context"])
+        context_limit(&cfg["memory_context"], 1900)
     };
     let mut payload = json!({
         "recent":if quoted || greeting { vec![] } else { conversation(cfg,input,d) },"memory":memory,

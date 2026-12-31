@@ -290,7 +290,7 @@ async fn hybrid_lookup_uses_one_identity_live_and_history_and_withdraws_stale_hi
     refresh(root, &dir, now).unwrap();
     assert_eq!(active_id(root, "值班群").unwrap(), local_id);
     assert_eq!(overlays(root).unwrap()["real@chatroom"], local_id);
-    assert!(pending().is_empty());
+    assert!(pending().iter().all(|w| w.chat == local_id && w.history));
     for term in ["值班群", "real@chatroom"] {
         let visible = crate::lab::chats_at(root, term).unwrap();
         assert_eq!(visible.len(), 1);
@@ -376,7 +376,7 @@ async fn hybrid_lookup_uses_one_identity_live_and_history_and_withdraws_stale_hi
     refresh(root, &dir, now).unwrap();
     assert!(!query(true).contains("hs_east"));
     assert!(query(false).contains("hs_enemy"));
-    assert!(pending().is_empty());
+    assert!(pending().iter().all(|w| w.chat == local_id && w.history));
     assert_eq!(overlays(root).unwrap()["real@chatroom"], local_id);
     log.execute_batch("UPDATE history_settings SET mode='auto';")
         .unwrap();
@@ -419,28 +419,75 @@ fn backfill_respects_existing_recall_and_shorter_history_retention() {
 }
 
 #[test]
-fn backfill_alone_never_schedules_a_paid_fact_extraction() {
+fn verified_history_schedules_rate_limited_live_first_extraction_and_withdraws_cleanly() {
     let (tmp, dir, log) = tests::setup();
     let root = tmp.path();
     configure(&log);
     refresh(root, &dir, 400).unwrap();
     let ai = Connection::open(root.join("ai-memory/ai_memory.sqlite")).unwrap();
-    ai.execute_batch("CREATE TABLE native_cursors(chat TEXT PRIMARY KEY,seen INTEGER NOT NULL);
-        CREATE TABLE extract_retry(chat TEXT PRIMARY KEY,failures INTEGER NOT NULL,until INTEGER NOT NULL);").unwrap();
-    let cfg = json!({"min_new_messages":1,"limit":10});
-    let pending = || super::super::pending(root, &cfg, 800).unwrap();
-    assert!(pending().is_empty());
-    add(&log, "hs_archived", "小王", 200, "补收的旧消息不调用模型");
+    crate::memories::ensure_schema(&ai).unwrap();
+    ai.execute_batch("CREATE TABLE IF NOT EXISTS native_cursors(chat TEXT PRIMARY KEY,seen INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS extract_retry(chat TEXT PRIMARY KEY,failures INTEGER NOT NULL,until INTEGER NOT NULL);").unwrap();
+    let cfg = json!({"min_new_messages":1,"limit":10,"history_cooldown_seconds":120,"history_batch_limit":2});
+    let pending = |now: i64| super::super::pending(root, &cfg, now).unwrap();
+    assert!(pending(800).is_empty());
+
+    add(&log, "hs_archived_1", "小王", 200, "历史背景一");
+    add(&log, "hs_archived_2", "小王", 201, "历史背景二");
+    add(&log, "hs_archived_3", "小王", 202, "历史背景三");
     refresh(root, &dir, 401).unwrap();
-    assert!(pending().is_empty());
+
+    let before_records: i64 = log
+        .query_row("SELECT count(*) FROM records", [], |r| r.get(0))
+        .unwrap();
+    // History schedules a bounded batch (limit=2) when enabled=1 && memory_enabled=1.
+    let jobs = pending(800);
+    assert_eq!(jobs.len(), 1);
+    assert!(jobs[0].history);
+    assert_eq!(jobs[0].chat, workspace_id("值班群"));
+    let hist_ids = crate::memories::window_ids(&open(root).unwrap(), &jobs[0]);
+    assert_eq!(hist_ids, vec!["hs_archived_1", "hs_archived_2"]);
+
+    // Live messages always appear before historical windows in pending().
     log.execute_batch("INSERT INTO records VALUES(9,'值班群',402,'received','实时新问题','小王')")
         .unwrap();
     refresh(root, &dir, 403).unwrap();
-    let jobs = pending();
-    assert_eq!(jobs.len(), 1);
-    assert_eq!(jobs[0].chat, workspace_id("值班群"));
+    let jobs = pending(800);
+    assert_eq!(jobs.len(), 2);
+    assert!(!jobs[0].history);
+    assert!(jobs[1].history);
     assert_eq!(
         crate::memories::window_ids(&open(root).unwrap(), &jobs[0]),
         vec![record_uid("值班群", 9, 402)]
+    );
+
+    // Completing the first history batch enforces per-group cooldown before the next batch.
+    super::super::record_outcome(root, &jobs[1], true, 800).unwrap();
+    assert!(pending(850).iter().all(|w| !w.history));
+    let after_cooldown = pending(921);
+    assert_eq!(after_cooldown.iter().filter(|w| w.history).count(), 1);
+    let next_hist = after_cooldown.iter().find(|w| w.history).unwrap();
+    assert_eq!(
+        crate::memories::window_ids(&open(root).unwrap(), next_hist),
+        vec!["hs_archived_3"]
+    );
+
+    // Turning memory_enabled=0 immediately stops scheduling history extraction and resets cursor.
+    log.execute_batch("UPDATE history_settings SET memory_enabled=0")
+        .unwrap();
+    refresh(root, &dir, 930).unwrap();
+    assert!(pending(950).iter().all(|w| !w.history));
+    let cursor_count: i64 = ai
+        .query_row("SELECT count(*) FROM history_extract_cursors", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(cursor_count, 0);
+
+    // Zero spurious rows written to live records by history extraction.
+    assert_eq!(
+        log.query_row("SELECT count(*) FROM records", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        before_records + 1
     );
 }

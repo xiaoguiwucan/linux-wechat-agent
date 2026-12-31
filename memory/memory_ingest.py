@@ -117,6 +117,90 @@ def load_name2id(message_db: Path) -> dict[str, str]:
         }
 
 
+def table_columns(conn: sqlite3.Connection, table_name: str) -> list[str]:
+    try:
+        return [str(row[1]) for row in conn.execute(f"PRAGMA table_info([{table_name}])").fetchall()]
+    except sqlite3.Error:
+        return []
+
+
+def _clean_nickname(value: object, member_username: str) -> str:
+    if not isinstance(value, str):
+        return ""
+    name = value.strip()
+    if not name or name == member_username or len(name) > 128:
+        return ""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+        return ""
+    return name
+
+
+def load_chatroom_nicknames(contact_db: Path | None) -> dict[str, dict[str, str]]:
+    """Read optional per-chat group nicknames from WeChat 4.x contact.db tables.
+
+    Fails closed and returns an empty map when tables or columns are absent or
+    use an unsupported binary encoding.
+    """
+    if not contact_db or not contact_db.exists():
+        return {}
+    result: dict[str, dict[str, str]] = {}
+    room_cols_candidates = ("chat_room_id", "chatroom_username", "room_id", "chatroom", "username")
+    member_cols_candidates = ("member_username", "member_id", "user_name", "username", "member")
+    nick_cols_candidates = ("group_nickname", "display_name", "room_display_name", "chatroom_nickname", "nick_name", "nickname")
+
+    with open_readonly(contact_db) as conn:
+        for tbl in ("chatroom_member", "chatroom_member_info", "chat_room_member"):
+            if not table_exists(conn, tbl):
+                continue
+            cols = {c.lower(): c for c in table_columns(conn, tbl)}
+            room_col = next((cols[c] for c in room_cols_candidates if c in cols), None)
+            member_col = next((cols[c] for c in member_cols_candidates if c in cols and cols[c] != room_col), None)
+            nick_col = next((cols[c] for c in nick_cols_candidates if c in cols), None)
+            if not (room_col and member_col and nick_col):
+                continue
+            try:
+                rows = conn.execute(
+                    f"SELECT [{room_col}], [{member_col}], [{nick_col}] FROM [{tbl}]"
+                ).fetchall()
+            except sqlite3.Error:
+                continue
+            for room_id, member_id, nick in rows:
+                if not (isinstance(room_id, str) and isinstance(member_id, str)):
+                    continue
+                room_id = room_id.strip()
+                member_id = member_id.strip()
+                cleaned = _clean_nickname(nick, member_id)
+                if room_id and member_id and cleaned:
+                    result.setdefault(room_id, {})[member_id] = cleaned
+
+        if table_exists(conn, "chat_room"):
+            cols = {c.lower(): c for c in table_columns(conn, "chat_room")}
+            room_col = next((cols[c] for c in room_cols_candidates if c in cols), None)
+            xml_col = next((cols[c] for c in ("ext_buffer", "room_data", "member_xml", "room_info") if c in cols), None)
+            if room_col and xml_col:
+                try:
+                    rows = conn.execute(f"SELECT [{room_col}], [{xml_col}] FROM [chat_room]").fetchall()
+                except sqlite3.Error:
+                    rows = []
+                member_re = re.compile(
+                    r'<Member\s+UserName="([^"]+)"[^>]*>.*?<DisplayName>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</DisplayName>.*?</Member>',
+                    re.S | re.I,
+                )
+                for room_id, raw in rows:
+                    if not isinstance(room_id, str):
+                        continue
+                    text = decompress_content(raw, None)
+                    if not text or "<Member" not in text:
+                        continue
+                    room_id = room_id.strip()
+                    for member_id, nick in member_re.findall(text):
+                        member_id = member_id.strip()
+                        cleaned = _clean_nickname(nick, member_id)
+                        if room_id and member_id and cleaned:
+                            result.setdefault(room_id, {}).setdefault(member_id, cleaned)
+    return result
+
+
 def load_contact_names(contact_db: Path | None) -> dict[str, dict[str, str]]:
     if not contact_db or not contact_db.exists():
         return {}
@@ -314,6 +398,7 @@ def ingest_chat(
     sessions: dict[str, dict],
     cutoff: int = 0,
     logical_db: str | None = None,
+    room_nicknames: dict[str, str] | None = None,
 ) -> int:
     origin = logical_db or str(message_db)
     display_name = contacts.get(chat_username, {}).get("display_name") or chat_username or table_name
@@ -391,7 +476,8 @@ def ingest_chat(
                 if isinstance(raw, str):
                     prefix = re.match(r"^([a-zA-Z0-9_.@-]{1,192}):(?:\r?\n|<)", raw)
                     author = prefix.group(1) if prefix else ""
-                    display = contacts.get(author, {}).get("display_name")
+                    room_nick = (room_nicknames or {}).get(author, "")
+                    display = room_nick or contacts.get(author, {}).get("display_name")
                     if author and author not in seen_members and display and display != author:
                         seen_members.add(author)
                         out_conn.execute(
@@ -497,6 +583,7 @@ def ingest_memory(decrypted_dir: Path, memory_db: Path, dry_run: bool = False, *
         raise RuntimeError(f"No message_N.db files found under {decrypted_dir}")
 
     contacts = load_contact_names(contact_db)
+    chatroom_nicknames = load_chatroom_nicknames(contact_db)
     sessions = load_sessions(session_db)
 
     # A name is safe only when one chatroom has it and no other session
@@ -598,6 +685,7 @@ def ingest_memory(decrypted_dir: Path, memory_db: Path, dry_run: bool = False, *
                 sessions,
                 selected.get(item["chat_username"], 0),
                 report["message_db"],
+                chatroom_nicknames.get(item["chat_username"]),
             )
             total += inserted
 

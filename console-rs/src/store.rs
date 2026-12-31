@@ -212,8 +212,14 @@ pub fn validate_policy(value: &Value) -> R<()> {
             "merge_task_ms" => v.as_u64().is_some_and(|n| (1000..=10000).contains(&n)),
             "task_seconds" => v.as_u64().is_some_and(|n| (30..=3600).contains(&n)),
             "style_history_count" => v.as_u64().is_some_and(|n| (1..=12).contains(&n)),
-            "recall_enabled" | "recall_dialogue" | "recall_facts" | "recall_people"
-            | "recall_events" | "recall_group" | "recall_images" => v.is_boolean(),
+            "recall_enabled"
+            | "recall_dialogue"
+            | "recall_facts"
+            | "recall_people"
+            | "recall_events"
+            | "recall_group"
+            | "recall_images"
+            | "recall_public_history" => v.is_boolean(),
             "recall_limit" => v.as_u64().is_some_and(|n| (1..=12).contains(&n)),
             "recall_days" | "recall_half_life_days" => {
                 v.as_u64().is_some_and(|n| (1..=365).contains(&n))

@@ -374,7 +374,8 @@ pub(super) fn sync(
     extended: &HashMap<String, i64>,
     stamp: &str,
     now: i64,
-) -> Result<()> {
+) -> Result<Vec<String>> {
+    let mut reset_chats = Vec::new();
     let groups=db.prepare("SELECT p.chat,c.display_name,p.active,p.roster,h.revision,h.enabled,h.days,h.roster,h.archive_chat
         FROM workspace_progress p JOIN chats c ON c.username=p.chat
         LEFT JOIN workspace_history h ON h.chat=p.chat WHERE c.is_group=1")?
@@ -420,6 +421,7 @@ pub(super) fn sync(
                 [&id],
             )?;
             tx.execute("DELETE FROM workspace_history_hold WHERE chat=?1", [&id])?;
+            reset_chats.push(id.clone());
         }
         let Some(setting) = setting else {
             tx.execute("DELETE FROM workspace_history WHERE chat=?1", [&id])?;
@@ -481,5 +483,5 @@ pub(super) fn sync(
             params![id,bound,enabled,revision,keep,roster])?;
         tx.commit()?;
     }
-    Ok(())
+    Ok(reset_chats)
 }

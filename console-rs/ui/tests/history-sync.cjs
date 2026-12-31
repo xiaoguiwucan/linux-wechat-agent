@@ -46,8 +46,8 @@ module.exports = async function historySync(browser) {
   let wrong = false,
     hold = true,
     rejected = false,
-    running = false,
-    uploaded = false
+    running = false
+  const seenIds = new Set()
   let archiveState = 'waiting_for_account'
   let holdRun = false
   await ctx.route('**/*', async (route) => {
@@ -73,13 +73,16 @@ module.exports = async function historySync(browser) {
         if (rejected) return json({ ok: false, error: '本组同步条件已改变，请重试' }, 422)
         config.set(body.chat, body.settings)
       } else if (body.action === 'import') {
-        const duplicate = uploaded
-        uploaded = true
-        return json({
-          ok: true,
-          added: duplicate ? 0 : body.messages.length,
-          duplicates: duplicate ? body.messages.length : 0,
-        })
+        let added = 0,
+          duplicates = 0
+        for (const m of body.messages) {
+          if (seenIds.has(m.id)) duplicates++
+          else {
+            seenIds.add(m.id)
+            added++
+          }
+        }
+        return json({ ok: true, added, duplicates })
       } else return deny()
       return json({ ok: true })
     }
@@ -269,7 +272,7 @@ module.exports = async function historySync(browser) {
     await panel.getByLabel('同步群组', { exact: true }).selectOption(inactive)
     await panel.getByText(/在分群设置中开启/).waitFor()
     assert.ok(await btn('立即同步').isDisabled())
-    assert.ok(await btn('导入 JSON').isDisabled())
+    assert.ok(await btn('导入记录').isDisabled())
     await btn('分群设置').click()
     await fits(320)
     await dialog.getByText(/清理缓存不影响微信原消息、历史库和手动导入的记录/).waitFor()
@@ -306,7 +309,7 @@ module.exports = async function historySync(browser) {
     })
     await btn(/天文摄影交流群/).click()
     await panel.getByText('仅微信桌面').waitFor()
-    assert.ok(await btn('导入 JSON').isDisabled())
+    assert.ok(await btn('导入记录').isDisabled())
     await page.goto(origin + '/#history-sync?chat=' + encodeURIComponent(first))
     await sheet.getByText('共 25 条').waitFor()
     await btn('立即同步').click()
@@ -316,23 +319,29 @@ module.exports = async function historySync(browser) {
     running = false
     await btn('刷新同步进度').click()
     await btn('立即同步').waitFor()
-    await btn('导入 JSON').click()
-    await dialog.getByText(/手动导入的记录会保留/).waitFor()
-    const upload = (value, name = 'sample.json') =>
+    await btn('导入记录').click()
+    await dialog.getByText(/所有文件均在浏览器本地转换/).waitFor()
+    const upload = (value, name = 'sample.json', mimeType = 'application/json') =>
       dialog.getByLabel('选择聊天记录').setInputFiles({
         name,
-        mimeType: 'application/json',
-        buffer: Buffer.isBuffer(value) ? value : Buffer.from(JSON.stringify(value)),
+        mimeType,
+        buffer: Buffer.isBuffer(value)
+          ? value
+          : typeof value === 'string'
+            ? Buffer.from(value, 'utf-8')
+            : Buffer.from(JSON.stringify(value)),
       })
     const row = { id: 'stable', sender: '小南', at: now - 1600, text: '离线导入原文' }
     const file = { chat: first, messages: [row] }
-    const nearlyFull = {
+    const largeBatch = {
       chat: first,
-      messages: Array.from({ length: 500 }, (_, i) => ({ ...row, id: String(i), text: '' })),
+      messages: Array.from({ length: 520 }, (_, i) => ({
+        ...row,
+        id: 'bulk-' + i,
+        at: now - 2000 + i,
+        text: '批量记录 ' + i,
+      })),
     }
-    const padding = Math.floor((512 * 1024 - Buffer.byteLength(JSON.stringify(nearlyFull))) / 500)
-    for (const record of nearlyFull.messages) record.text = 'x'.repeat(padding)
-    assert.ok(Buffer.byteLength(JSON.stringify(nearlyFull)) <= 512 * 1024)
     const chatLab = {
       chatlab: { version: '0.0.2', exportedAt: now + 30 },
       meta: { name: first, type: 'group', platform: 'wechat', ownerId: 'owner', groupAvatar: 'omit-this' },
@@ -341,6 +350,15 @@ module.exports = async function historySync(browser) {
         { type: 0, sender: 'owner', accountName: '本人', timestamp: now, content: '不导入本人记录' },
         { type: 80, sender: 'system', timestamp: now, content: '已加入本群' },
         {
+          type: 0,
+          sender: 'friend',
+          groupNickname: '小南',
+          accountName: '昵称',
+          timestamp: now - 5,
+          content: '原问题文本',
+          platformMessageId: 'orig-1',
+        },
+        {
           type: 25,
           sender: 'friend',
           groupNickname: '小南',
@@ -348,7 +366,7 @@ module.exports = async function historySync(browser) {
           timestamp: now,
           content: row.text,
           platformMessageId: 'native-8',
-          replyToMessageId: 'ignore-me',
+          replyToMessageId: 'orig-1',
         },
         ...Array.from({ length: 2 }, () => ({
           type: 0,
@@ -357,16 +375,15 @@ module.exports = async function historySync(browser) {
           content: '同秒两条',
         })),
         { type: 1, sender: 'friend', timestamp: now, content: null },
+        { type: 7, sender: 'friend', timestamp: now, title: '学习笔记', description: '周五复盘要点' },
       ],
     }
     for (const [bad, pattern, ext] of [
       [file, /请选择 .json/, 'sample.db'],
-      [Buffer.from([0xff, 0x91]), /UTF-8 编码和 JSON/],
-      [Buffer.alloc(512 * 1024 + 1), /文件超过/],
-      [nearlyFull, /记录展开后超过/],
+      [Buffer.from([0xff, 0x91]), /UTF-8 编码/, 'sample.json'],
+      [Buffer.alloc(20 * 1024 * 1024 + 1), /文件超过 20 MiB/, 'sample.json'],
       [{ ...file, chat: other }, /群名与当前群不一致/],
       [{ ...file, password: 'unsupported' }, /文件只能包含/],
-      [{ ...file, messages: Array(501).fill(row) }, /1 到 500/],
       [{ ...file, messages: [row, { ...row, sender: '小北' }] }, /冲突/],
       [{ ...file, messages: [{ ...row, at: now * 1000 }] }, /时间无效/],
       [{ ...chatLab, meta: { ...chatLab.meta, type: 'private' } }, /私聊/],
@@ -381,7 +398,7 @@ module.exports = async function historySync(browser) {
     await dialog.getByText(/文件内重复 1 条/).waitFor()
     await upload(chatLab)
     await dialog.getByText(/已排除本人 1 条/).waitFor()
-    assert.ok((await dialog.innerText()).includes(first + '」导入 4 条记录'))
+    assert.ok((await dialog.innerText()).includes(first + '」导入 6 条记录'))
     await fits(320)
     await fits(1360)
     await shot('import')
@@ -391,25 +408,81 @@ module.exports = async function historySync(browser) {
     const sent = writes.at(-1)
     assert.equal(sent.action, 'import')
     assert.equal(sent.chat, first)
-    assert.equal(sent.messages.length, 4)
-    assert.deepEqual(sent.messages[0], { ...row, at: now, id: 'native-8', kind: 'text' })
-    assert.equal(sent.messages[1].sender, '昵称')
-    assert.notEqual(sent.messages[1].id, sent.messages[2].id)
-    assert.equal(sent.messages[3].text, '[图片]')
-    assert.doesNotMatch(JSON.stringify(sent), /omit-this|ignore-me|本人记录|friend|platformMessageId|ownerId/)
-    await btn('导入 JSON').click()
+    assert.equal(sent.messages.length, 6)
+    assert.equal(sent.messages[1].id, 'native-8')
+    assert.equal(sent.messages[1].text, '（引用 小南: 原问题文本） ' + row.text)
+    assert.equal(sent.messages[2].sender, '昵称')
+    assert.notEqual(sent.messages[2].id, sent.messages[3].id)
+    assert.equal(sent.messages[4].text, '[图片]')
+    assert.equal(sent.messages[5].kind, 'text')
+    assert.equal(sent.messages[5].text, '[链接] 学习笔记 - 周五复盘要点')
+    assert.doesNotMatch(JSON.stringify(sent), /omit-this|本人记录|platformMessageId|ownerId/)
+    await btn('导入记录').click()
     await upload(chatLab)
     await dialog.getByText(/已排除本人 1 条/).waitFor()
     await modal('确认导入').click()
     await dialog.waitFor({ state: 'detached' })
     assert.deepEqual(writes.at(-1), sent)
-    await btn('导入 JSON').click()
+    await btn('导入记录').click()
     await upload(file)
     await dialog.getByText(/将向.*导入 1 条记录/).waitFor()
     await modal('确认导入').click()
     await dialog.waitFor({ state: 'detached' })
     assert.deepEqual(writes.at(-1), { action: 'import', chat: first, messages: [{ ...row, kind: 'text' }] })
     assert.equal(writes.length, 6)
+
+    // Auto-chunked >500-row upload splits into sequential <=500-row POSTs.
+    await btn('导入记录').click()
+    await upload(largeBatch, 'bulk.json')
+    await dialog.getByText(/预计 2 批/).waitFor()
+    await modal('确认导入').click()
+    await dialog.waitFor({ state: 'detached' })
+    assert.equal(writes.length, 8)
+    assert.equal(writes[6].messages.length, 500)
+    assert.equal(writes[7].messages.length, 20)
+
+    // CSV import with Chinese headers & group filtering.
+    await btn('导入记录').click()
+    await upload(
+      '时间,发言人,内容,群名\n2026-01-01 09:30:00,星河,"周六活动,准时见",' + first + '\n2026-01-01 09:31:00,他群人,过滤掉,其他群\n',
+      'export.csv',
+      'text/csv',
+    )
+    await dialog.getByText(/格式：CSV 单群记录/).waitFor()
+    await dialog.getByText(/过滤其他群 1 条/).waitFor()
+    await modal('确认导入').click()
+    await dialog.waitFor({ state: 'detached' })
+    assert.equal(writes.at(-1).messages.length, 1)
+    assert.equal(writes.at(-1).messages[0].text, '周六活动,准时见')
+
+    // JSONL import.
+    await btn('导入记录').click()
+    await upload(
+      JSON.stringify({ at: now - 300, sender: '鹿鸣', text: 'JSONL测试消息' }) + '\n' +
+        JSON.stringify({ chat: other, at: now - 299, sender: '旁人', text: '忽略' }) + '\n',
+      'export.jsonl',
+      'text/plain',
+    )
+    await dialog.getByText(/格式：JSONL 单群记录/).waitFor()
+    await modal('确认导入').click()
+    await dialog.waitFor({ state: 'detached' })
+    assert.equal(writes.at(-1).messages.length, 1)
+    assert.equal(writes.at(-1).messages[0].text, 'JSONL测试消息')
+
+    // WeChat TXT export import.
+    await btn('导入记录').click()
+    await upload(
+      '2026-01-01 10:00:00 小南\n早上好\n今天十点开会\n\n2026-01-01 10:01:00 小北\n小北 撤回了一条消息\n\n[2026-01-01 10:02:00] 鹿鸣: 收到\n',
+      'wechat.txt',
+      'text/plain',
+    )
+    await dialog.getByText(/格式：微信 TXT 导出/).waitFor()
+    await dialog.getByText(/跳过 1 条系统或无效记录/).waitFor()
+    await modal('确认导入').click()
+    await dialog.waitFor({ state: 'detached' })
+    assert.equal(writes.at(-1).messages.length, 2)
+    assert.equal(writes.at(-1).messages[0].text, '早上好\n今天十点开会')
+    assert.equal(writes.at(-1).messages[1].text, '收到')
     holdRun = true
     await btn('立即同步').click()
     await pendingRun.wait

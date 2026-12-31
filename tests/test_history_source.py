@@ -319,6 +319,32 @@ class GroupHistory(unittest.TestCase):
         self.assertEqual(self.query(sql), [("", "conflict")])
         self.assertEqual(self.query("SELECT chat_username,message_uid FROM messages"), [("a@chatroom", "legacy-1")])
 
+    def test_chatroom_nicknames_override_global_contact_names_and_fallback_safely(self):
+        self.populate()
+        with closing(sqlite3.connect(self.contacts)) as db, db:
+            db.execute(
+                "CREATE TABLE chatroom_member(chat_room_id TEXT, member_username TEXT, display_name TEXT)"
+            )
+            db.execute(
+                "INSERT INTO chatroom_member VALUES('a@chatroom','member1','值班组小甲')"
+            )
+        res = self.step()
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(
+            self.query("SELECT chat_username,member_username,display_name FROM history_names"),
+            [("a@chatroom", "member1", "值班组小甲")],
+        )
+        # Missing optional nickname tables fall back cleanly to global contact display name.
+        with closing(sqlite3.connect(self.contacts)) as db, db:
+            db.execute("DROP TABLE chatroom_member")
+        self.args.force_refresh = True
+        res = self.step()
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(
+            self.query("SELECT chat_username,member_username,display_name FROM history_names"),
+            [("a@chatroom", "member1", "小甲")],
+        )
+
     def test_wal_is_included_without_modifying_the_live_database(self):
         self.populate()
         with closing(sqlite3.connect(self.messages)) as db:

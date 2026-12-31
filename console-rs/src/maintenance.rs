@@ -25,6 +25,8 @@ pub(crate) fn initialize(root: &Path) -> Result<(), String> {
         .map_err(|_| "设置数据库等待时间失败")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS native_cursors (chat TEXT PRIMARY KEY,seen INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS extract_retry(chat TEXT PRIMARY KEY, failures INTEGER NOT NULL, until INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS history_extract_cursors(chat TEXT PRIMARY KEY, seen INTEGER NOT NULL, last_run_at INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS history_extract_retry(chat TEXT PRIMARY KEY, failures INTEGER NOT NULL, until INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_reply_outbox_created ON reply_outbox(created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_reply_outbox_message ON reply_outbox(message_uid,mode);
         CREATE INDEX IF NOT EXISTS idx_agent_skill_runs_skill ON agent_skill_runs(skill_id,created_at DESC);
@@ -36,10 +38,15 @@ pub(crate) struct Window {
     pub chat: String,
     pub after: i64,
     pub through: i64,
+    pub history: bool,
 }
 
 fn pending(root: &Path, settings: &Value, now: i64) -> rusqlite::Result<Vec<Window>> {
     let mut db = Connection::open(root.join("ai-memory/ai_memory.sqlite"))?;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS history_extract_cursors(chat TEXT PRIMARY KEY, seen INTEGER NOT NULL, last_run_at INTEGER NOT NULL DEFAULT 0);
+         CREATE TABLE IF NOT EXISTS history_extract_retry(chat TEXT PRIMARY KEY, failures INTEGER NOT NULL, until INTEGER NOT NULL);",
+    )?;
     let merged = projection::extraction_reservations(root)?;
     let requested = text(settings, "chat_username");
     let requested = merged
@@ -120,19 +127,175 @@ fn pending(root: &Path, settings: &Value, now: i64) -> rusqlite::Result<Vec<Wind
                     chat,
                     after: prev,
                     through,
+                    history: false,
                 });
             }
         }
         tx.commit()?;
+    }
+    // Phase 2: automatic, rate-limited structured memory extraction for verified history_items.
+    if settings["history_extract_enabled"] != false {
+        let ws_path = root.join(WORKSPACE);
+        if ws_path.is_file() {
+            let source = Connection::open_with_flags(
+                ws_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?;
+            let ready = source.query_row(
+                "SELECT count(*)=2 FROM sqlite_master WHERE type='table' AND name IN ('chats','messages')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )?;
+            if ready {
+                let enabled_titles: std::collections::HashSet<String> = {
+                    let app_db = root.join("workspace/workspace.sqlite3");
+                    if app_db.is_file() {
+                        Connection::open_with_flags(
+                            app_db,
+                            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                        )
+                        .and_then(|c| {
+                            let has_tbl: bool = c.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_settings')",
+                                [],
+                                |r| r.get(0),
+                            )?;
+                            if !has_tbl {
+                                return Ok(std::collections::HashSet::new());
+                            }
+                            let mut st = c.prepare(
+                                "SELECT chat FROM history_settings WHERE enabled=1 AND memory_enabled=1",
+                            )?;
+                            let rows = st
+                                .query_map([], |r| r.get::<_, String>(0))?
+                                .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+                            Ok(rows)
+                        })
+                        .unwrap_or_default()
+                    } else {
+                        std::collections::HashSet::new()
+                    }
+                };
+                if !enabled_titles.is_empty() {
+                    let cooldown = settings["history_cooldown_seconds"]
+                        .as_i64()
+                        .unwrap_or(120)
+                        .clamp(0, 86400);
+                    let history_limit = settings["history_batch_limit"]
+                        .as_i64()
+                        .unwrap_or(24)
+                        .clamp(1, 80);
+                    let mut q = source.prepare(
+                        "SELECT c.username, c.display_name,
+                            COALESCE((SELECT MAX(rowid) FROM messages WHERE chat_username=c.username AND message_table='history_items' AND source_message_db='workspace' AND type_label='text' AND sender_display_name<>''), 0)
+                         FROM chats c
+                         WHERE c.is_group=1 AND (?1='' OR c.username=?1)
+                           AND EXISTS(SELECT 1 FROM workspace_progress p WHERE p.chat=c.username AND p.active=1)",
+                    )?;
+                    let tx = db.transaction()?;
+                    for row in q.query_map([requested], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                        ))
+                    })? {
+                        let (chat, title, max_row) = row?;
+                        if max_row <= 0
+                            || !is_workspace(&chat)
+                            || merged.contains_key(&chat)
+                            || !enabled_titles.contains(&title)
+                        {
+                            continue;
+                        }
+                        let cursor: Option<(i64, i64, i64)> = tx
+                            .query_row(
+                                "SELECT seen, last_run_at, COALESCE((SELECT until FROM history_extract_retry WHERE chat=?1), 0)
+                                 FROM history_extract_cursors WHERE chat=?1",
+                                [&chat],
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                            )
+                            .optional()?;
+                        let (prev, last_run_at, retry_until) = match cursor {
+                            Some((seen, last, until)) if seen <= max_row => (seen, last, until),
+                            _ => {
+                                tx.execute(
+                                    "INSERT OR REPLACE INTO history_extract_cursors(chat, seen, last_run_at) VALUES(?1, 0, 0)",
+                                    [&chat],
+                                )?;
+                                (0, 0, 0)
+                            }
+                        };
+                        if prev >= max_row
+                            || retry_until > now
+                            || (last_run_at > 0 && now.saturating_sub(last_run_at) < cooldown)
+                        {
+                            continue;
+                        }
+                        let mut ids = source.prepare_cached(
+                            "SELECT rowid FROM messages
+                             WHERE chat_username=?1 AND rowid>?2 AND rowid<=?3
+                               AND message_table='history_items' AND source_message_db='workspace'
+                               AND type_label='text' AND sender_display_name<>''
+                               AND trim(COALESCE(NULLIF(message_content,''),compress_content,''))<>''
+                             ORDER BY rowid LIMIT ?4",
+                        )?;
+                        let ids = ids
+                            .query_map(params![chat, prev, max_row, history_limit], |r| {
+                                r.get::<_, i64>(0)
+                            })?
+                            .collect::<rusqlite::Result<Vec<_>>>()?;
+                        if let Some(&through) = ids.last() {
+                            out.push(Window {
+                                chat,
+                                after: prev,
+                                through,
+                                history: true,
+                            });
+                        }
+                    }
+                    tx.commit()?;
+                }
+            }
+        }
     }
     Ok(out)
 }
 
 fn record_outcome(root: &Path, window: &Window, ok: bool, now: i64) -> rusqlite::Result<i64> {
     let mut db = Connection::open(root.join("ai-memory/ai_memory.sqlite"))?;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS history_extract_cursors(chat TEXT PRIMARY KEY, seen INTEGER NOT NULL, last_run_at INTEGER NOT NULL DEFAULT 0);
+         CREATE TABLE IF NOT EXISTS history_extract_retry(chat TEXT PRIMARY KEY, failures INTEGER NOT NULL, until INTEGER NOT NULL);",
+    )?;
     let tx = db.transaction()?;
     let mut delay = 0;
-    if ok {
+    if window.history {
+        if ok {
+            tx.execute(
+                "INSERT OR REPLACE INTO history_extract_cursors(chat, seen, last_run_at) VALUES(?1, ?2, ?3)",
+                params![window.chat, window.through, now],
+            )?;
+            tx.execute(
+                "DELETE FROM history_extract_retry WHERE chat=?1",
+                [&window.chat],
+            )?;
+        } else {
+            let failures: i64 = tx
+                .query_row(
+                    "SELECT failures FROM history_extract_retry WHERE chat=?1",
+                    [&window.chat],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            delay = (180_i64 << failures.clamp(0, 5)).min(3600);
+            tx.execute(
+                "INSERT OR REPLACE INTO history_extract_retry(chat, failures, until) VALUES(?1, ?2, ?3)",
+                params![window.chat, failures + 1, now + delay],
+            )?;
+        }
+    } else if ok {
         tx.execute(
             "UPDATE native_cursors SET seen=?2 WHERE chat=?1 AND seen=?3",
             params![window.chat, window.through, window.after],
@@ -183,7 +346,13 @@ async fn extract_due(s: &App, sem: &Value) {
         tracing::warn!("记忆调度读取失败");
         return;
     };
-    for window in list.into_iter().take(3) {
+    let (live_list, hist_list): (Vec<_>, Vec<_>) = list.into_iter().partition(|w| !w.history);
+    let queue: Vec<_> = live_list
+        .into_iter()
+        .take(3)
+        .chain(hist_list.into_iter().take(1))
+        .collect();
+    for window in queue {
         // A previous job can spend seconds inside the model while another
         // room changes its history settings. Recheck before reading raw data.
         let chat = window.chat.clone();
@@ -195,7 +364,15 @@ async fn extract_due(s: &App, sem: &Value) {
         if !matches!(allowed, Ok(true)) {
             continue;
         }
-        let data = json!({"chat":window.chat,"limit":sem["limit"],"batch_size":sem["batch_size"]});
+        let data = if window.history {
+            let batch_size = sem["history_batch_size"]
+                .as_u64()
+                .unwrap_or_else(|| sem["batch_size"].as_u64().unwrap_or(12).max(12));
+            let limit = sem["history_batch_limit"].as_u64().unwrap_or(24);
+            json!({"chat":window.chat,"limit":limit,"batch_size":batch_size})
+        } else {
+            json!({"chat":window.chat,"limit":sem["limit"],"batch_size":sem["batch_size"]})
+        };
         let result = crate::memories::extract(s, &Value::Null, &data, Some(&window)).await;
         if result.as_ref().is_err_and(|s| s == "记忆提取正在运行") {
             break;

@@ -6,15 +6,44 @@ pub(crate) async fn overview(store: &Store) -> R<Value> {
         [],|r|Ok(json!({"enabled":r.get::<_,i64>(0)?,"recovered":r.get::<_,i64>(1)?,"review":r.get::<_,i64>(2)?,"last_at":r.get::<_,i64>(3)?}))))
         .await
 }
-fn count_memory(root: &Path, title: &str) -> i64 {
+fn count_memory(root: &Path, title: &str) -> (i64, i64, i64) {
     let Some(db) = archive::open(root, crate::maintenance::WORKSPACE)
         .ok()
         .flatten()
     else {
-        return 0;
+        return (0, 0, 0);
     };
-    db.query_row("SELECT count(*) FROM messages WHERE chat_username=?1 AND message_table='history_items' AND type_label='text'",
-       [crate::maintenance::workspace_id(title)],|r|r.get(0)).unwrap_or(0)
+    let chat_id = crate::maintenance::workspace_id(title);
+    let total: i64 = db
+        .query_row(
+            "SELECT count(*) FROM messages WHERE chat_username=?1 AND message_table='history_items' AND type_label='text'",
+            [&chat_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let seen: i64 = archive::open(root, "ai-memory/ai_memory.sqlite")
+        .ok()
+        .flatten()
+        .and_then(|ai| {
+            ai.query_row(
+                "SELECT seen FROM history_extract_cursors WHERE chat=?1",
+                [&chat_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .ok()
+        })
+        .unwrap_or(0);
+    let extracted: i64 = if seen > 0 {
+        db.query_row(
+            "SELECT count(*) FROM messages WHERE chat_username=?1 AND message_table='history_items' AND type_label='text' AND rowid<=?2",
+            params![&chat_id, seen],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    } else {
+        0
+    };
+    (total, extracted, (total - extracted).max(0))
 }
 fn summary_rows(db: &Connection, mut names: BTreeMap<String, Rule>) -> Sql<Vec<Value>> {
     let mut q=db.prepare("SELECT s.chat,s.enabled,r.state,coalesce(c.recovered,0),coalesce(c.review,0)
@@ -128,7 +157,7 @@ pub(crate) async fn view(s: &App, v: &Value) -> R<Value> {
         Ok((json!({"ok":true,"groups":groups,"chat":chat,"settings":cfg,"progress":p,
             "items":items,"total":total,"offset":offset,"limit":limit}),chat,binding))
     }).await.map_err(|_| "群不存在或名称有冲突，请重新选择".to_owned())?;
-    let (source, count) = tokio::task::spawn_blocking(move || {
+    let (source, (count, extracted, pending)) = tokio::task::spawn_blocking(move || {
         let root = crate::runtime();
         (
             sources::status(&root, &chat, &binding),
@@ -139,6 +168,8 @@ pub(crate) async fn view(s: &App, v: &Value) -> R<Value> {
     .map_err(|_| "历史来源统计中断")?;
     result["source"] = source;
     result["progress"]["memory_count"] = json!(count);
+    result["progress"]["extracted_history_count"] = json!(extracted);
+    result["progress"]["pending_history_count"] = json!(pending);
     Ok(result)
 }
 

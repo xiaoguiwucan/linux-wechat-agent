@@ -282,7 +282,24 @@ fn project(
         db.execute("UPDATE workspace_progress SET active=0 WHERE chat=?1", [id])?;
     }
     if let Some(source) = records {
-        history::sync(&mut db, source, &settings, &extended, &stamp, now)?;
+        let reset_chats = history::sync(&mut db, source, &settings, &extended, &stamp, now)?;
+        if !reset_chats.is_empty() {
+            let ai_path = root.join("ai-memory/ai_memory.sqlite");
+            if ai_path.is_file() {
+                if let Ok(ai) = Connection::open(ai_path) {
+                    for chat_id in reset_chats {
+                        let _ = ai.execute(
+                            "DELETE FROM history_extract_cursors WHERE chat=?1",
+                            [&chat_id],
+                        );
+                        let _ = ai.execute(
+                            "DELETE FROM history_extract_retry WHERE chat=?1",
+                            [&chat_id],
+                        );
+                    }
+                }
+            }
+        }
         project_recovery(&mut db, source, &stamp, now)?;
     }
     let stored = db

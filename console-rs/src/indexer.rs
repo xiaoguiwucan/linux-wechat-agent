@@ -24,6 +24,7 @@ pub(crate) fn parse_message(content: &str, kind: &str, source: &str) -> (String,
 }
 mod search;
 pub(crate) use search::ranked as recall_dialogue;
+pub(crate) use search::ranked_group_text as recall_group_dialogue;
 #[cfg(test)]
 mod tests;
 mod worker;

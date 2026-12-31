@@ -954,3 +954,71 @@ async fn ordered_checks_known_authors_crosses_64_page_boundary_and_dedups_undate
         .unwrap();
     assert_eq!(st_prev, "review", "已知第三方作者不得匹配 sent 记录");
 }
+
+#[tokio::test]
+async fn archive_parses_rich_type49_xml_and_keeps_plain_link_fallback() {
+    let (dir, s, mut c) = setup();
+    let root = dir.path();
+    std::fs::create_dir(root.join("memory")).unwrap();
+    let db = Connection::open(root.join(DB)).unwrap();
+    db.execute_batch(
+        "CREATE TABLE chats(username TEXT,display_name TEXT,is_group INTEGER);
+         CREATE TABLE messages(chat_username TEXT,message_uid TEXT,server_id INTEGER,create_time INTEGER,
+           message_content TEXT,compress_content TEXT,type_label TEXT,source TEXT);
+         CREATE TABLE history_names(chat_username TEXT,member_username TEXT,display_name TEXT);
+         INSERT INTO history_names VALUES('a@chatroom','acct1','小甲'),('a@chatroom','acct2','小乙');",
+    )
+    .unwrap();
+    db.execute("INSERT INTO chats VALUES('a@chatroom',?1,1)", [TEST])
+        .unwrap();
+    let quote_xml = "acct1:\n<msg><appmsg><title>明天改到九点</title><type>57</type><refermsg><displayname>小乙</displayname><chatusr>acct2</chatusr><content>早班几点交接</content></refermsg></appmsg></msg>";
+    let article_xml = "acct2:\n<msg><appmsg><title>值班规范更新</title><des>新增夜间检查清单</des><sourcedisplayname>内部公告</sourcedisplayname><type>5</type></appmsg></msg>";
+    let file_xml = "acct1:\n<msg><appmsg><title>排班表.xlsx</title><type>6</type><appattach><fileext>xlsx</fileext></appattach></appmsg></msg>";
+    let bare_link = "acct2:\n[文件或链接]";
+    for (id, srv, dt, tag, body) in [
+        ("q1", 101, TS, "link_or_file", quote_xml),
+        ("a1", 102, TS + 1, "link_or_file", article_xml),
+        ("f1", 103, TS + 2, "link_or_file", file_xml),
+        ("b1", 104, TS + 3, "link_or_file", bare_link),
+    ] {
+        db.execute(
+            "INSERT INTO messages VALUES('a@chatroom',?1,?2,?3,?4,NULL,?5,'')",
+            params![id, srv, dt, body, tag],
+        )
+        .unwrap();
+    }
+    api::save(&mut c, TEST, &cfg()).unwrap();
+    let mut job = worker::claim(&s.store, TEST.into(), "小助".into(), true)
+        .await
+        .unwrap()
+        .unwrap();
+    job.start = TS + 60;
+    let page = sources::page(root, &job).unwrap().unwrap();
+    assert_eq!(page.items.len(), 4);
+    assert_eq!(page.items[0].kind, "text");
+    assert_eq!(page.items[0].sender, "小甲");
+    assert!(
+        page.items[0].body.contains("明天改到九点")
+            && page.items[0].body.contains("引用 小乙: 早班几点交接"),
+        "{}",
+        page.items[0].body
+    );
+    assert_eq!(page.items[1].kind, "text");
+    assert_eq!(page.items[1].sender, "小乙");
+    assert!(
+        page.items[1].body.contains("值班规范更新")
+            && page.items[1].body.contains("内部公告")
+            && page.items[1].body.contains("新增夜间检查清单"),
+        "{}",
+        page.items[1].body
+    );
+    assert_eq!(page.items[2].kind, "text");
+    assert_eq!(page.items[2].sender, "小甲");
+    assert!(
+        page.items[2].body.contains("排班表.xlsx"),
+        "{}",
+        page.items[2].body
+    );
+    assert_eq!(page.items[3].kind, "link_or_file");
+    assert_eq!(page.items[3].body, "[文件或链接]");
+}

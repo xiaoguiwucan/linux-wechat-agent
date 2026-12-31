@@ -35,7 +35,18 @@ pub(super) fn find(
     let mut conn = read(&files.ai)?;
     let tx = conn.transaction()?;
     let hidden = json!(merged.keys().collect::<Vec<_>>()).to_string();
-    let mut result = rank_filtered(&tx, q, chat, limit, days, "", &hidden)?;
+    let mut result = rank_filtered(
+        &tx,
+        q,
+        chat,
+        limit,
+        days,
+        RankScope {
+            sender: "",
+            hidden: &hidden,
+            text_only: false,
+        },
+    )?;
     // A history switch or a late real-time match can precede asynchronous
     // vector cleanup. Never serve an unverified, withdrawn history passage.
     if let Some(items) = result["results"].as_array_mut() {
@@ -67,6 +78,12 @@ pub(super) fn find(
     Ok(result)
 }
 
+struct RankScope<'a> {
+    sender: &'a str,
+    hidden: &'a str,
+    text_only: bool,
+}
+
 pub(crate) fn ranked(
     ai: &Connection,
     q: &str,
@@ -75,17 +92,54 @@ pub(crate) fn ranked(
     days: i64,
     sender: &str,
 ) -> rusqlite::Result<Value> {
-    rank_filtered(ai, q, chat, limit, days, sender, "[]")
+    rank_filtered(
+        ai,
+        q,
+        chat,
+        limit,
+        days,
+        RankScope {
+            sender,
+            hidden: "[]",
+            text_only: false,
+        },
+    )
 }
+
+pub(crate) fn ranked_group_text(
+    ai: &Connection,
+    q: &str,
+    chat: &str,
+    limit: usize,
+    days: i64,
+) -> rusqlite::Result<Value> {
+    rank_filtered(
+        ai,
+        q,
+        chat,
+        limit,
+        days,
+        RankScope {
+            sender: "",
+            hidden: "[]",
+            text_only: true,
+        },
+    )
+}
+
 fn rank_filtered(
     ai: &Connection,
     q: &str,
     chat: &str,
     limit: usize,
     days: i64,
-    sender: &str,
-    hidden: &str,
+    scope: RankScope<'_>,
 ) -> rusqlite::Result<Value> {
+    let RankScope {
+        sender,
+        hidden,
+        text_only,
+    } = scope;
     let q = q.trim();
     if q.is_empty() {
         return Ok(json!({"query":"","results":[]}));
@@ -109,8 +163,13 @@ fn rank_filtered(
     };
     // Select the author before limiting candidates. A busy group's more
     // active speakers must never displace the person being answered.
+    let type_clause = if text_only {
+        " AND c.type_label='text'"
+    } else {
+        ""
+    };
     let filter = format!(
-        "{filter} AND (?5='' OR (c.sender_hint=?5 AND c.type_label='text'))
+        "{filter} AND (?5='' OR (c.sender_hint=?5 AND c.type_label='text')){type_clause}
         AND (?6='[]' OR c.chat_username NOT IN (SELECT value FROM json_each(?6)))"
     );
     let by_fts = if has_fts {
@@ -173,7 +232,7 @@ fn rank_filtered(
         });
     }
     ranked.sort_by(|a, b| b.score.total_cmp(&a.score));
-    if !sender.is_empty() {
+    if !sender.is_empty() || text_only {
         // Never use indexed text as evidence. Re-read canonical messages by ID.
         let results = ranked
             .into_iter()

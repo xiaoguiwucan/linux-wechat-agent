@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { FileJson, ShieldCheck, X } from 'lucide-react'
 import { api } from './api'
-import { readFile } from './historyImport'
+import { chunkImportMessages, readFile, type ImportPreview } from './historyImport'
 
 export type SyncSettings = {
   enabled: boolean
@@ -22,6 +22,16 @@ const numbers = [
   ['lookback_days', '回看范围', '天', 1, 365],
   ['batch_size', '每批上限', '条', 20, 2000],
 ] as const
+const beijing = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hourCycle: 'h23',
+  hour: '2-digit',
+  minute: '2-digit',
+})
+const fmtTime = (at: number) => (at > 0 ? beijing.format(at * 1000) : '—')
 
 type Props = {
   panel: 'settings' | 'import'
@@ -32,11 +42,19 @@ type Props = {
 export function SyncDialog({ panel, chat, settings, close }: Props) {
   const dialog = useRef<HTMLDialogElement>(null)
   const [draft, edit] = useState(settings)
-  const [file, select] = useState<Awaited<ReturnType<typeof readFile>>>()
+  const [file, select] = useState<ImportPreview>()
   const [reading, setReading] = useState(false)
   const [busy, wait] = useState(false)
   const [error, showError] = useState('')
+  const [progress, setProgress] = useState<{
+    done: number
+    total: number
+    added: number
+    duplicates: number
+    failedAt?: number
+  }>()
   const requested = useRef(false)
+  const cancelled = useRef(false)
   const importing = panel === 'import'
   const allowed = settings.enabled && settings.mode !== 'desktop'
   const ready = importing
@@ -51,6 +69,7 @@ export function SyncDialog({ panel, chat, settings, close }: Props) {
   async function choose(input: HTMLInputElement) {
     const next = input.files?.[0]
     select(undefined)
+    setProgress(undefined)
     showError('')
     if (!next) return
     setReading(true)
@@ -63,34 +82,69 @@ export function SyncDialog({ panel, chat, settings, close }: Props) {
       setReading(false)
     }
   }
+  async function runImport(startBatch = 0) {
+    if (requested.current || !file || !allowed || !chat) return
+    const chunks = chunkImportMessages(file.messages, chat)
+    requested.current = true
+    cancelled.current = false
+    wait(true)
+    showError('')
+    let added = startBatch > 0 ? (progress?.added ?? 0) : 0
+    let duplicates = startBatch > 0 ? (progress?.duplicates ?? 0) : 0
+    try {
+      for (let i = startBatch; i < chunks.length; i++) {
+        if (cancelled.current) {
+          setProgress({ done: i, total: chunks.length, added, duplicates, failedAt: i })
+          showError(`已暂停在第 ${i + 1} / ${chunks.length} 批，已导入 ${added} 条，可继续上传剩余批次。`)
+          return
+        }
+        setProgress({ done: i, total: chunks.length, added, duplicates })
+        try {
+          const result = await api<{ added: number; duplicates: number }>('/v1/history-sync', {
+            action: 'import',
+            chat,
+            messages: chunks[i],
+          })
+          added += result.added
+          duplicates += result.duplicates
+          setProgress({ done: i + 1, total: chunks.length, added, duplicates })
+        } catch (err) {
+          setProgress({ done: i, total: chunks.length, added, duplicates, failedAt: i })
+          const detail = err instanceof Error ? err.message : '提交失败'
+          showError(`第 ${i + 1} / ${chunks.length} 批失败：${detail}。可点击“继续导入”从失败批次重试。`)
+          return
+        }
+      }
+      if (!dialog.current?.open) return
+      close(
+        '「' +
+          chat +
+          '」导入 ' +
+          added +
+          ' 条，重复 ' +
+          duplicates +
+          ' 条（共 ' +
+          chunks.length +
+          ' 批）。历史消息不会触发回复。',
+      )
+    } finally {
+      requested.current = false
+      wait(false)
+    }
+  }
   async function submit() {
+    if (importing) {
+      await runImport(0)
+      return
+    }
     if (requested.current || !ready || !chat) return
     requested.current = true
     wait(true)
     showError('')
     try {
-      if (importing) {
-        if (!file || !allowed) return
-        const result = await api<{ added: number; duplicates: number }>('/v1/history-sync', {
-          action: 'import',
-          chat,
-          messages: file.messages,
-        })
-        if (!dialog.current?.open) return
-        close(
-          '「' +
-            chat +
-            '」导入 ' +
-            result.added +
-            ' 条，重复 ' +
-            result.duplicates +
-            ' 条。历史消息不会触发回复。',
-        )
-      } else {
-        await api('/v1/history-sync', { action: 'save', chat, settings: draft })
-        if (!dialog.current?.open) return
-        close('已保存「' + chat + '」的同步设置')
-      }
+      await api('/v1/history-sync', { action: 'save', chat, settings: draft })
+      if (!dialog.current?.open) return
+      close('已保存「' + chat + '」的同步设置')
     } catch (err) {
       showError(err instanceof Error ? err.message : '提交失败，请刷新进度后核对。')
     } finally {
@@ -124,22 +178,22 @@ export function SyncDialog({ panel, chat, settings, close }: Props) {
             <X size={18} />
           </button>
         </header>
-        <fieldset disabled={busy} className="hs-editor">
+        <fieldset disabled={busy && !importing} className="hs-editor">
           {importing ? (
             <>
               <label className="hs-upload">
                 <b>
-                  <FileJson size={16} /> 选择已获授权的明文 JSON
+                  <FileJson size={16} /> 选择已获授权的明文聊天记录
                 </b>
                 <small>
-                  支持工作台格式和 ChatLab 0.0.2 微信单群 JSON。UTF-8 编码，每份最多 500 条、512
-                  KiB。请勿上传数据库、口令或密钥。
+                  支持工作台 JSON、ChatLab 0.0.2 单群 JSON、JSONL、CSV 和微信 TXT。UTF-8 编码，本地解析后自动按每批最多
+                  500 条分段上传（单文件上限 20 MiB / 50,000 条）。请勿上传数据库、口令或密钥。
                 </small>
                 <input
                   type="file"
                   aria-label="选择聊天记录"
-                  accept=".json,application/json"
-                  disabled={reading || !allowed}
+                  accept=".json,.jsonl,.ndjson,.csv,.txt,application/json,text/csv,text/plain"
+                  disabled={reading || busy || !allowed}
                   onChange={(e) => void choose(e.currentTarget)}
                 />
               </label>
@@ -156,23 +210,47 @@ export function SyncDialog({ panel, chat, settings, close }: Props) {
                   )}
                 </pre>
                 <p>
-                  群名须完全一致，at 使用 Unix 秒。kind 默认为 text，也可用
-                  image、sticker、video、voice、link_or_file，媒体只记录描述或占位文字。
+                  JSON/ChatLab 群名须完全一致；CSV 支持中英文表头（时间、发言人、内容，可选群名/类型/ID）；TXT
+                  支持常见北京时间导出格式；JSONL 每行一条 JSON 对象。kind 默认 text。
                 </p>
               </details>
               <p>
-                ChatLab 文件在浏览器本地转换，跳过系统通知、撤回等消息。有 ownerId
-                时排除本人。媒体保留占位文字，不上传头像。
+                所有文件均在浏览器本地转换，自动保留引用上下文与链接/文件标题；有 ownerId
+                时排除本人。分段上传幂等去重，中途暂停或失败后可从当前批次继续。
               </p>
-              <p>
-                手动导入的记录会保留，重复消息只保留一份。可导入更早的消息，记忆索引仍受回看范围和分群保留设置限制。
-              </p>
-              {reading && <p role="status">正在本机检查文件…</p>}
+              {reading && <p role="status">正在本机解析文件…</p>}
               {file && (
                 <div role="status" className="hs-preview">
-                  将向「{chat}」导入 {file.messages.length} 条记录
-                  {file.duplicates > 0 && '，文件内重复 ' + file.duplicates + ' 条'}
+                  <strong>
+                    将向「{chat}」导入 {file.messages.length} 条记录
+                    {file.duplicates > 0 && '，文件内重复 ' + file.duplicates + ' 条'}
+                  </strong>
+                  <p>
+                    格式：{file.formatLabel} · 预计 {file.batches} 批 · 时间范围 {fmtTime(file.earliest)} 至{' '}
+                    {fmtTime(file.latest)}
+                    {file.skipped > 0 && ' · 跳过 ' + file.skipped + ' 条'}
+                  </p>
                   {file.note && <p>{file.note}</p>}
+                  {file.sample.length > 0 && (
+                    <ul style={{ margin: '6px 0 0', paddingLeft: '18px', fontSize: '0.85em' }}>
+                      {file.sample.map((row) => (
+                        <li key={row.id}>
+                          [{fmtTime(row.at)}] {row.sender}：{Array.from(row.text).slice(0, 60).join('')}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+              {progress && (
+                <div role="status" className="hs-preview">
+                  <p>
+                    {busy
+                      ? `正在导入第 ${Math.min(progress.done + 1, progress.total)} / ${progress.total} 批`
+                      : `已完成 ${progress.done} / ${progress.total} 批`}
+                    {' · 新增 ' + progress.added + ' · 重复跳过 ' + progress.duplicates}
+                  </p>
+                  <progress max={progress.total} value={progress.done} style={{ width: '100%' }} />
                 </div>
               )}
             </>
@@ -233,7 +311,7 @@ export function SyncDialog({ panel, chat, settings, close }: Props) {
               <label className="hs-toggle">
                 <span>
                   <b>写入长期记忆索引</b>
-                  <small>将核实后的补收文字纳入本群记忆。索引数量与记忆事实数量分开统计。</small>
+                  <small>将核实后的补收文字纳入本群记忆并按节奏自动提炼结构化事实。索引数量与记忆事实数量分开统计。</small>
                 </span>
                 <input
                   aria-label="写入长期记忆索引"
@@ -254,12 +332,35 @@ export function SyncDialog({ panel, chat, settings, close }: Props) {
           )}
         </fieldset>
         <footer>
-          <button type="button" className="btn" disabled={busy} onClick={() => close()}>
-            取消
-          </button>
-          <button className="btn primary" type="submit" disabled={busy || !ready}>
-            {busy ? '正在提交…' : importing ? '确认导入' : '保存设置'}
-          </button>
+          {importing && busy ? (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                cancelled.current = true
+              }}
+            >
+              暂停导入
+            </button>
+          ) : (
+            <button type="button" className="btn" disabled={busy} onClick={() => close()}>
+              取消
+            </button>
+          )}
+          {importing && !busy && progress?.failedAt != null && file ? (
+            <button
+              type="button"
+              className="btn primary"
+              disabled={!allowed}
+              onClick={() => void runImport(progress.failedAt)}
+            >
+              继续导入（第 {progress.failedAt + 1} 批起）
+            </button>
+          ) : (
+            <button className="btn primary" type="submit" disabled={busy || !ready}>
+              {busy ? '正在提交…' : importing ? '确认导入' : '保存设置'}
+            </button>
+          )}
         </footer>
       </form>
     </dialog>

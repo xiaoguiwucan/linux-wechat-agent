@@ -82,6 +82,8 @@ type Progress = {
   matched: number
   review: number
   memory_count: number
+  extracted_history_count?: number
+  pending_history_count?: number
 }
 type Snapshot = {
   chat: string
@@ -259,7 +261,13 @@ function Status({ data }: { data: Snapshot }) {
           <p>
             历史库和桌面记录独立核对。桌面只能读取微信已加载的内容，已补收数量包含旧记录，不能据此推算所有漏收。
           </p>
-          <p>本群已有 {number(p.memory_count)} 条补收文字写入记忆索引，后续提取的事实可在群记忆中核对。</p>
+          <p>
+            本群已有 {number(p.memory_count)} 条补收文字写入记忆索引
+            {(p.extracted_history_count || p.pending_history_count)
+              ? ` · 后台事实提炼已处理 ${number(p.extracted_history_count || 0)} 条，待处理 ${number(p.pending_history_count || 0)} 条`
+              : ''}
+            ，后续提取的事实可在群记忆中核对。
+          </p>
           <div>
             <a href="#services">服务状态 ↗</a>
             <a href={'#diagnostics?tab=recovery&chat=' + encodeURIComponent(data.chat)}>断线补收 ↗</a>
@@ -583,7 +591,7 @@ export function HistorySync({ notify }: { notify: Notify }) {
                 onClick={() => open('import')}
               >
                 <FileUp size={14} />
-                导入 JSON
+                导入记录
               </button>
             </div>
             {current ? (

@@ -244,6 +244,10 @@ const sources: Record<string, string> = {
   event: '事件',
   group: '群摘要',
   image: '图片描述',
+  public_fact: '群公共事实',
+  public_event: '群公共事件',
+  public_person: '同群成员画像',
+  public_dialogue: '同群记录',
 }
 const recallErrors: Record<string, string> = {
   busy: '索引繁忙',
@@ -256,13 +260,14 @@ const recallErrors: Record<string, string> = {
   capacity: '并发已满',
   unreadable: '暂时无法读取',
 }
-const options = [
-  'recall_dialogue',
-  'recall_facts',
-  'recall_people',
-  'recall_events',
-  'recall_group',
-  'recall_images',
+const recallOptions: [string, string][] = [
+  ['recall_dialogue', '历史对话'],
+  ['recall_facts', '事实'],
+  ['recall_people', '成员画像'],
+  ['recall_events', '事件'],
+  ['recall_group', '群摘要'],
+  ['recall_images', '图片描述'],
+  ['recall_public_history', '本群公共记录'],
 ]
 const fmt = (n: number) => (n / 1000).toFixed(1) + ' 秒'
 const msg = (e: unknown) => (e instanceof Error ? e.message : '读取失败，请重试')
@@ -1358,8 +1363,11 @@ export function Diagnostics({ notify }: { notify: Notify }) {
                           '按当前对话和成员检索。未命中或超时仍可正常接话。',
                         )}
                         <div className="dx-fields">
-                          {options.map((k, i) => toggle(k, Object.values(sources)[i]))}
+                          {recallOptions.map(([k, label]) => toggle(k, label))}
                         </div>
+                        <small>
+                          双层召回：本人层严格匹配当前发言者；开启「本群公共记录」后，群内公开决定与其他成员公开发言会明确标注发言人和时间，不与本人偏好混淆。
+                        </small>
                         <h3 className="dx-subtitle">
                           <Images size={17} />
                           看图追问

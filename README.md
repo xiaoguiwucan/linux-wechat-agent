@@ -15,7 +15,7 @@
   <a href="https://hub.docker.com/r/xiaoguiwucan/linux-wechat-agent">
     <img alt="DockerHub" src="https://img.shields.io/badge/DockerHub-xiaoguiwucan%2Flinux--wechat--agent-2496ED?style=for-the-badge&logo=docker&logoColor=white">
   </a>
-  <img alt="Version" src="https://img.shields.io/badge/Version-v0.25.0-00A86B?style=for-the-badge">
+  <img alt="Version" src="https://img.shields.io/badge/Version-v0.26.0-00A86B?style=for-the-badge">
   <img alt="Platforms" src="https://img.shields.io/badge/Platforms-amd64%20%7C%20arm64-6C5CE7?style=for-the-badge">
 </p>
 
@@ -31,7 +31,7 @@
 
 </div>
 
-WeChatAgent v0.25.0 通过 Rust 和 React 工作台统一管理微信消息、自动接话、历史同步、群记忆、技能和系统设置。登录微信后，可在“消息中心”查看当前窗口、起草回复、核对投递和按群对账历史消息。在“自动接话”为不同群分别设置关闭、仅生成草稿或自动发送。**新安装默认关闭自动接话与按群历史同步。**
+WeChatAgent v0.26.0 在 v0.25.0 基础上增强历史聊天记录富文本解析、多格式大文件分段导入、已核实历史的受控自动记忆提炼，以及双层长期记忆召回（本人层 + 本群公共历史层）、微上下文展开与长期偏好保留。通过 Rust 和 React 工作台统一管理微信消息、自动接话、历史同步、群记忆、技能和系统设置。登录微信后，可在“消息中心”查看当前窗口、起草回复、核对投递和按群对账历史消息。在“自动接话”为不同群分别设置关闭、仅生成草稿或自动发送。**新安装默认关闭自动接话与按群历史同步。**
 
 [工作台使用指南](docs/WORKSPACE.md) · [消息处理追踪](docs/WORKSPACE.md#消息处理追踪) · [NAS 部署与回滚](docs/DEPLOY_NAS.md) · [更新日志](CHANGELOG.md)
 

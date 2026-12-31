@@ -47,6 +47,7 @@ struct Query {
     min_score: u64,
     limit: usize,
     sources: HashSet<&'static str>,
+    public_history: bool,
 }
 
 impl Query {
@@ -100,6 +101,7 @@ impl Query {
             min_confidence: cfg["recall_min_confidence_pct"].as_u64().unwrap_or(65) as f64 / 100.,
             min_score: cfg["recall_min_score_pct"].as_u64().unwrap_or(25),
             limit: cfg["recall_limit"].as_u64().unwrap_or(6).clamp(1, 12) as usize,
+            public_history: cfg["recall_public_history"].as_bool().unwrap_or(false),
         }
     }
     fn focus(&self) -> bool {
@@ -111,10 +113,20 @@ impl Query {
     fn valid_time(&self, at: i64) -> bool {
         at > 0 && (self.now - self.days * DAY..=self.now).contains(&at)
     }
-    fn valid(&self, m: &Msg) -> bool {
+    fn valid_stable_time(&self, at: i64) -> bool {
+        at > 0 && (self.now - self.days.max(365) * DAY..=self.now).contains(&at)
+    }
+    fn not_current(&self, m: &Msg) -> bool {
+        !(m.time >= self.now - 300 && self.current.iter().any(|s| s.trim() == m.text.trim()))
+    }
+    fn valid_with_window(&self, m: &Msg, stable: bool) -> bool {
         m.sender == self.sender
-            && self.valid_time(m.time)
-            && !(m.time >= self.now - 300 && self.current.iter().any(|s| s.trim() == m.text.trim()))
+            && if stable {
+                self.valid_stable_time(m.time)
+            } else {
+                self.valid_time(m.time)
+            }
+            && self.not_current(m)
     }
 }
 
@@ -260,6 +272,229 @@ struct Candidate {
     confidence: Option<f64>,
     semantic: f64,
     reviewed: bool,
+    speaker: String,
+    priority: f64,
+    mentioned: bool,
+}
+
+impl Candidate {
+    fn personal(
+        kind: &'static str,
+        id: String,
+        text: String,
+        at: i64,
+        confidence: Option<f64>,
+        semantic: f64,
+        reviewed: bool,
+    ) -> Self {
+        Self {
+            kind,
+            id,
+            text,
+            at,
+            confidence,
+            semantic,
+            reviewed,
+            speaker: String::new(),
+            priority: 1.0,
+            mentioned: false,
+        }
+    }
+}
+
+fn is_group_subject(subject: &str, title: &str) -> bool {
+    matches!(subject, "群里" | "群聊" | "本群" | "全群" | "群成员")
+        || (!title.is_empty() && subject == title)
+}
+
+fn first_person_personal(body: &str, peers: &[String]) -> bool {
+    let has_first = [
+        "我上次",
+        "我之前",
+        "我说过",
+        "我发的",
+        "我的",
+        "我平时",
+        "我喜欢",
+        "我喝",
+        "我吃",
+        "我住",
+        "我自己",
+    ]
+    .iter()
+    .any(|p| body.contains(p));
+    let has_group_cue = [
+        "群里",
+        "大家",
+        "你们",
+        "谁",
+        "有人",
+        "咱们",
+        "昨天聊",
+        "之前聊",
+    ]
+    .iter()
+    .any(|p| body.contains(p));
+    let mentions_peer = peers
+        .iter()
+        .any(|p| p.chars().count() >= 2 && body.contains(p.as_str()));
+    has_first && !has_group_cue && !mentions_peer
+}
+
+fn group_peers(
+    store: &Connection,
+    schema: &Src,
+    chat: &str,
+    self_sender: &str,
+) -> (Vec<String>, HashSet<String>) {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut names: HashMap<String, String> = HashMap::new();
+    let record =
+        |raw: String, counts: &mut HashMap<String, usize>, names: &mut HashMap<String, String>| {
+            let s = raw.trim();
+            if s.is_empty()
+                || s.chars().any(char::is_control)
+                || matches!(
+                    s.to_lowercase().as_str(),
+                    "我" | "自己" | "me" | "you" | "系统消息" | "系统通知"
+                )
+            {
+                return;
+            }
+            let key = s.to_lowercase();
+            *counts.entry(key.clone()).or_insert(0) += 1;
+            names.entry(key).or_insert_with(|| s.to_owned());
+        };
+    if table_cols(store, "chat_members")
+        .iter()
+        .any(|c| c == "display_name")
+    {
+        if let Ok(mut st) = store.prepare(
+            "SELECT DISTINCT coalesce(nullif(group_nickname,''), display_name)
+             FROM chat_members WHERE chat_username=?1 LIMIT 500",
+        ) {
+            if let Ok(rows) = st.query_map([chat], |r| r.get::<_, String>(0)) {
+                for name in rows.flatten() {
+                    record(name, &mut counts, &mut names);
+                }
+            }
+        }
+    }
+    if names.is_empty() {
+        let sender_col = if table_cols(store, &schema.table)
+            .iter()
+            .any(|c| c == "sender_display_name")
+        {
+            "sender_display_name"
+        } else {
+            "sender"
+        };
+        if let Ok(mut st) = store.prepare(&format!(
+            "SELECT DISTINCT {sender_col} FROM {} WHERE {}=?1 AND {sender_col}<>'' LIMIT 500",
+            schema.table, schema.chat
+        )) {
+            if let Ok(rows) = st.query_map([chat], |r| r.get::<_, String>(0)) {
+                for name in rows.flatten() {
+                    record(name, &mut counts, &mut names);
+                }
+            }
+        }
+    }
+    let self_lower = self_sender.trim().to_lowercase();
+    let mut ambiguous = HashSet::new();
+    let mut peers = Vec::new();
+    for (lower, cnt) in counts {
+        if cnt > 1 {
+            ambiguous.insert(lower);
+        } else if lower != self_lower {
+            if let Some(orig) = names.remove(&lower) {
+                peers.push(orig);
+            }
+        }
+    }
+    peers.sort();
+    (peers, ambiguous)
+}
+
+#[derive(Clone, Copy)]
+struct NeighborCtx<'a> {
+    store: &'a Connection,
+    schema: &'a Src,
+    workspace: &'a str,
+    blocked: &'a HashSet<String>,
+    ambiguous: &'a HashSet<String>,
+    allow_public: bool,
+}
+
+fn micro_context(
+    ctx: NeighborCtx<'_>,
+    q: &Query,
+    uid: &str,
+    at: i64,
+) -> Vec<(String, String, &'static str)> {
+    let NeighborCtx {
+        store,
+        schema,
+        workspace,
+        blocked,
+        ambiguous,
+        allow_public,
+    } = ctx;
+    let mut out = Vec::new();
+    let prev_sql = format!(
+        "{} WHERE {}=?1 AND {}=?2 AND {}<>?3 AND {} BETWEEN ?4 AND ?5 {workspace} ORDER BY {} DESC, {} DESC LIMIT 3",
+        message_select(schema),
+        schema.chat,
+        schema.kind,
+        schema.uid,
+        schema.t,
+        schema.t,
+        schema.uid
+    );
+    let next_sql = format!(
+        "{} WHERE {}=?1 AND {}=?2 AND {}<>?3 AND {} BETWEEN ?4 AND ?5 {workspace} ORDER BY {} ASC, {} ASC LIMIT 3",
+        message_select(schema),
+        schema.chat,
+        schema.kind,
+        schema.uid,
+        schema.t,
+        schema.t,
+        schema.uid
+    );
+    let valid_neighbor = |m: &Msg| -> bool {
+        let who = m.sender.trim();
+        !who.is_empty()
+            && (allow_public || who == q.sender)
+            && !blocked.contains(&m.uid)
+            && !ambiguous.contains(&who.to_lowercase())
+            && !matches!(
+                who.to_lowercase().as_str(),
+                "我" | "自己" | "me" | "you" | "系统消息" | "系统通知"
+            )
+            && q.not_current(m)
+            && !m.text.trim().is_empty()
+    };
+    if let Ok(mut st) = store.prepare(&prev_sql) {
+        if let Ok(rows) = st.query_map(params![q.chat, "text", uid, at - 180, at], message_row) {
+            for m in rows.flatten() {
+                if valid_neighbor(&m) {
+                    out.push((m.sender, m.text, "上文"));
+                    break;
+                }
+            }
+        }
+    }
+    if let Ok(mut st) = store.prepare(&next_sql) {
+        if let Ok(rows) = st.query_map(params![q.chat, "text", uid, at, at + 180], message_row) {
+            for m in rows.flatten() {
+                if valid_neighbor(&m) {
+                    out.push((m.sender, m.text, "下文"));
+                    break;
+                }
+            }
+        }
+    }
+    out
 }
 
 fn ids(raw: &str) -> Vec<String> {
@@ -347,16 +582,8 @@ fn retrieve_checked(
                 n if n > 2 => format!("倒数第{}张，{}", n + 1, v.summary),
                 _ => v.summary,
             };
-            let item = Candidate {
-                kind: "image",
-                id: v.id.clone(),
-                text,
-                at: v.at,
-                confidence: None,
-                semantic: 0.,
-                reviewed: false,
-            };
-            let (context, mut items) = rank_with_photo(q, vec![item], Some(&v.id));
+            let item = Candidate::personal("image", v.id.clone(), text, v.at, None, 0., false);
+            let (context, mut items) = rank_with_photo(q, vec![item], Some(&v.id), None);
             if let Some(row) = items.first_mut() {
                 row["image_offset"] = json!(v.offset);
                 row["age_seconds"] = json!(q.now - v.at);
@@ -383,18 +610,49 @@ fn retrieve_checked(
     } else {
         ""
     };
-    let mut stmt = store.prepare(&format!(
+    let mut msg_stmt = store.prepare(&format!(
         "{} WHERE {}=?1 AND {}=?2 AND {}=?3 {workspace}",
         message_select(&schema),
         schema.chat,
         schema.uid,
         schema.kind
     ))?;
-    let mut witness = |uid: &str, kind: &str| -> rusqlite::Result<Option<Msg>> {
+    let witness_opt = |stmt: &mut rusqlite::Statement<'_>,
+                       uid: &str,
+                       kind: &str,
+                       stable: bool|
+     -> rusqlite::Result<Option<Msg>> {
         let m = stmt
             .query_row([q.chat.as_str(), uid, kind], message_row)
             .optional()?;
-        Ok(m.filter(|m| q.valid(m)))
+        Ok(m.filter(|m| q.valid_with_window(m, stable)))
+    };
+    let witness_public = |stmt: &mut rusqlite::Statement<'_>,
+                          uid: &str,
+                          kind: &str,
+                          expected_sender: Option<&str>,
+                          stable: bool,
+                          ambiguous: &HashSet<String>|
+     -> rusqlite::Result<Option<Msg>> {
+        let m = stmt
+            .query_row([q.chat.as_str(), uid, kind], message_row)
+            .optional()?;
+        Ok(m.filter(|m| {
+            let who = m.sender.trim();
+            let time_ok = if stable {
+                q.valid_stable_time(m.time)
+            } else {
+                q.valid_time(m.time)
+            };
+            let sender_ok = !who.is_empty()
+                && !ambiguous.contains(&who.to_lowercase())
+                && !matches!(
+                    who.to_lowercase().as_str(),
+                    "我" | "自己" | "me" | "you" | "系统消息" | "系统通知"
+                )
+                && expected_sender.is_none_or(|exp| who == exp);
+            time_ok && sender_ok && q.not_current(m)
+        }))
     };
     let mut pool = vec![];
     let mut blocked = HashSet::new();
@@ -413,6 +671,7 @@ fn retrieve_checked(
         last_review = last_review.max(r.get::<_, i64>(1)?);
         blocked.extend(ids(&sv(&before["source_message_uids"])));
     }
+    let stable_days = q.days.max(365);
     let mut seen = HashSet::new();
     state.stage = "事实记忆";
     let mut facts = ai.prepare(
@@ -421,7 +680,7 @@ fn retrieve_checked(
         WHERE chat_username=?1 AND subject=?2 AND last_seen_time BETWEEN ?3 AND ?4
         ORDER BY last_seen_time DESC,reviewed_at DESC,confidence DESC,fact_id LIMIT 300",
     )?;
-    let mut rows = facts.query(params![q.chat, q.sender, q.now - q.days * DAY, q.now])?;
+    let mut rows = facts.query(params![q.chat, q.sender, q.now - stable_days * DAY, q.now])?;
     while let Some(r) = rows.next()? {
         let predicate = r.get::<_, String>(1)?;
         let object = r.get::<_, String>(2)?;
@@ -429,14 +688,11 @@ fn retrieve_checked(
         let confidence = r.get::<_, f64>(4)?;
         let sources = ids(&r.get::<_, String>(6)?);
         let manual = r.get::<_, bool>(7)?;
-        let kind = if matches!(cat.as_str(), "plan" | "event") {
-            "event"
-        } else {
-            "fact"
-        };
+        let is_event = matches!(cat.as_str(), "plan" | "event");
+        let kind = if is_event { "event" } else { "fact" };
         let mut at = 0;
         for id in sources.iter().rev() {
-            if let Some(m) = witness(id, "text")? {
+            if let Some(m) = witness_opt(&mut msg_stmt, id, "text", !is_event)? {
                 at = at.max(m.time);
             }
         }
@@ -468,15 +724,15 @@ fn retrieve_checked(
         if !q.sources.contains(kind) || (!manual && sources.iter().any(|id| blocked.contains(id))) {
             continue;
         }
-        pool.push(Candidate {
+        pool.push(Candidate::personal(
             kind,
-            id: r.get(0)?,
-            text: format!("{predicate} {object}"),
+            r.get(0)?,
+            format!("{predicate} {object}"),
             at,
-            confidence: Some(confidence),
-            semantic: 0.,
-            reviewed: manual,
-        });
+            Some(confidence),
+            0.,
+            manual,
+        ));
     }
     if q.sources.contains("person") {
         state.stage = "成员画像";
@@ -499,7 +755,7 @@ fn retrieve_checked(
                     sources = recent
                         .into_iter()
                         .filter(|m| {
-                            q.valid(m)
+                            q.valid_with_window(m, true)
                                 && quotes.iter().any(|s| {
                                     s == &m.uid || (s.chars().count() >= 3 && m.text.contains(s))
                                 })
@@ -511,7 +767,7 @@ fn retrieve_checked(
             let manual = r.get::<_, bool>(6)?;
             let mut at = 0;
             for id in &sources {
-                if let Some(m) = witness(id, "text")? {
+                if let Some(m) = witness_opt(&mut msg_stmt, id, "text", true)? {
                     at = at.max(m.time);
                 }
             }
@@ -520,15 +776,8 @@ fn retrieve_checked(
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
                 .join("；");
-            let profile = Candidate {
-                kind: "person",
-                id: r.get(0)?,
-                text,
-                at,
-                confidence: Some(r.get(3)?),
-                semantic: 0.,
-                reviewed: manual,
-            };
+            let profile =
+                Candidate::personal("person", r.get(0)?, text, at, Some(r.get(3)?), 0., manual);
             if at > 0
                 && !profile.text.is_empty()
                 && (manual || !sources.iter().any(|id| blocked.contains(id)))
@@ -538,17 +787,17 @@ fn retrieve_checked(
             }
         }
     }
-    if q.sources.contains("group") && group_recall(&q.body) {
+    if q.sources.contains("group") && (group_recall(&q.body) || q.public_history) {
         state.stage = "群聊摘要";
         let mut stmt = ai.prepare(
-            "SELECT summary,end_time,reviewed_at IS NOT NULL,coalesce(start_time,0) FROM ai_group_summaries
+            "SELECT summary,topics_json,end_time,reviewed_at IS NOT NULL,coalesce(start_time,0) FROM ai_group_summaries
             WHERE chat_username=?1 AND status='active' AND message_count>0
             AND end_time BETWEEN ?2 AND ?3",
         )?;
         let mut rows = stmt.query(params![q.chat, q.now - q.days * DAY, q.now])?;
         if let Some(r) = rows.next()? {
-            let at = r.get::<_, i64>(1)?;
-            let manual = r.get::<_, bool>(2)?;
+            let at = r.get::<_, i64>(2)?;
+            let manual = r.get::<_, bool>(3)?;
             let found = store.query_row(
                 &format!(
                     "SELECT EXISTS(SELECT 1 FROM {} WHERE {}=?1
@@ -560,16 +809,23 @@ fn retrieve_checked(
             )?;
             // A low-confidence personal claim should not disable every
             // future group summary. Discard only pre-correction windows.
-            if found && (manual || last_review == 0 || r.get::<_, i64>(3)? > last_review) {
-                pool.push(Candidate {
-                    kind: "group",
-                    id: format!("{}-{at}", q.chat),
-                    text: r.get(0)?,
+            if found && (manual || last_review == 0 || r.get::<_, i64>(4)? > last_review) {
+                let sum_text = r.get::<_, String>(0)?;
+                let topics_text = kv(&r.get::<_, String>(1)?);
+                let combined = if topics_text.is_empty() || group_recall(&q.body) {
+                    sum_text
+                } else {
+                    format!("{sum_text}（话题：{topics_text}）")
+                };
+                pool.push(Candidate::personal(
+                    "group",
+                    format!("{}-{at}", q.chat),
+                    combined,
                     at,
-                    confidence: None,
-                    semantic: 0.,
-                    reviewed: manual,
-                });
+                    None,
+                    0.,
+                    manual,
+                ));
             }
         }
     }
@@ -603,16 +859,10 @@ fn retrieve_checked(
                 }
             }
             visited.insert(id.clone());
-            if let Some(m) = witness(&id, "image")? {
-                pool.push(Candidate {
-                    kind: "image",
-                    id,
-                    text,
-                    at: m.time,
-                    confidence: None,
-                    semantic: 0.,
-                    reviewed: false,
-                });
+            if let Some(m) = witness_opt(&mut msg_stmt, &id, "image", false)? {
+                pool.push(Candidate::personal(
+                    "image", id, text, m.time, None, 0., false,
+                ));
             }
         }
     }
@@ -637,20 +887,205 @@ fn retrieve_checked(
             if blocked.contains(&id) {
                 continue;
             }
-            if let Some(m) = witness(&id, "text")? {
-                pool.push(Candidate {
-                    kind: "dialogue",
+            if let Some(m) = witness_opt(&mut msg_stmt, &id, "text", false)? {
+                pool.push(Candidate::personal(
+                    "dialogue",
                     id,
-                    text: m.text,
-                    at: m.time,
-                    confidence: None,
-                    semantic: hit["semantic_score"].as_f64().unwrap_or(0.).clamp(0., 1.),
-                    reviewed: false,
-                });
+                    m.text,
+                    m.time,
+                    None,
+                    hit["semantic_score"].as_f64().unwrap_or(0.).clamp(0., 1.),
+                    false,
+                ));
             }
         }
     }
-    Ok(rank_with_photo(q, pool, None))
+    // Layer 2: Same-group public history (explicitly attributed, never confused with self).
+    let (peers, ambiguous) = group_peers(store, &schema, &q.chat, &q.sender);
+    let allow_public = q.public_history && !q.focus() && !first_person_personal(&q.body, &peers);
+    if allow_public {
+        let mentioned_peers: HashSet<String> = peers
+            .iter()
+            .filter(|p| p.chars().count() >= 2 && q.body.contains(p.as_str()))
+            .cloned()
+            .collect();
+        if q.sources.contains("fact") || q.sources.contains("event") {
+            state.stage = "本群公共事实";
+            let mut pf = ai.prepare(
+                "SELECT fact_id,subject,predicate,object,category,confidence,
+                 source_message_uids,reviewed_at IS NOT NULL
+                 FROM ai_facts
+                 WHERE chat_username=?1 AND subject<>?2 AND status='active'
+                   AND confidence>=?3 AND last_seen_time BETWEEN ?4 AND ?5
+                 ORDER BY last_seen_time DESC,reviewed_at DESC,confidence DESC,fact_id LIMIT 300",
+            )?;
+            let mut rows = pf.query(params![
+                q.chat,
+                q.sender,
+                q.min_confidence,
+                q.now - stable_days * DAY,
+                q.now
+            ])?;
+            while let Some(r) = rows.next()? {
+                let subject = r.get::<_, String>(1)?;
+                let predicate = r.get::<_, String>(2)?;
+                let object = r.get::<_, String>(3)?;
+                let cat = r.get::<_, String>(4)?;
+                let confidence = r.get::<_, f64>(5)?;
+                let sources = ids(&r.get::<_, String>(6)?);
+                let manual = r.get::<_, bool>(7)?;
+                let is_event = matches!(cat.as_str(), "plan" | "event");
+                let base_kind = if is_event { "event" } else { "fact" };
+                if !q.sources.contains(base_kind)
+                    || (!manual && sources.iter().any(|id| blocked.contains(id)))
+                {
+                    continue;
+                }
+                let group_level = is_group_subject(&subject, &q.title);
+                let mentioned = mentioned_peers.contains(&subject);
+                let expected = if group_level {
+                    None
+                } else {
+                    Some(subject.as_str())
+                };
+                let mut at = 0;
+                for id in sources.iter().rev() {
+                    if let Some(m) =
+                        witness_public(&mut msg_stmt, id, "text", expected, !is_event, &ambiguous)?
+                    {
+                        at = at.max(m.time);
+                    }
+                }
+                if at == 0 {
+                    continue;
+                }
+                pool.push(Candidate {
+                    kind: if is_event {
+                        "public_event"
+                    } else {
+                        "public_fact"
+                    },
+                    id: r.get(0)?,
+                    text: format!("{predicate} {object}"),
+                    at,
+                    confidence: Some(confidence),
+                    semantic: 0.,
+                    reviewed: manual,
+                    speaker: if group_level { String::new() } else { subject },
+                    priority: if group_level || mentioned { 0.96 } else { 0.90 },
+                    mentioned,
+                });
+            }
+        }
+        if !mentioned_peers.is_empty() && q.sources.contains("person") {
+            state.stage = "同群成员画像";
+            let mut pp = ai.prepare(
+                "SELECT profile_id,traits_json,preferences_json,confidence,
+                 source_message_uids,reviewed_at IS NOT NULL
+                 FROM ai_people_profiles
+                 WHERE chat_username=?1 AND person_key=?2 AND status='active'
+                   AND confidence>=?3 LIMIT 2",
+            )?;
+            for peer in &mentioned_peers {
+                let mut rows = pp.query(params![q.chat, peer, q.min_confidence])?;
+                if let Some(r) = rows.next()? {
+                    let profile_id: String = r.get(0)?;
+                    let traits_raw: String = r.get(1)?;
+                    let prefs_raw: String = r.get(2)?;
+                    let conf: f64 = r.get(3)?;
+                    let sources = ids(&r.get::<_, String>(4)?);
+                    let manual = r.get::<_, bool>(5)?;
+                    if !manual && sources.iter().any(|id| blocked.contains(id)) {
+                        continue;
+                    }
+                    let mut at = 0;
+                    for id in &sources {
+                        if let Some(m) = witness_public(
+                            &mut msg_stmt,
+                            id,
+                            "text",
+                            Some(peer.as_str()),
+                            true,
+                            &ambiguous,
+                        )? {
+                            at = at.max(m.time);
+                        }
+                    }
+                    let text = [kv(&traits_raw), kv(&prefs_raw)]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("；");
+                    if at > 0 && !text.is_empty() && rows.next()?.is_none() {
+                        pool.push(Candidate {
+                            kind: "public_person",
+                            id: profile_id,
+                            text,
+                            at,
+                            confidence: Some(conf),
+                            semantic: 0.,
+                            reviewed: manual,
+                            speaker: peer.clone(),
+                            priority: 0.95,
+                            mentioned: true,
+                        });
+                    }
+                }
+            }
+        }
+        if q.sources.contains("dialogue") {
+            state.stage = "本群公共对话索引";
+            let hits = match crate::indexer::recall_group_dialogue(ai, &q.body, &q.chat, 48, q.days)
+            {
+                Ok(result) => result,
+                Err(e) => {
+                    let fault = retry::Failure::database(state.stage, &e);
+                    if matches!(fault.code, "busy" | "timeout" | "corrupt") {
+                        return Err(e);
+                    }
+                    if state.warning.is_none() {
+                        state.warning = Some(fault);
+                    }
+                    Value::Null
+                }
+            };
+            for hit in arr(&hits["results"]) {
+                let id = sv(&hit["chunk_uid"]);
+                if blocked.contains(&id) {
+                    continue;
+                }
+                if let Some(m) =
+                    witness_public(&mut msg_stmt, &id, "text", None, false, &ambiguous)?
+                {
+                    if m.sender == q.sender {
+                        continue;
+                    }
+                    let mentioned = mentioned_peers.contains(&m.sender);
+                    pool.push(Candidate {
+                        kind: "public_dialogue",
+                        id,
+                        text: m.text,
+                        at: m.time,
+                        confidence: None,
+                        semantic: hit["semantic_score"].as_f64().unwrap_or(0.).clamp(0., 1.),
+                        reviewed: false,
+                        speaker: m.sender,
+                        priority: if mentioned { 0.96 } else { 0.92 },
+                        mentioned,
+                    });
+                }
+            }
+        }
+    }
+    let neighbor_ctx = NeighborCtx {
+        store,
+        schema: &schema,
+        workspace,
+        blocked: &blocked,
+        ambiguous: &ambiguous,
+        allow_public,
+    };
+    Ok(rank_with_photo(q, pool, None, Some(neighbor_ctx)))
 }
 
 fn canonical(text: &str) -> String {
@@ -717,7 +1152,12 @@ fn keywords(body: &str) -> Vec<String> {
         .collect()
 }
 
-fn rank_with_photo(q: &Query, pool: Vec<Candidate>, nearby: Option<&str>) -> (String, Vec<Value>) {
+fn rank_with_photo(
+    q: &Query,
+    pool: Vec<Candidate>,
+    nearby: Option<&str>,
+    neighbor_ctx: Option<NeighborCtx<'_>>,
+) -> (String, Vec<Value>) {
     let keys = keywords(&q.body);
     let general = explicit_recall(&q.body) && !group_recall(&q.body) && keys.is_empty();
     let picture_request = [
@@ -751,12 +1191,20 @@ fn rank_with_photo(q: &Query, pool: Vec<Candidate>, nearby: Option<&str>) -> (St
             (0.96, "已核实同群同一发言者在关联时间内的图片")
         } else if item.kind == "group" && group_recall(&q.body) {
             (0.95, "明确回顾本群，已核对消息时间")
+        } else if item.kind == "public_person" && item.mentioned {
+            (0.86, "同群提及成员画像，已核对来源")
         } else if matched > 0 {
             let coverage = (matched as f64 / keys.len() as f64).sqrt();
             let reason = if item.reviewed {
                 "同群复核记录，话题匹配"
             } else if item.kind == "dialogue" {
                 "同群同人原话，关键词与向量检索"
+            } else if item.kind == "public_dialogue" {
+                "同群公开记录，已标注发言人与时间"
+            } else if item.kind == "public_fact" || item.kind == "public_event" {
+                "同群公共事实或事件，话题匹配"
+            } else if item.kind == "group" {
+                "同群聊摘要，话题匹配"
             } else if item.kind == "image" {
                 "同群同人图片摘要，话题匹配"
             } else {
@@ -766,7 +1214,8 @@ fn rank_with_photo(q: &Query, pool: Vec<Candidate>, nearby: Option<&str>) -> (St
                 (0.45
                     + 0.35 * coverage
                     + 0.10 * item.semantic
-                    + if item.reviewed { 0.1 } else { 0. })
+                    + if item.reviewed { 0.1 } else { 0. }
+                    + if item.mentioned { 0.08 } else { 0. })
                 .min(1.),
                 reason,
             )
@@ -774,33 +1223,55 @@ fn rank_with_photo(q: &Query, pool: Vec<Candidate>, nearby: Option<&str>) -> (St
             (0.55, "明确回顾同一成员的历史图片")
         } else if general && matches!(item.kind, "person" | "fact" | "event") {
             (0.55, "本人明确回顾历史，已核对来源")
+        } else if item.mentioned && matches!(item.kind, "public_fact" | "public_event") {
+            (0.58, "同群提及成员的公开记录")
         } else {
             continue;
         };
         let age_days = (q.now - item.at) as f64 / DAY as f64;
         let decay = 0.50 + 0.50 * 2.0_f64.powf(-age_days / q.half_life);
         let confidence = item.confidence.unwrap_or(1.).clamp(0., 1.);
-        let score = (100. * relevance * confidence * decay).round() as u64;
+        let score = (100. * relevance * confidence * decay * item.priority).round() as u64;
         if score >= q.min_score {
             ranked.push((score, item, reason));
         }
     }
-    ranked.sort_by(|(x, a, _), (y, b, _)| y.cmp(x).then(b.at.cmp(&a.at)).then(a.id.cmp(&b.id)));
+    ranked.sort_by(|(x, a, _), (y, b, _)| {
+        y.cmp(x)
+            .then_with(|| {
+                let a_self = !a.kind.starts_with("public_");
+                let b_self = !b.kind.starts_with("public_");
+                b_self.cmp(&a_self)
+            })
+            .then(b.at.cmp(&a.at))
+            .then(a.id.cmp(&b.id))
+    });
     let mut context = String::new();
     let mut items = vec![];
     let mut seen = HashSet::new();
-    let mut remaining = 1300;
+    let mut remaining: usize = 1800;
+    let mut expanded_dialogues = 0usize;
     for (score, item, reason) in ranked {
         if items.len() >= q.limit || remaining < 60 {
             break;
         }
-        let kind = match item.kind {
-            "fact" => "本人事实",
-            "event" => "本人事件或计划",
-            "person" => "本人画像",
-            "dialogue" => "本人原话",
-            "image" => "本人图片摘要",
-            "group" => "群聊摘要",
+        let Some(date) = DateTime::<Utc>::from_timestamp(item.at + 8 * 3600, 0) else {
+            continue;
+        };
+        let ts = date.format("%Y-%m-%d %H:%M");
+        let label = match item.kind {
+            "fact" => format!("本人事实 {ts}"),
+            "event" => format!("本人事件或计划 {ts}"),
+            "person" => format!("本人画像 {ts}"),
+            "dialogue" => format!("本人原话 {ts}"),
+            "image" => format!("本人图片摘要 {ts}"),
+            "group" => format!("群聊摘要 {ts}"),
+            "public_fact" if item.speaker.is_empty() => format!("群公共事实 {ts}"),
+            "public_event" if item.speaker.is_empty() => format!("群公共事件 {ts}"),
+            "public_fact" => format!("同群成员事实 {ts} {}", item.speaker),
+            "public_event" => format!("同群成员事件 {ts} {}", item.speaker),
+            "public_person" => format!("同群成员画像 {ts} {}", item.speaker),
+            "public_dialogue" => format!("同群记录 {ts} {}", item.speaker),
             _ => continue,
         };
         let text = item.text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -811,16 +1282,30 @@ fn rank_with_photo(q: &Query, pool: Vec<Candidate>, nearby: Option<&str>) -> (St
         if normalized.is_empty() || !seen.insert(normalized) {
             continue;
         }
-        let Some(date) = DateTime::<Utc>::from_timestamp(item.at + 8 * 3600, 0) else {
-            continue;
-        };
-        let line = format!(
-            "【{kind} {}】{}\n",
-            date.format("%Y-%m-%d %H:%M"),
-            clip(&text, (remaining - 32).min(190))
+        let mut block = format!(
+            "【{label}】{}\n",
+            clip(&text, (remaining.saturating_sub(36)).min(210))
         );
-        remaining -= line.chars().count();
-        context.push_str(&line);
+        if expanded_dialogues < 2
+            && matches!(item.kind, "dialogue" | "public_dialogue")
+            && remaining > block.chars().count() + 80
+        {
+            if let Some(ctx) = neighbor_ctx {
+                let neighbors = micro_context(ctx, q, &item.id, item.at);
+                if !neighbors.is_empty() {
+                    expanded_dialogues += 1;
+                    for (who, body, dir) in neighbors {
+                        let line_text = body.split_whitespace().collect::<Vec<_>>().join(" ");
+                        let extra = format!("  ↳ {dir}({who}): {}\n", clip(&line_text, 80));
+                        if block.chars().count() + extra.chars().count() <= remaining {
+                            block.push_str(&extra);
+                        }
+                    }
+                }
+            }
+        }
+        remaining = remaining.saturating_sub(block.chars().count());
+        context.push_str(&block);
         items.push(json!({
             "kind":item.kind,"score_pct":score,"age_days":(q.now-item.at)/DAY,
             "confidence_pct":item.confidence.map(|c|(100.*c).round() as u64),
@@ -1275,11 +1760,130 @@ mod tests {
             json!({"recall_days":0}),
             json!({"recall_limit":13}),
             json!({"recall_images":1}),
+            json!({"recall_public_history":"yes"}),
             json!({"recall_min_score_pct":101}),
             json!({"recall_min_confidence_pct":-1}),
             json!({"recall_half_life_days":366}),
         ] {
             assert!(crate::store::validate_policy(&policy).is_err());
         }
+        assert!(crate::store::validate_policy(&json!({"recall_public_history":true})).is_ok());
+        assert!(crate::store::validate_policy(&json!({"recall_public_history":false})).is_ok());
+    }
+
+    #[test]
+    fn dual_layer_public_history_micro_context_and_long_term_retention() {
+        let (_root, mut ai, source, mut q) = setup();
+        q.public_history = true;
+        q.title = "值班群".into();
+        // Peer dialogue with adjacent micro-context (±180s).
+        source
+            .execute(
+                "INSERT INTO messages VALUES('p_prev',?1,'李四',?2,'周会几点开？','text','workspace',hex(zeroblob(32)))",
+                params![q.chat, q.now - 310],
+            )
+            .unwrap();
+        source
+            .execute(
+                "INSERT INTO messages VALUES('p_hit',?1,'王五',?2,'周会改到周三下午三点','text','workspace',hex(zeroblob(32)))",
+                params![q.chat, q.now - 300],
+            )
+            .unwrap();
+        source
+            .execute(
+                "INSERT INTO messages VALUES('p_next',?1,'李四',?2,'收到，我来订会议室','text','workspace',hex(zeroblob(32)))",
+                params![q.chat, q.now - 260],
+            )
+            .unwrap();
+        ai.execute(
+            "INSERT INTO ai_chunks(chunk_uid,chat_username,sender_hint,end_time,type_label,text,source_json,content_sha256,indexed_at)
+             VALUES('p_hit',?1,'王五',?2,'text','周会改到周三下午三点','{}','','')",
+            params![q.chat, q.now - 300],
+        )
+        .unwrap();
+        ai.execute(
+            "INSERT INTO ai_vectors VALUES('p_hit',64,1,zeroblob(256))",
+            [],
+        )
+        .unwrap();
+
+        // Stable fact 60 days old (beyond recall_days=30) vs plan 60 days old (expires at 30).
+        let old_sec = 60 * DAY;
+        message(
+            &source,
+            &q,
+            "old_pref",
+            "text",
+            "我咖啡常喝燕麦拿铁",
+            old_sec,
+        );
+        message(&source, &q, "old_plan", "text", "打算下周买咖啡机", old_sec);
+        source
+            .execute(
+                "INSERT INTO messages VALUES('peer_fact',?1,'小李',?2,'我平时爱喝乌龙茶','text','workspace',hex(zeroblob(32)))",
+                params![q.chat, q.now - 2 * DAY],
+            )
+            .unwrap();
+        source
+            .execute(
+                "INSERT INTO messages VALUES('pub_fact',?1,'王五',?2,'群里决定周报周五五点前交','text','workspace',hex(zeroblob(32)))",
+                params![q.chat, q.now - 2 * DAY],
+            )
+            .unwrap();
+        let data = json!({
+            "facts": [
+                {"subject":"张三","predicate":"咖啡口味","object":"燕麦拿铁","category":"preference","confidence":0.9,"source_message_uids":["old_pref"]},
+                {"subject":"张三","predicate":"计划","object":"买咖啡机","category":"plan","confidence":0.9,"source_message_uids":["old_plan"]},
+                {"subject":"小李","predicate":"茶口味","object":"乌龙茶","category":"preference","confidence":0.9,"source_message_uids":["peer_fact"]},
+                {"subject":"群里","predicate":"周报截止","object":"周五五点前","category":"other","confidence":0.9,"source_message_uids":["pub_fact"]}
+            ],
+            "people_profiles": [
+                {"person_key":"小李","preferences":{"茶":"乌龙茶"},"confidence":0.9,"source_message_uids":["peer_fact"]}
+            ]
+        });
+        let msgs = load_messages(&source, &q.chat, 50).unwrap();
+        persist(&mut ai, &q.chat, "值班群", &data, &msgs, "now").unwrap();
+
+        // 1) Group topic question pulls Layer 2 public dialogue + micro-context neighbors + explicit speaker.
+        q.body = "周会什么时候开".into();
+        let (ctx, items) = retrieve(&ai, &source, &q).unwrap();
+        assert!(
+            ctx.contains("【同群记录") && ctx.contains("王五") && ctx.contains("周三下午三点"),
+            "{ctx}"
+        );
+        assert!(ctx.contains("↳ 上文(李四): 周会几点开？"), "{ctx}");
+        assert!(ctx.contains("↳ 下文(李四): 收到，我来订会议室"), "{ctx}");
+        assert!(!json!(items).to_string().contains("王五"));
+
+        // 2) Public group decision recall.
+        q.body = "群里周报什么时候交".into();
+        let (ctx, _) = retrieve(&ai, &source, &q).unwrap();
+        assert!(
+            ctx.contains("【群公共事实") && ctx.contains("周五五点前"),
+            "{ctx}"
+        );
+
+        // 3) Mentioned peer profile & fact recall.
+        q.body = "小李平时喝什么茶".into();
+        let (ctx, _) = retrieve(&ai, &source, &q).unwrap();
+        assert!(ctx.contains("小李") && ctx.contains("乌龙茶"), "{ctx}");
+
+        // 4) Stable personal preference survives 60 days when recall_days=30, while plan expires.
+        q.days = 30;
+        q.body = "我上次喝什么咖啡".into();
+        let (ctx, _) = retrieve(&ai, &source, &q).unwrap();
+        assert!(
+            ctx.contains("【本人事实") && ctx.contains("燕麦拿铁"),
+            "{ctx}"
+        );
+        assert!(!ctx.contains("咖啡机"), "{ctx}");
+        // First-person personal query must NOT pull in another peer's statements.
+        assert!(!ctx.contains("小李") && !ctx.contains("乌龙茶"), "{ctx}");
+
+        // 5) Disabling recall_public_history completely suppresses Layer 2.
+        q.public_history = false;
+        q.body = "周会什么时候开".into();
+        let (ctx, _) = retrieve(&ai, &source, &q).unwrap();
+        assert!(ctx.is_empty(), "{ctx}");
     }
 }
